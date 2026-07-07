@@ -1,0 +1,33 @@
+# Top-level paths not part of TensorCuComp
+/agents/
+/.agents/
+/.vscode/
+/dataset/
+/docs/
+/logs/
+/model/
+/papers/
+/ref/
+/results/
+/tmp/
+*.pdf
+
+# Python / test caches
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/*.egg-info/
+
+# Native / packaging build outputs
+build/
+dist/
+src/tensor_nvcomp/build/
+src/tensor_nvcomp/python/build/
+src/LMCache-v0.5.0/build/
+src/LMCache-v0.5.0/dist/
+
+# Logs and local run artifacts
+**/*.log

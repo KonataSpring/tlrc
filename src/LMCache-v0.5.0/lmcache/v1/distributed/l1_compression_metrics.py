@@ -1,0 +1,317 @@
+# SPDX-License-Identifier: Apache-2.0
+"""tensor_nvcomp compressed-at-rest metrics for LMCache MP mode."""
+
+# ------------------for lmcache+tensor_nvcomp------------------
+from __future__ import annotations
+
+from typing import Any
+import threading
+
+class TensorNvcompMetrics:
+    """Thread-safe cumulative counters for LMCache tensor_nvcomp mode."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._values: dict[str, int | float] = {
+            "store_attempt_count": 0,
+            "store_success_count": 0,
+            "store_existing_key_count": 0,
+            "store_failure_count": 0,
+            "store_raw_bytes_total": 0,
+            "store_blob_bytes_total": 0,
+            "store_total_ms_sum": 0.0,
+            "store_split_compress_api_ms_sum": 0.0,
+            "store_compact_blob_allocate_ms_sum": 0.0,
+            "store_compact_blob_write_ms_sum": 0.0,
+            "store_max_total_ms": 0.0,
+            "store_gather_batch_count": 0,
+            "store_gather_chunk_count": 0,
+            "store_gather_ms_sum": 0.0,
+            "store_gather_enqueue_ms_sum": 0.0,
+            "store_report_count": 0,
+            "store_report_split_ms_sum": 0.0,
+            "store_report_codec_compress_ms_sum": 0.0,
+            "store_report_plan_ms_sum": 0.0,
+            "store_report_package_assembly_ms_sum": 0.0,
+            "store_report_codec_finalize_sync_ms_sum": 0.0,
+            "store_report_total_ms_sum": 0.0,
+            "store_report_planned_batch_count_total": 0,
+            "store_report_executed_batch_count_total": 0,
+            "store_report_max_estimated_batch_bytes": 0,
+            "store_report_max_actual_scratch_peak_bytes": 0,
+            "store_report_total_actual_scratch_allocated_bytes": 0,
+            "store_report_total_actual_scratch_allocation_count": 0,
+            "retrieve_compressed_attempt_count": 0,
+            "retrieve_compressed_success_count": 0,
+            "retrieve_compressed_error_count": 0,
+            "retrieve_compressed_raw_bytes_total": 0,
+            "retrieve_compressed_blob_bytes_total": 0,
+            "retrieve_compressed_total_ms_sum": 0.0,
+            "retrieve_decompress_merge_api_ms_sum": 0.0,
+            "retrieve_compressed_max_total_ms": 0.0,
+            "retrieve_report_count": 0,
+            "retrieve_report_codec_decompress_ms_sum": 0.0,
+            "retrieve_report_merge_ms_sum": 0.0,
+            "retrieve_report_plan_ms_sum": 0.0,
+            "retrieve_report_total_ms_sum": 0.0,
+            "retrieve_report_planned_batch_count_total": 0,
+            "retrieve_report_executed_batch_count_total": 0,
+            "retrieve_report_max_estimated_batch_bytes": 0,
+            "retrieve_report_max_actual_scratch_peak_bytes": 0,
+            "retrieve_report_total_actual_scratch_allocated_bytes": 0,
+            "retrieve_report_total_actual_scratch_allocation_count": 0,
+            "retrieve_raw_fallback_count": 0,
+            "retrieve_raw_fallback_bytes_total": 0,
+            "retrieve_error_tensor_count_mismatch_count": 0,
+            "retrieve_error_shape_mismatch_count": 0,
+            "retrieve_error_dtype_mismatch_count": 0,
+            "retrieve_error_cuda_count": 0,
+            "retrieve_error_nvcomp_count": 0,
+            "retrieve_error_other_count": 0,
+            "prefetch_compact_attempt_count": 0,
+            "prefetch_compact_success_count": 0,
+            "prefetch_compact_fallback_count": 0,
+            "prefetch_compact_failure_count": 0,
+            "prefetch_compact_raw_capacity_bytes_total": 0,
+            "prefetch_compact_blob_bytes_total": 0,
+            "prefetch_compact_blob_copy_ms_sum": 0.0,
+        }
+        self._last_retrieve_error_type = ""
+        self._last_retrieve_error_message = ""
+
+    def _add(self, updates: dict[str, int | float]) -> None:
+        with self._lock:
+            for key, value in updates.items():
+                self._values[key] = self._values.get(key, 0) + value
+
+    def _max(self, key: str, value: float) -> None:
+        with self._lock:
+            self._values[key] = max(float(self._values.get(key, 0.0)), value)
+
+    def record_store(
+        self,
+        *,
+        success: bool,
+        existing_key: bool,
+        raw_bytes: int,
+        blob_bytes: int,
+        total_ms: float,
+        compress_ms: float,
+        allocate_ms: float,
+        blob_write_ms: float,
+    ) -> None:
+        updates: dict[str, int | float] = {
+            "store_attempt_count": 1,
+            "store_raw_bytes_total": raw_bytes,
+            "store_blob_bytes_total": blob_bytes if success else 0,
+            "store_total_ms_sum": total_ms,
+            "store_split_compress_api_ms_sum": compress_ms,
+            "store_compact_blob_allocate_ms_sum": allocate_ms,
+            "store_compact_blob_write_ms_sum": blob_write_ms,
+        }
+        if success:
+            updates["store_success_count"] = 1
+        elif existing_key:
+            updates["store_existing_key_count"] = 1
+        else:
+            updates["store_failure_count"] = 1
+        self._add(updates)
+        self._max("store_max_total_ms", total_ms)
+
+    def record_store_gather(
+        self,
+        *,
+        batch_size: int,
+        gather_ms: float,
+        gather_enqueue_ms: float,
+    ) -> None:
+        if batch_size <= 0:
+            return
+        self._add(
+            {
+                "store_gather_batch_count": 1,
+                "store_gather_chunk_count": int(batch_size),
+                "store_gather_ms_sum": float(gather_ms),
+                "store_gather_enqueue_ms_sum": float(gather_enqueue_ms),
+            }
+        )
+
+    def record_store_report(self, stats: dict[str, int | float] | None) -> None:
+        if not stats:
+            return
+        self._add(
+            {
+                "store_report_count": 1,
+                "store_report_split_ms_sum": float(stats.get("split_ms", 0.0)),
+                "store_report_codec_compress_ms_sum": float(
+                    stats.get("codec_compress_ms", 0.0)
+                ),
+                "store_report_plan_ms_sum": float(stats.get("plan_ms", 0.0)),
+                "store_report_package_assembly_ms_sum": float(
+                    stats.get("package_assembly_ms", 0.0)
+                ),
+                "store_report_codec_finalize_sync_ms_sum": float(
+                    stats.get("codec_finalize_sync_ms", 0.0)
+                ),
+                "store_report_total_ms_sum": float(stats.get("total_ms", 0.0)),
+                "store_report_planned_batch_count_total": int(
+                    stats.get("planned_batch_count", 0)
+                ),
+                "store_report_executed_batch_count_total": int(
+                    stats.get("executed_batch_count", 0)
+                ),
+                "store_report_total_actual_scratch_allocated_bytes": int(
+                    stats.get("total_actual_scratch_allocated_bytes", 0)
+                ),
+                "store_report_total_actual_scratch_allocation_count": int(
+                    stats.get("total_actual_scratch_allocation_count", 0)
+                ),
+            }
+        )
+        self._max(
+            "store_report_max_estimated_batch_bytes",
+            float(stats.get("max_estimated_batch_bytes", 0)),
+        )
+        self._max(
+            "store_report_max_actual_scratch_peak_bytes",
+            float(stats.get("max_actual_scratch_peak_bytes", 0)),
+        )
+
+    def record_retrieve_report(self, stats: dict[str, int | float] | None) -> None:
+        if not stats:
+            return
+        self._add(
+            {
+                "retrieve_report_count": 1,
+                "retrieve_report_codec_decompress_ms_sum": float(
+                    stats.get("codec_decompress_ms", 0.0)
+                ),
+                "retrieve_report_merge_ms_sum": float(stats.get("merge_ms", 0.0)),
+                "retrieve_report_plan_ms_sum": float(stats.get("plan_ms", 0.0)),
+                "retrieve_report_total_ms_sum": float(stats.get("total_ms", 0.0)),
+                "retrieve_report_planned_batch_count_total": int(
+                    stats.get("planned_batch_count", 0)
+                ),
+                "retrieve_report_executed_batch_count_total": int(
+                    stats.get("executed_batch_count", 0)
+                ),
+                "retrieve_report_total_actual_scratch_allocated_bytes": int(
+                    stats.get("total_actual_scratch_allocated_bytes", 0)
+                ),
+                "retrieve_report_total_actual_scratch_allocation_count": int(
+                    stats.get("total_actual_scratch_allocation_count", 0)
+                ),
+            }
+        )
+        self._max(
+            "retrieve_report_max_estimated_batch_bytes",
+            float(stats.get("max_estimated_batch_bytes", 0)),
+        )
+        self._max(
+            "retrieve_report_max_actual_scratch_peak_bytes",
+            float(stats.get("max_actual_scratch_peak_bytes", 0)),
+        )
+
+    def record_retrieve_raw_fallback(self, *, raw_bytes: int) -> None:
+        self._add(
+            {
+                "retrieve_raw_fallback_count": 1,
+                "retrieve_raw_fallback_bytes_total": raw_bytes,
+            }
+        )
+
+    def record_retrieve_compressed(
+        self,
+        *,
+        success: bool,
+        raw_bytes: int,
+        blob_bytes: int,
+        total_ms: float,
+        decompress_ms: float,
+        error: BaseException | None = None,
+    ) -> None:
+        updates: dict[str, int | float] = {
+            "retrieve_compressed_attempt_count": 1,
+            "retrieve_compressed_success_count": 1 if success else 0,
+            "retrieve_compressed_error_count": 0 if success else 1,
+            "retrieve_compressed_raw_bytes_total": raw_bytes,
+            "retrieve_compressed_blob_bytes_total": blob_bytes,
+            "retrieve_compressed_total_ms_sum": total_ms,
+            "retrieve_decompress_merge_api_ms_sum": decompress_ms,
+        }
+        if not success:
+            reason = _classify_retrieve_error(error)
+            updates[f"retrieve_error_{reason}_count"] = 1
+            with self._lock:
+                self._last_retrieve_error_type = type(error).__name__ if error else ""
+                self._last_retrieve_error_message = _short_error_message(error)
+        self._add(updates)
+        self._max("retrieve_compressed_max_total_ms", total_ms)
+
+    def record_prefetch_compact(
+        self,
+        *,
+        success: bool,
+        fallback: bool,
+        capacity_bytes: int,
+        blob_bytes: int,
+        copy_ms: float,
+    ) -> None:
+        self._add(
+            {
+                "prefetch_compact_attempt_count": 1,
+                "prefetch_compact_success_count": 1 if success else 0,
+                "prefetch_compact_fallback_count": 1 if fallback else 0,
+                "prefetch_compact_failure_count": 0 if success else 1,
+                "prefetch_compact_raw_capacity_bytes_total": capacity_bytes,
+                "prefetch_compact_blob_bytes_total": blob_bytes,
+                "prefetch_compact_blob_copy_ms_sum": copy_ms,
+            }
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            values = dict(self._values)
+            last_error_type = self._last_retrieve_error_type
+            last_error_message = self._last_retrieve_error_message
+        store_blob = int(values.get("store_blob_bytes_total", 0))
+        retrieve_blob = int(values.get("retrieve_compressed_blob_bytes_total", 0))
+        values["store_compression_ratio"] = (
+            float(values.get("store_raw_bytes_total", 0)) / store_blob
+            if store_blob > 0
+            else 0.0
+        )
+        values["retrieve_compressed_compression_ratio"] = (
+            float(values.get("retrieve_compressed_raw_bytes_total", 0)) / retrieve_blob
+            if retrieve_blob > 0
+            else 0.0
+        )
+        values["retrieve_last_error_type"] = last_error_type
+        values["retrieve_last_error_message"] = last_error_message
+        return values
+
+
+def _short_error_message(error: BaseException | None) -> str:
+    if error is None:
+        return ""
+    message = str(error).replace("\n", " ").strip()
+    return message[:240]
+
+
+def _classify_retrieve_error(error: BaseException | None) -> str:
+    if error is None:
+        return "other"
+    text = f"{type(error).__name__}: {error}".lower()
+    if "tensor count" in text or "memory object count" in text:
+        return "tensor_count_mismatch"
+    if "shape" in text:
+        return "shape_mismatch"
+    if "dtype" in text:
+        return "dtype_mismatch"
+    if "nvcomp" in text:
+        return "nvcomp"
+    if "cuda" in text or "cuda error" in text:
+        return "cuda"
+    return "other"
+
+# ------------------for lmcache+tensor_nvcomp------------------
