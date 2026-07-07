@@ -202,7 +202,7 @@ class PrefetchController(StorageControllerInterface):
         adapter_descriptors: list[AdapterDescriptor],
         policy: PrefetchPolicy,
         max_in_flight: int = 8,
-        tensor_nvcomp_controller: "L1CompressionController | None" = None,
+        tensor_cucomp_controller: "L1CompressionController | None" = None,
     ) -> None:
         self._l1_manager = l1_manager
         self._l2_adapters: dict[int, L2AdapterInterface] = {
@@ -214,7 +214,7 @@ class PrefetchController(StorageControllerInterface):
         }
         self._policy = policy
         self._max_in_flight = max_in_flight
-        self._tensor_nvcomp_controller = tensor_nvcomp_controller
+        self._tensor_cucomp_controller = tensor_cucomp_controller
 
         # Adapters that are being drained and will be removed after all
         # the in-flight operations are done.
@@ -873,10 +873,10 @@ class PrefetchController(StorageControllerInterface):
             keys=keys_to_reserve,
             is_temporary=[not r for r in retentions],
             layout_desc=(
-                self._tensor_nvcomp_controller.estimate_serialized_layout(
+                self._tensor_cucomp_controller.estimate_serialized_layout(
                     request.layout_desc
                 )
-                if self._tensor_nvcomp_controller is not None
+                if self._tensor_cucomp_controller is not None
                 else request.layout_desc
             ),
             mode="new",
@@ -1135,7 +1135,7 @@ class PrefetchController(StorageControllerInterface):
         failed_keys = [k for k in request.write_reserved_keys if k not in loaded_set]
         l1_mgr = self._l1_manager
 
-        if loaded_keys and self._tensor_nvcomp_controller is not None:
+        if loaded_keys and self._tensor_cucomp_controller is not None:
             compressed_loaded_keys: list[ObjectKey] = []
             compressed_result_bitmap = Bitmap(num_keys)
             for global_i, key in enumerate(request.keys):
@@ -1147,7 +1147,7 @@ class PrefetchController(StorageControllerInterface):
                     continue
                 try:
                     compressed_obj, free_storage = (
-                        self._tensor_nvcomp_controller.compact_prefetched_blob(
+                        self._tensor_cucomp_controller.compact_prefetched_blob(
                             storage_obj,
                             request.layout_desc,
                             request.load_bytes_read_by_key.get(key),
@@ -1166,7 +1166,7 @@ class PrefetchController(StorageControllerInterface):
                     compressed_result_bitmap.set(global_i)
                 except Exception:
                     logger.exception(
-                        "Prefetch request %d: failed to compact tensor_nvcomp "
+                        "Prefetch request %d: failed to compact tensor_cucomp "
                         "blob for %s",
                         request.request_id,
                         key,

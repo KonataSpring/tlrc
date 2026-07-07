@@ -25,11 +25,11 @@ except Exception as exc:  # pragma: no cover
     ) from exc
 
 try:
-    import tensor_nvcomp
+    import tensor_cucomp
 except Exception as exc:  # pragma: no cover
     raise SystemExit(
-        "Failed to import tensor_nvcomp. Install it first from the sibling repository, for example:\n"
-        "  cd ../../src/tensor_nvcomp/python\n"
+        "Failed to import tensor_cucomp. Install it first from the sibling repository, for example:\n"
+        "  cd ../../src/tensor_cucomp/python\n"
         "  pip install --no-build-isolation --no-deps ."
     ) from exc
 
@@ -62,8 +62,8 @@ PLANNER_SUMMARY_FIELDS = (
 )
 
 BATCHED_CODEC_BACKEND_BY_NAME = {
-    "high_level": tensor_nvcomp.BatchedCodecBackend.HIGH_LEVEL,
-    "low_level": tensor_nvcomp.BatchedCodecBackend.LOW_LEVEL,
+    "high_level": tensor_cucomp.BatchedCodecBackend.HIGH_LEVEL,
+    "low_level": tensor_cucomp.BatchedCodecBackend.LOW_LEVEL,
 }
 
 
@@ -376,7 +376,7 @@ def load_compressed_package_to_gpu(
         raise ValueError(f"package_loader={package_loader!r} requires package file: {package_path}")
 
     load_t0 = time.perf_counter() if python_timing else None
-    result = tensor_nvcomp.load_compression_package_from_file(
+    result = tensor_cucomp.load_compression_package_from_file(
         package_path,
         target=target,
         gpu=gpu,
@@ -677,7 +677,7 @@ def make_scheduler(
     batched_codec_backend: str,
     args: argparse.Namespace,
 ) -> Any:
-    scheduler = tensor_nvcomp.SchedulerOptions()
+    scheduler = tensor_cucomp.SchedulerOptions()
     scheduler.execution_mode = cm.EXECUTION_MODE_BY_NAME[execution_mode]
     scheduler.batched_codec_backend = BATCHED_CODEC_BACKEND_BY_NAME[batched_codec_backend]
     if args.max_concurrent_streams is not None:
@@ -694,7 +694,7 @@ def make_decompress_scheduler(
     batched_codec_backend: str,
     args: argparse.Namespace,
 ) -> Any:
-    scheduler = tensor_nvcomp.SchedulerOptions()
+    scheduler = tensor_cucomp.SchedulerOptions()
     scheduler.execution_mode = cm.EXECUTION_MODE_BY_NAME[execution_mode]
     scheduler.batched_codec_backend = BATCHED_CODEC_BACKEND_BY_NAME[batched_codec_backend]
     if args.max_concurrent_streams is not None:
@@ -708,7 +708,7 @@ def make_decompress_scheduler(
 def package_path(temp_root: Path, algorithm: str, stem: str) -> Path:
     payload_dir = layout.payload_dir(temp_root)
     payload_dir.mkdir(parents=True, exist_ok=True)
-    return payload_dir / f"{algorithm}_{stem}.tnvc"
+    return payload_dir / f"{algorithm}_{stem}.tccp"
 
 
 def write_package_to_file(
@@ -717,7 +717,7 @@ def write_package_to_file(
     *,
     collect_io_metrics: bool,
 ) -> dict[str, float | int]:
-    result = tensor_nvcomp.save_compression_package_to_file(
+    result = tensor_cucomp.save_compression_package_to_file(
         package,
         path,
         collect_io_metrics=collect_io_metrics,
@@ -773,7 +773,7 @@ def run_one_flow(
     cleanup_ms: float | None = None
 
     temp_dir_arg = None if args.temp_root is None else str(args.temp_root)
-    with tempfile.TemporaryDirectory(prefix="tensor-nvcomp-weight-", dir=temp_dir_arg) as temp_name:
+    with tempfile.TemporaryDirectory(prefix="tensor-cucomp-weight-", dir=temp_dir_arg) as temp_name:
         temp_root = Path(temp_name).resolve()
         package_file = package_path(temp_root, algorithm_key, stem)
         package = None
@@ -785,7 +785,7 @@ def run_one_flow(
                 torch.cuda.synchronize(device)
             compress_t0 = time.perf_counter()
             compress_call_t0 = time.perf_counter()
-            compress_result = tensor_nvcomp.tensors_split_compress(
+            compress_result = tensor_cucomp.tensors_split_compress(
                 tensors,
                 layer_names=layer_names,
                 codec=codec,
@@ -859,7 +859,7 @@ def run_one_flow(
                 )
                 api_t0 = time.perf_counter()
                 decomp_call_t0 = time.perf_counter()
-                decompression = tensor_nvcomp.tensors_decompress_merge(
+                decompression = tensor_cucomp.tensors_decompress_merge(
                     loaded_package,
                     selection=selection_payload,
                     scheduler=decompress_scheduler,
@@ -1259,9 +1259,9 @@ def summarize_runs(runs: Sequence[WeightFlowRun]) -> dict[str, Any]:
 
 def write_outputs(results_dir: Path, runs: Sequence[WeightFlowRun], meta: dict[str, Any]) -> None:
     results_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = results_dir / "tensor_nvcomp_weight_runs.csv"
-    summary_path = results_dir / "tensor_nvcomp_weight_summary.json"
-    meta_path = results_dir / "tensor_nvcomp_weight_meta.json"
+    csv_path = results_dir / "tensor_cucomp_weight_runs.csv"
+    summary_path = results_dir / "tensor_cucomp_weight_summary.json"
+    meta_path = results_dir / "tensor_cucomp_weight_meta.json"
 
     rows = [run.to_dict() for run in runs]
     fieldnames = list(WeightFlowRun.__dataclass_fields__.keys())
@@ -1281,8 +1281,8 @@ def write_outputs(results_dir: Path, runs: Sequence[WeightFlowRun], meta: dict[s
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Run an integrated tensor_nvcomp weight benchmark: model tensors -> "
-            "tensors_split_compress -> temporary .tnvc package -> package loader -> "
+            "Run an integrated TensorCuComp weight benchmark: model tensors -> "
+            "tensors_split_compress -> temporary .tccp package -> package loader -> "
             "tensors_decompress_merge for the requested scope. The temporary package file "
             "are deleted after each measured flow."
         )
@@ -1355,7 +1355,7 @@ def parse_args() -> argparse.Namespace:
         "--generate-report",
         type=zero_or_one_int,
         default=0,
-        help="Enable tensor_nvcomp library report collection. Default 0 to avoid timing overhead.",
+        help="Enable tensor_cucomp library report collection. Default 0 to avoid timing overhead.",
     )
     parser.add_argument(
         "--temp-root",
@@ -1469,9 +1469,9 @@ def main() -> int:
         "layer_name_entries": len(layer_names),
         "temporary_package_policy": "one temporary package directory per flow; deleted immediately after that flow",
         "output_schema": {
-            "csv": "tensor_nvcomp_weight_runs.csv",
-            "summary": "tensor_nvcomp_weight_summary.json",
-            "meta": "tensor_nvcomp_weight_meta.json",
+            "csv": "tensor_cucomp_weight_runs.csv",
+            "summary": "tensor_cucomp_weight_summary.json",
+            "meta": "tensor_cucomp_weight_meta.json",
         },
     }
     write_outputs(results_dir, runs, meta)

@@ -357,7 +357,7 @@ class L2AdapterInterface(ABC):
     def query_load_result_with_bytes(self, task_id: L2TaskId) -> L2LoadResult | None:
         """Return load completion plus optional per-object byte counts.
 
-        Most adapters only expose the bitmap. tensor_nvcomp can still validate
+        Most adapters only expose the bitmap. tensor_cucomp can still validate
         compact blobs from their in-buffer header, so the default wraps the bitmap
         and leaves ``bytes_read`` empty. Adapters that can cheaply report exact
         bytes read may override this method.

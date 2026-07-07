@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sweep tensor_nvcomp weight package readiness for selected Qwen models.
+# Sweep tensor_cucomp weight package readiness for selected Qwen models.
 
 set -Eeuo pipefail
 
@@ -22,7 +22,7 @@ GENERATE_REPORT=${GENERATE_REPORT:-0}
 VERIFY=${VERIFY:-0}
 GPU=${GPU:-0}
 RUN_ID_ROOT=${RUN_ID_ROOT:-"$(date +%Y%m%d-%H%M%S)_weight"}
-LOG_ROOT=${LOG_ROOT:-"$SCRIPT_DIR/logs/tensor_nvcomp_weight/$RUN_ID_ROOT"}
+LOG_ROOT=${LOG_ROOT:-"$SCRIPT_DIR/logs/tensor_cucomp_weight/$RUN_ID_ROOT"}
 CONTINUE_ON_ERROR=${CONTINUE_ON_ERROR:-1}
 DRY_RUN=${DRY_RUN:-0}
 
@@ -52,7 +52,7 @@ for model_name in $MODELS; do
   model_token=$(sanitize_token "$model_name")
   for scope in $SCOPES; do
     # Stable per-(model, scope) directory: re-running the same matrix cell overwrites it.
-    results_dir="$SCRIPT_DIR/results/tensor_nvcomp_weight/${model_name}/${scope}"
+    results_dir="$SCRIPT_DIR/results/tensor_cucomp_weight/${model_name}/${scope}"
     log_file="$LOG_ROOT/${model_token}_${scope}.log"
     cmd=(
       "$PYTHON_BIN" benchmark_weight.py

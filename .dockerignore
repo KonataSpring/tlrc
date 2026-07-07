@@ -7,8 +7,8 @@
 **/*.egg-info/
 build/
 dist/
-src/tensor_nvcomp/build/
-src/tensor_nvcomp/python/build/
+src/tensor_cucomp/build/
+src/tensor_cucomp/python/build/
 src/LMCache-v0.5.0/build/
 src/LMCache-v0.5.0/dist/
 ref/

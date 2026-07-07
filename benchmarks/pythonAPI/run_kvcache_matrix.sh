@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sweep tensor_nvcomp KV-cache package readiness for Qwen/Qwen3-4B-Instruct-2507.
+# Sweep tensor_cucomp KV-cache package readiness for Qwen/Qwen3-4B-Instruct-2507.
 
 set -Eeuo pipefail
 
@@ -25,7 +25,7 @@ GENERATE_REPORT=${GENERATE_REPORT:-0}
 VERIFY=${VERIFY:-0}
 GPU=${GPU:-0}
 RUN_ID_ROOT=${RUN_ID_ROOT:-"$(date +%Y%m%d-%H%M%S)_kvcache"}
-LOG_ROOT=${LOG_ROOT:-"$SCRIPT_DIR/logs/tensor_nvcomp_kvcache/$RUN_ID_ROOT"}
+LOG_ROOT=${LOG_ROOT:-"$SCRIPT_DIR/logs/tensor_cucomp_kvcache/$RUN_ID_ROOT"}
 CONTINUE_ON_ERROR=${CONTINUE_ON_ERROR:-1}
 DRY_RUN=${DRY_RUN:-0}
 
@@ -54,7 +54,7 @@ model_token=$(sanitize_token "$MODEL_NAME")
 
 for chunk_tokens in $CHUNK_TOKENS_LIST; do
   # Stable per-(model, chunk_tokens) directory: re-running the same matrix cell overwrites it.
-  results_dir="$SCRIPT_DIR/results/tensor_nvcomp_kvcache/${MODEL_NAME}/kvchunk${chunk_tokens}"
+  results_dir="$SCRIPT_DIR/results/tensor_cucomp_kvcache/${MODEL_NAME}/kvchunk${chunk_tokens}"
   log_file="$LOG_ROOT/${model_token}_kvchunk${chunk_tokens}.log"
   cmd=(
     "$PYTHON_BIN" benchmark_kvcache.py

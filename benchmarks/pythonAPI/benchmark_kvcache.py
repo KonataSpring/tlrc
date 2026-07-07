@@ -23,7 +23,7 @@ import benchmark_paths as layout
 import benchmark_weight as ready
 
 torch = ready.torch
-tensor_nvcomp = ready.tensor_nvcomp
+tensor_cucomp = ready.tensor_cucomp
 
 try:
     from safetensors.torch import load_file as safe_load_file
@@ -85,7 +85,7 @@ CONFIG_DTYPE_TO_NAME = {
 
 TIER_CHOICES = ("l1_gpu", "l2_cpu", "l3_remote_cpu", "l4_ssd")
 PACKAGE_LOADER_CHOICES = ("cpp_device", "cpp_device_pageable", "cpp_mmap")
-REMOTE_MAGIC = b"TNVCREM1"
+REMOTE_MAGIC = b"TCCPREM1"
 REMOTE_HEADER = struct.Struct("!8sQQQ")
 
 
@@ -697,7 +697,7 @@ def verify_entries(
 def package_to_remote_bytes(package: Any) -> tuple[bytes, int, int, int]:
     exp = memoryview(package.exp_payload.detach().cpu().contiguous().numpy()).cast("B").tobytes()
     sm = memoryview(package.sm_payload.detach().cpu().contiguous().numpy()).cast("B").tobytes()
-    meta = tensor_nvcomp.serialize_compression_package_meta_binary(package.meta)
+    meta = tensor_cucomp.serialize_compression_package_meta_binary(package.meta)
     payload = REMOTE_HEADER.pack(REMOTE_MAGIC, len(meta), len(exp), len(sm)) + meta + exp + sm
     return payload, len(exp), len(sm), len(meta)
 
@@ -726,12 +726,12 @@ def rebuild_package_from_remote_payload(payload: bytes | bytearray) -> tuple[Any
     sm_end = exp_end + int(sm_len)
     if sm_end != len(payload):
         raise ValueError("remote compressed payload length does not match header")
-    meta = tensor_nvcomp.deserialize_compression_package_meta_binary(
+    meta = tensor_cucomp.deserialize_compression_package_meta_binary(
         payload_view[start:meta_end].tobytes()
     )
     exp = tensor_from_payload_view(payload_view[meta_end:exp_end], torch.uint8)
     sm = tensor_from_payload_view(payload_view[exp_end:sm_end], torch.uint8)
-    package = tensor_nvcomp.CompressionPackage()
+    package = tensor_cucomp.CompressionPackage()
     package.exp_payload = exp
     package.sm_payload = sm
     package.meta = meta
@@ -828,8 +828,8 @@ def write_package_to_file(
     collect_io_metrics: bool,
 ) -> dict[str, Any]:
     temp_dir.mkdir(parents=True, exist_ok=True)
-    package_path = temp_dir / "package.tnvc"
-    result = tensor_nvcomp.save_compression_package_to_file(
+    package_path = temp_dir / "package.tccp"
+    result = tensor_cucomp.save_compression_package_to_file(
         package,
         package_path,
         collect_io_metrics=collect_io_metrics,
@@ -992,7 +992,7 @@ def compress_for_tier(
 
     t0 = time.perf_counter()
     call_t0 = time.perf_counter()
-    compression = tensor_nvcomp.tensors_split_compress(
+    compression = tensor_cucomp.tensors_split_compress(
         gpu_tensors,
         layer_names=layer_names,
         codec=codec,
@@ -1030,7 +1030,7 @@ def decompress_package(
     )
     t0 = time.perf_counter()
     call_t0 = time.perf_counter()
-    decompression = tensor_nvcomp.tensors_decompress_merge(
+    decompression = tensor_cucomp.tensors_decompress_merge(
         package,
         scheduler=scheduler,
         generate_report=bool(args.generate_report),
@@ -1160,7 +1160,7 @@ def run_one_flow(
             loader_target = "host_mmap" if package_loader == "cpp_mmap" else "device_staged"
             staging_memory = "pageable" if package_loader == "cpp_device_pageable" else "pinned"
             load_t0 = time.perf_counter()
-            load_result = tensor_nvcomp.load_compression_package_from_file(
+            load_result = tensor_cucomp.load_compression_package_from_file(
                 write_result["package_path"],
                 target=loader_target,
                 gpu=int(args.gpu),
@@ -1207,7 +1207,7 @@ def run_one_flow(
         "l1_gpu": "compressed package resident in GPU memory; fetch path is GPU decompress+merge",
         "l2_cpu": "compressed package resident in local CPU memory; fetch path stages package through tensors_decompress_merge",
         "l3_remote_cpu": "compressed package served by localhost TCP as remote CPU memory stand-in",
-        "l4_ssd": "compressed package written to temporary files, loaded by tensor_nvcomp package loader, then restored",
+        "l4_ssd": "compressed package written to temporary files, loaded by tensor_cucomp package loader, then restored",
     }[tier]
 
     del decompression
@@ -1430,7 +1430,7 @@ def write_rows_csv(path: Path, rows: Sequence[KvcacheFlowRun]) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Integrated tensor_nvcomp KV-cache benchmark: materialize a real KV cache "
+            "Integrated tensor_cucomp KV-cache benchmark: materialize a real KV cache "
             "from a local model and LongBench-v2, compress it, place the package in L1/L2/L3/L4 "
             "stand-ins, then fetch and decompress it."
         )
@@ -1621,9 +1621,9 @@ def main() -> int:
                                             )
                                             runs.append(run)
 
-    csv_path = results_dir / "tensor_nvcomp_kvcache_runs.csv"
-    summary_path = results_dir / "tensor_nvcomp_kvcache_summary.json"
-    meta_path = results_dir / "tensor_nvcomp_kvcache_meta.json"
+    csv_path = results_dir / "tensor_cucomp_kvcache_runs.csv"
+    summary_path = results_dir / "tensor_cucomp_kvcache_summary.json"
+    meta_path = results_dir / "tensor_cucomp_kvcache_meta.json"
     write_rows_csv(csv_path, runs)
     summary_path.write_text(json.dumps(summarize_runs(runs), indent=2), encoding="utf-8")
     meta = {

@@ -58,7 +58,7 @@ ENGINES=${ENGINES:-"vllm"}
 # Empty STAGES runs every stage below. Override with space-separated stage names
 # or short aliases (scbench, longbenchv2, sharegpt, ldqa_synthetic, mrc_synthetic).
 STAGES=${STAGES:-}
-SCENARIOS=${SCENARIOS:-"baseline tensor_nvcomp"}
+SCENARIOS=${SCENARIOS:-"baseline tensor_cucomp"}
 OUTPUT_ROOT=${OUTPUT_ROOT:-"$SCRIPT_DIR/results/gemma4_e4b_it_matrix"}
 RUN_ID_ROOT=${RUN_ID_ROOT:-"$(date +%Y%m%d-%H%M%S)_gemma4_e4b_it"}
 CONTINUE_ON_ERROR=${CONTINUE_ON_ERROR:-1}
@@ -164,24 +164,24 @@ if [[ -n "${MEM_FRACTION_STATIC:-}" ]]; then
   SGLANG_MEM_ARG+=(--mem-fraction-static "$MEM_FRACTION_STATIC")
 fi
 STORE_BATCH_CHUNKS_ARG=()
-if [[ -n "${TENSOR_NVCOMP_STORE_BATCH_CHUNKS:-}" ]]; then
-  STORE_BATCH_CHUNKS_ARG+=(--tensor-nvcomp-store-batch-chunks "$TENSOR_NVCOMP_STORE_BATCH_CHUNKS")
+if [[ -n "${TENSOR_CUCOMP_STORE_BATCH_CHUNKS:-}" ]]; then
+  STORE_BATCH_CHUNKS_ARG+=(--tensor-cucomp-store-batch-chunks "$TENSOR_CUCOMP_STORE_BATCH_CHUNKS")
 fi
-TENSOR_NVCOMP_BACKEND_ARG=()
-if [[ -n "${TENSOR_NVCOMP_BATCHED_CODEC_BACKEND:-}" ]]; then
-  TENSOR_NVCOMP_BACKEND_ARG+=(--batched-codec-backend "$TENSOR_NVCOMP_BATCHED_CODEC_BACKEND")
+TENSOR_CUCOMP_BACKEND_ARG=()
+if [[ -n "${TENSOR_CUCOMP_BATCHED_CODEC_BACKEND:-}" ]]; then
+  TENSOR_CUCOMP_BACKEND_ARG+=(--batched-codec-backend "$TENSOR_CUCOMP_BATCHED_CODEC_BACKEND")
 fi
-TENSOR_NVCOMP_ALGORITHM_ARG=()
-if [[ -n "${TENSOR_NVCOMP_ALGORITHM:-}" ]]; then
-  TENSOR_NVCOMP_ALGORITHM_ARG+=(--algorithm "$TENSOR_NVCOMP_ALGORITHM")
+TENSOR_CUCOMP_ALGORITHM_ARG=()
+if [[ -n "${TENSOR_CUCOMP_ALGORITHM:-}" ]]; then
+  TENSOR_CUCOMP_ALGORITHM_ARG+=(--algorithm "$TENSOR_CUCOMP_ALGORITHM")
 fi
-TENSOR_NVCOMP_EXECUTION_MODE_ARG=()
-if [[ -n "${TENSOR_NVCOMP_EXECUTION_MODE:-}" ]]; then
-  TENSOR_NVCOMP_EXECUTION_MODE_ARG+=(--execution-mode "$TENSOR_NVCOMP_EXECUTION_MODE")
+TENSOR_CUCOMP_EXECUTION_MODE_ARG=()
+if [[ -n "${TENSOR_CUCOMP_EXECUTION_MODE:-}" ]]; then
+  TENSOR_CUCOMP_EXECUTION_MODE_ARG+=(--execution-mode "$TENSOR_CUCOMP_EXECUTION_MODE")
 fi
-TENSOR_NVCOMP_CODEC_CHUNK_SIZE_ARG=()
-if [[ -n "${TENSOR_NVCOMP_CODEC_CHUNK_SIZE:-}" ]]; then
-  TENSOR_NVCOMP_CODEC_CHUNK_SIZE_ARG+=(--codec-chunk-size "$TENSOR_NVCOMP_CODEC_CHUNK_SIZE")
+TENSOR_CUCOMP_CODEC_CHUNK_SIZE_ARG=()
+if [[ -n "${TENSOR_CUCOMP_CODEC_CHUNK_SIZE:-}" ]]; then
+  TENSOR_CUCOMP_CODEC_CHUNK_SIZE_ARG+=(--codec-chunk-size "$TENSOR_CUCOMP_CODEC_CHUNK_SIZE")
 fi
 
 # Full experiment matrix defaults. Override individual variables directly when
@@ -250,10 +250,10 @@ TENSOR_PARALLEL_SIZE       $TENSOR_PARALLEL_SIZE
 TOKENS_PER_GB_KVCACHE      $TOKENS_PER_GB_KVCACHE
 RETAIN_PREFETCHED_SWEEP    $RETAIN_PREFETCHED_SWEEP
 GPU_MEMORY_UTILIZATION     $GPU_MEMORY_UTILIZATION
-TENSOR_NVCOMP_ALGORITHM    ${TENSOR_NVCOMP_ALGORITHM:-ans}
-TENSOR_NVCOMP_EXEC_MODE    ${TENSOR_NVCOMP_EXECUTION_MODE:-single_stream}
-TENSOR_NVCOMP_CODEC_CHUNK  ${TENSOR_NVCOMP_CODEC_CHUNK_SIZE:-default}
-TENSOR_NVCOMP_BACKEND      ${TENSOR_NVCOMP_BATCHED_CODEC_BACKEND:-low_level}
+TENSOR_CUCOMP_ALGORITHM    ${TENSOR_CUCOMP_ALGORITHM:-ans}
+TENSOR_CUCOMP_EXEC_MODE    ${TENSOR_CUCOMP_EXECUTION_MODE:-single_stream}
+TENSOR_CUCOMP_CODEC_CHUNK  ${TENSOR_CUCOMP_CODEC_CHUNK_SIZE:-default}
+TENSOR_CUCOMP_BACKEND      ${TENSOR_CUCOMP_BATCHED_CODEC_BACKEND:-low_level}
 TRUST_REMOTE_CODE          $TRUST_REMOTE_CODE
 GEMMA_FORCE_BF16           $GEMMA_FORCE_BF16
 KV estimate (E4B hybrid)   unique_layers=$((GEMMA_NUM_LAYERS - GEMMA_NUM_KV_SHARED_LAYERS))/${GEMMA_NUM_LAYERS}, sliding=${GEMMA_SLIDING_LAYERS}x${GEMMA_SLIDING_KV_HEADS}h@${GEMMA_SLIDING_HEAD_DIM}, global=${GEMMA_GLOBAL_LAYERS}x${GEMMA_GLOBAL_KV_HEADS}h@${GEMMA_GLOBAL_HEAD_DIM} (K=V), dtype=${GEMMA_KV_DTYPE_BYTES}B, TP=$TENSOR_PARALLEL_SIZE
@@ -273,8 +273,8 @@ CFG
 
 script_for_engine() {
   case "$1" in
-    vllm) echo "benchmark_vllm_lmcache_tensornvcomp.py" ;;
-    sglang) echo "benchmark_sglang_lmcache_tensornvcomp.py" ;;
+    vllm) echo "benchmark_vllm_lmcache_tensor_cucomp.py" ;;
+    sglang) echo "benchmark_sglang_lmcache_tensor_cucomp.py" ;;
     *) echo "Unsupported engine: $1" >&2; return 2 ;;
   esac
 }
@@ -298,10 +298,10 @@ set_common_args() {
     "${VLLM_MEM_ARG[@]}"
     "${SGLANG_MEM_ARG[@]}"
     "${STORE_BATCH_CHUNKS_ARG[@]}"
-    "${TENSOR_NVCOMP_BACKEND_ARG[@]}"
-    "${TENSOR_NVCOMP_ALGORITHM_ARG[@]}"
-    "${TENSOR_NVCOMP_EXECUTION_MODE_ARG[@]}"
-    "${TENSOR_NVCOMP_CODEC_CHUNK_SIZE_ARG[@]}"
+    "${TENSOR_CUCOMP_BACKEND_ARG[@]}"
+    "${TENSOR_CUCOMP_ALGORITHM_ARG[@]}"
+    "${TENSOR_CUCOMP_EXECUTION_MODE_ARG[@]}"
+    "${TENSOR_CUCOMP_CODEC_CHUNK_SIZE_ARG[@]}"
   )
   if [[ -n "$MAX_MODEL_LEN" ]]; then
     COMMON_ARGS+=(--max-model-len "$MAX_MODEL_LEN")
@@ -467,15 +467,15 @@ run_benchmark() {
   if scenario_selected baseline; then
     run_benchmark_for_scenarios "$engine" "${label}_baseline" "baseline" "$@"
   fi
-  if scenario_selected tensor_nvcomp; then
+  if scenario_selected tensor_cucomp; then
     for retain in $RETAIN_PREFETCHED_SWEEP; do
       local retain_args=("$@")
       local suffix
       suffix=$(retain_label "$retain")
       case "$retain" in
-        1|true|on|ON) retain_args+=(--tensor-nvcomp-retain-prefetched) ;;
+        1|true|on|ON) retain_args+=(--tensor-cucomp-retain-prefetched) ;;
       esac
-      run_benchmark_for_scenarios "$engine" "${label}_tensor_nvcomp_${suffix}" "tensor_nvcomp" "${retain_args[@]}"
+      run_benchmark_for_scenarios "$engine" "${label}_tensor_cucomp_${suffix}" "tensor_cucomp" "${retain_args[@]}"
     done
   fi
 }

@@ -2,12 +2,12 @@
 
 This directory uses one project-owned deployment image:
 
-- `docker/Dockerfile.tensor_nvcomp_e2e`
+- `docker/Dockerfile.tensor_cucomp_e2e`
 
 The image contains two isolated conda environments in the same container:
 
-- `vllm`: vLLM + LMCache + tensor_nvcomp
-- `sglang`: SGLang + LMCache + tensor_nvcomp
+- `vllm`: vLLM + LMCache + TensorCuComp
+- `sglang`: SGLang + LMCache + TensorCuComp
 
 Do not use upstream vLLM/SGLang Dockerfiles for this deployment path. The
 reproducible build entry point is the workspace-level Dockerfile above.
@@ -40,7 +40,7 @@ This Dockerfile uses:
 - fixed nvCOMP archive URLs and SHA-256 values selected by Docker
   `TARGETARCH`;
 - released vLLM and SGLang wheels installed from Python package indexes;
-- local LMCache and tensor_nvcomp source trees copied from this workspace;
+- local LMCache and TensorCuComp source trees copied from this workspace;
 - explicit source-tree version override for LMCache.
 
 The expected source layout is:
@@ -48,10 +48,10 @@ The expected source layout is:
 ```text
 src/
   LMCache-v0.5.0/
-  tensor_nvcomp/
+  tensor_cucomp/
 ```
 
-Only `src/LMCache-v0.5.0` and `src/tensor_nvcomp` are copied into the
+Only `src/LMCache-v0.5.0` and `src/tensor_cucomp` are copied into the
 image. The root `.dockerignore` excludes `model/`, `dataset/`, `benchmarks/`,
 and `ref/` so the build context stays small and reproducible.
 
@@ -61,9 +61,9 @@ Run from the `cdc/` workspace root:
 
 ```bash
 DOCKER_BUILDKIT=1 docker build \
-  -t tensor_nvcomp_e2e:local \
-  -f docker/Dockerfile.tensor_nvcomp_e2e \
-  --build-arg TENSOR_NVCOMP_CUDA_ARCHS="86" \
+  -t tensor_cucomp_e2e:local \
+  -f docker/Dockerfile.tensor_cucomp_e2e \
+  --build-arg TENSOR_CUCOMP_CUDA_ARCHS="86" \
   .
 ```
 
@@ -80,9 +80,9 @@ uses Hopper SM 90:
 ```bash
 DOCKER_BUILDKIT=1 docker build \
   --platform linux/arm64 \
-  -t tensor_nvcomp_e2e:arm64 \
-  -f docker/Dockerfile.tensor_nvcomp_e2e \
-  --build-arg TENSOR_NVCOMP_CUDA_ARCHS="90" \
+  -t tensor_cucomp_e2e:arm64 \
+  -f docker/Dockerfile.tensor_cucomp_e2e \
+  --build-arg TENSOR_CUCOMP_CUDA_ARCHS="90" \
   .
 ```
 
@@ -95,9 +95,9 @@ For multi-GPU fleets, pass the architecture list explicitly:
 
 ```bash
 DOCKER_BUILDKIT=1 docker build \
-  -t tensor_nvcomp_e2e:local \
-  -f docker/Dockerfile.tensor_nvcomp_e2e \
-  --build-arg TENSOR_NVCOMP_CUDA_ARCHS="80;86;89;90" \
+  -t tensor_cucomp_e2e:local \
+  -f docker/Dockerfile.tensor_cucomp_e2e \
+  --build-arg TENSOR_CUCOMP_CUDA_ARCHS="80;86;89;90" \
   .
 ```
 
@@ -115,16 +115,16 @@ aiohttp
 ```
 
 This Dockerfile intentionally no longer supports compiling vLLM or SGLang from
-the local source trees. LMCache and tensor_nvcomp are still built from this
+the local source trees. LMCache and TensorCuComp are still built from this
 workspace.
 
-Keep `LMCACHE_TORCH_CUDA_ARCH_LIST` and `TENSOR_NVCOMP_CUDA_ARCHS` aligned with
+Keep `LMCACHE_TORCH_CUDA_ARCH_LIST` and `TENSOR_CUCOMP_CUDA_ARCHS` aligned with
 the same deployment GPU target. `LMCACHE_TORCH_CUDA_ARCH_LIST` is also exported
-as `TORCH_CUDA_ARCH_LIST` while building tensor_nvcomp, because PyTorch's CMake
+as `TORCH_CUDA_ARCH_LIST` while building TensorCuComp, because PyTorch's CMake
 files otherwise try to autodetect GPU architectures during Docker build and may
 add unsupported legacy targets such as `compute_50` on CUDA 13. For example, use
-`LMCACHE_TORCH_CUDA_ARCH_LIST="8.6"` with `TENSOR_NVCOMP_CUDA_ARCHS="86"`, or
-`LMCACHE_TORCH_CUDA_ARCH_LIST="9.0"` with `TENSOR_NVCOMP_CUDA_ARCHS="90"`.
+`LMCACHE_TORCH_CUDA_ARCH_LIST="8.6"` with `TENSOR_CUCOMP_CUDA_ARCHS="86"`, or
+`LMCACHE_TORCH_CUDA_ARCH_LIST="9.0"` with `TENSOR_CUCOMP_CUDA_ARCHS="90"`.
 
 If `apt-get update` times out on `archive.ubuntu.com`,
 `security.ubuntu.com`, or `developer.download.nvidia.com`, the build machine
@@ -133,9 +133,9 @@ Use reachable mirrors explicitly. For example:
 
 ```bash
 DOCKER_BUILDKIT=1 docker build \
-  -t tensor_nvcomp_e2e:local \
-  -f docker/Dockerfile.tensor_nvcomp_e2e \
-  --build-arg TENSOR_NVCOMP_CUDA_ARCHS="86" \
+  -t tensor_cucomp_e2e:local \
+  -f docker/Dockerfile.tensor_cucomp_e2e \
+  --build-arg TENSOR_CUCOMP_CUDA_ARCHS="86" \
   --build-arg UBUNTU_APT_MIRROR="https://mirrors.tuna.tsinghua.edu.cn/ubuntu" \
   --build-arg CONDA_MAIN_CHANNEL="https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main" \
   --build-arg CONDA_R_CHANNEL="https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r" \
@@ -155,9 +155,9 @@ If downloading the nvCOMP archive from NVIDIA CDN times out during the
 
 ```bash
 DOCKER_BUILDKIT=1 docker build --network=host \
-  -t tensor_nvcomp_e2e:local \
-  -f docker/Dockerfile.tensor_nvcomp_e2e \
-  --build-arg TENSOR_NVCOMP_CUDA_ARCHS="86" \
+  -t tensor_cucomp_e2e:local \
+  -f docker/Dockerfile.tensor_cucomp_e2e \
+  --build-arg TENSOR_CUCOMP_CUDA_ARCHS="86" \
   --build-arg NVIDIA_DOWNLOAD_BASE_URL="https://developer.download.nvidia.cn" \
   .
 ```
@@ -190,38 +190,38 @@ docker run --rm -it --gpus all --ipc=host \
   -v "$PWD/model":/workspace/model \
   -v "$PWD/dataset":/workspace/dataset \
   -v "$PWD/benchmarks":/workspace/benchmarks \
-  tensor_nvcomp_e2e:local
+  tensor_cucomp_e2e:local
 ```
 
 Inside the container, choose the serving stack:
 
 ```bash
 conda activate vllm
-python -c "import vllm, lmcache, tensor_nvcomp; print('vllm env ok')"
+python -c "import vllm, lmcache, tensor_cucomp; print('vllm env ok')"
 ```
 
 ```bash
 conda activate sglang
-python -c "import sglang, lmcache, tensor_nvcomp; print('sglang env ok')"
+python -c "import sglang, lmcache, tensor_cucomp; print('sglang env ok')"
 ```
 
 Convenience wrappers are also installed:
 
 ```bash
-cdc-vllm python -c "import vllm, lmcache, tensor_nvcomp"
-cdc-sglang python -c "import sglang, lmcache, tensor_nvcomp"
+cdc-vllm python -c "import vllm, lmcache, tensor_cucomp"
+cdc-sglang python -c "import sglang, lmcache, tensor_cucomp"
 ```
 
 ## Example Entrypoints
 
 The import checks above only prove that the packages are installed. To route KV
-cache traffic through LMCache and tensor_nvcomp, run an LMCache MP server with
-`--tensor-nvcomp-mode` and point the serving framework at that server.
+cache traffic through LMCache and TensorCuComp, run an LMCache MP server with
+`--tensor-cucomp-mode` and point the serving framework at that server.
 
 Minimal LMCache config:
 
 ```bash
-cat >/workspace/lmcache_tensor_nvcomp.yaml <<'YAML'
+cat >/workspace/lmcache_tensor_cucomp.yaml <<'YAML'
 mp_host: 127.0.0.1
 mp_port: 6555
 chunk_size: 256
@@ -232,14 +232,14 @@ remote_serde: naive
 YAML
 ```
 
-`chunk_size` is LMCache's token chunk size. tensor_nvcomp codec options are
-passed to the MP server with `--tensor-nvcomp-mode`.
+`chunk_size` is LMCache's token chunk size. TensorCuComp codec options are
+passed to the MP server with `--tensor-cucomp-mode`.
 
 Start the LMCache MP server:
 
 ```bash
 conda activate vllm
-export LMCACHE_CONFIG_FILE=/workspace/lmcache_tensor_nvcomp.yaml
+export LMCACHE_CONFIG_FILE=/workspace/lmcache_tensor_cucomp.yaml
 python -m lmcache.v1.multiprocess.http_server \
   --http-host 127.0.0.1 \
   --http-port 8080 \
@@ -249,10 +249,10 @@ python -m lmcache.v1.multiprocess.http_server \
   --l1-size-gb 20 \
   --l1-init-size-gb 20 \
   --l2-adapter '{"type":"fs","base_path":"/tmp/lmcache_l2_fs"}' \
-  --tensor-nvcomp-mode '{"type":"tensor_nvcomp","algorithm":"ans","execution_mode":"single_stream","batched_codec_backend":"low_level","codec_chunk_size":65536,"workspace_reuse":true,"generate_report":false,"retain_prefetched":false}' &
+  --tensor-cucomp-mode '{"type":"tensor_cucomp","algorithm":"ans","execution_mode":"single_stream","batched_codec_backend":"low_level","codec_chunk_size":65536,"workspace_reuse":true,"generate_report":false,"retain_prefetched":false}' &
 ```
 
-vLLM with LMCache + tensor_nvcomp:
+vLLM with LMCache + TensorCuComp:
 
 ```bash
 conda activate vllm
@@ -264,7 +264,7 @@ Do not set `kv_connector_extra_config.use_native=true` for this path. In vLLM
 0.24.0, `use_native=true` switches to vLLM's bundled LMCache integration and can
 bypass the locally installed LMCache package.
 
-SGLang with LMCache + tensor_nvcomp uses SGLang's LMCache MP connector. Reuse
+SGLang with LMCache + TensorCuComp uses SGLang's LMCache MP connector. Reuse
 the LMCache MP server above, then point SGLang at the same YAML file:
 
 ```bash
@@ -272,12 +272,12 @@ conda activate sglang
 python -m sglang.launch_server \
   --model-path /workspace/model/Qwen/Qwen3-4B-Instruct-2507 \
   --enable-lmcache \
-  --lmcache-config-file /workspace/lmcache_tensor_nvcomp.yaml \
+  --lmcache-config-file /workspace/lmcache_tensor_cucomp.yaml \
   --page-size 1
 ```
 
 This Dockerfile installs released vLLM/SGLang wheels. The custom behavior comes
-from the locally built LMCache and tensor_nvcomp packages.
+from the locally built LMCache and TensorCuComp packages.
 
 ## Build Arguments
 
@@ -303,7 +303,7 @@ from the locally built LMCache and tensor_nvcomp packages.
 | `DATASETS_VERSION` | `4.8.5` | Hugging Face `datasets` version installed for the LongBench-based E2E benchmark scripts. |
 | `FSSPEC_VERSION` | `2026.2.0` | `fsspec` version pinned to satisfy `datasets` while preventing later dependency installs from upgrading it. |
 | `LMCACHE_TORCH_CUDA_ARCH_LIST` | `8.6` | CUDA architectures compiled by LMCache, using PyTorch format such as `8.6` or `8.0;8.6;9.0`. |
-| `TENSOR_NVCOMP_CUDA_ARCHS` | `86` | CUDA architectures for tensor_nvcomp. |
+| `TENSOR_CUCOMP_CUDA_ARCHS` | `86` | CUDA architectures for TensorCuComp. |
 | `NVCOMP_VERSION` | `5.2.0.10` | nvCOMP CUDA 13 archive version. |
 | `NVCOMP_SHA256_AMD64` | pinned digest | Verifies nvCOMP `linux-x86_64` archive. |
 | `NVCOMP_SHA256_ARM64` | pinned digest | Verifies nvCOMP `linux-sbsa` archive. |
@@ -311,12 +311,12 @@ from the locally built LMCache and tensor_nvcomp packages.
 
 ## Notes
 
-- `tensor_nvcomp` is built once inside each conda environment so the extension
+- TensorCuComp is built once inside each conda environment so the extension
   links against that environment's exact Torch installation.
 - Miniconda and nvCOMP downloads are architecture-aware for `linux/amd64` and
   `linux/arm64`. The full vLLM/SGLang dependency stack may still contain
   third-party wheels that are less available on arm64; if an arm64 build fails,
-  check the failing Python wheel before changing tensor_nvcomp.
+  check the failing Python wheel before changing TensorCuComp.
 - LMCache is installed without the unpinned `torch` line from
   `requirements/common.txt`; the serving framework's Torch remains the source
   of truth.

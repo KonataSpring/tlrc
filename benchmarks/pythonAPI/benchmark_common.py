@@ -19,11 +19,11 @@ except Exception as exc:  # pragma: no cover
     ) from exc
 
 try:
-    import tensor_nvcomp
+    import tensor_cucomp
 except Exception as exc:  # pragma: no cover
     raise SystemExit(
-        "Failed to import tensor_nvcomp. Install it first from the sibling repository, for example:\n"
-        "  cd ../../src/tensor_nvcomp/python\n"
+        "Failed to import tensor_cucomp. Install it first from the sibling repository, for example:\n"
+        "  cd ../../src/tensor_cucomp/python\n"
         "  pip install --no-build-isolation --no-deps ."
     ) from exc
 
@@ -40,31 +40,31 @@ SUPPORTED_DTYPES = {
 }
 
 ALL_ALGORITHMS = [
-    tensor_nvcomp.CodecAlgorithm.ANS,
-    tensor_nvcomp.CodecAlgorithm.BITCOMP,
-    tensor_nvcomp.CodecAlgorithm.CASCADED,
-    tensor_nvcomp.CodecAlgorithm.GDEFLATE,
-    tensor_nvcomp.CodecAlgorithm.DEFLATE,
-    tensor_nvcomp.CodecAlgorithm.LZ4,
-    tensor_nvcomp.CodecAlgorithm.SNAPPY,
-    tensor_nvcomp.CodecAlgorithm.ZSTD,
+    tensor_cucomp.CodecAlgorithm.ANS,
+    tensor_cucomp.CodecAlgorithm.BITCOMP,
+    tensor_cucomp.CodecAlgorithm.CASCADED,
+    tensor_cucomp.CodecAlgorithm.GDEFLATE,
+    tensor_cucomp.CodecAlgorithm.DEFLATE,
+    tensor_cucomp.CodecAlgorithm.LZ4,
+    tensor_cucomp.CodecAlgorithm.SNAPPY,
+    tensor_cucomp.CodecAlgorithm.ZSTD,
 ]
 
 ALGORITHM_BY_NAME = {str(algo.name).lower(): algo for algo in ALL_ALGORITHMS}
 
 CHECKSUM_POLICY_BY_NAME = {
-    "no_checksum": tensor_nvcomp.ChecksumPolicy.NO_CHECKSUM,
-    "compute_and_verify": tensor_nvcomp.ChecksumPolicy.COMPUTE_AND_VERIFY,
+    "no_checksum": tensor_cucomp.ChecksumPolicy.NO_CHECKSUM,
+    "compute_and_verify": tensor_cucomp.ChecksumPolicy.COMPUTE_AND_VERIFY,
 }
 
 BITSTREAM_KIND_BY_NAME = {
-    "nvcomp_native": tensor_nvcomp.BitstreamKind.NVCOMP_NATIVE,
-    "raw": tensor_nvcomp.BitstreamKind.RAW,
+    "nvcomp_native": tensor_cucomp.BitstreamKind.NVCOMP_NATIVE,
+    "raw": tensor_cucomp.BitstreamKind.RAW,
 }
 
 ANS_SCHEME_BY_NAME = {
-    "auto": tensor_nvcomp.ANSCompressionType.AUTO,
-    "rans": tensor_nvcomp.ANSCompressionType.RANS,
+    "auto": tensor_cucomp.ANSCompressionType.AUTO,
+    "rans": tensor_cucomp.ANSCompressionType.RANS,
 }
 
 DECOMPRESS_BACKEND_CHOICES = [
@@ -79,9 +79,9 @@ DECOMPRESS_BACKEND_CHOICES = [
 ]
 
 EXECUTION_MODE_BY_NAME = {
-    "sequential": tensor_nvcomp.ExecutionMode.SEQUENTIAL,
-    "single_stream": tensor_nvcomp.ExecutionMode.SINGLE_STREAM,
-    "multi_stream": tensor_nvcomp.ExecutionMode.MULTI_STREAM,
+    "sequential": tensor_cucomp.ExecutionMode.SEQUENTIAL,
+    "single_stream": tensor_cucomp.ExecutionMode.SINGLE_STREAM,
+    "multi_stream": tensor_cucomp.ExecutionMode.MULTI_STREAM,
 }
 
 DEFAULT_EXECUTION_MODE = "single_stream"
@@ -750,7 +750,7 @@ def codec_for_algorithm(
     args: argparse.Namespace | None = None,
     chunk_size_override: int | None = None,
 ) -> Any:
-    codec = tensor_nvcomp.CodecOptions()
+    codec = tensor_cucomp.CodecOptions()
     codec.algorithm = algorithm
     if args is None:
         return codec
@@ -790,9 +790,9 @@ def scheduler_for_algorithm(
     algorithm: Any,
     args: argparse.Namespace | None = None,
 ) -> Any:
-    scheduler = tensor_nvcomp.SchedulerOptions()
+    scheduler = tensor_cucomp.SchedulerOptions()
     if args is None or args.execution_mode is None:
-        scheduler.execution_mode = tensor_nvcomp.ExecutionMode.SINGLE_STREAM
+        scheduler.execution_mode = tensor_cucomp.ExecutionMode.SINGLE_STREAM
     else:
         scheduler.execution_mode = EXECUTION_MODE_BY_NAME[args.execution_mode]
     if args is not None and args.max_concurrent_streams is not None:

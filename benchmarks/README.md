@@ -1,10 +1,10 @@
-# tensor_nvcomp Benchmarks
+# TensorCuComp Benchmarks
 
-This directory contains the benchmark suite around `tensor_nvcomp`.
+This directory contains the benchmark suite around TensorCuComp.
 
-- [`pythonAPI/`](./pythonAPI/README.md): integrated tensor_nvcomp weight and KV-cache package benchmarks.
+- [`pythonAPI/`](./pythonAPI/README.md): integrated TensorCuComp weight and KV-cache package benchmarks.
 - [`helper/`](./helper/README.md): dataset preparation helpers.
-- [`LMCache_e2e/`](./LMCache_e2e/README.md): online vLLM/SGLang + LMCache + tensor_nvcomp end-to-end serving benchmarks.
+- [`LMCache_e2e/`](./LMCache_e2e/README.md): online vLLM/SGLang + LMCache + TensorCuComp end-to-end serving benchmarks.
 - `cppAPI/`: reserved for C++ benchmark entrypoints.
 
 ## Workspace Layout
@@ -15,7 +15,7 @@ Run commands from a workspace with this sibling layout:
 <workspace>/
   benchmarks/
   src/
-    tensor_nvcomp/
+    tensor_cucomp/
     LMCache-v0.5.0/
   model/
   dataset/
@@ -50,7 +50,7 @@ For non-Docker runs, install the serving packages with the pinned versions used 
 - `vllm==0.24.0`
 - `sglang[all]==0.5.14`
 - local `LMCache-v0.5.0`
-- local `tensor_nvcomp`
+- local TensorCuComp
 
 Using separate environments for vLLM and SGLang is strongly recommended because their dependency stacks are not identical.
 
@@ -86,13 +86,13 @@ pip install \
   --extra-index-url https://pypi.ngc.nvidia.com
 ```
 
-Install `tensor_nvcomp` inside each environment that will run benchmarks. Set the architecture values for your GPU; `86` / `8.6` are appropriate for RTX 3090 and RTX A6000:
+Install TensorCuComp inside each environment that will run benchmarks. Set the architecture values for your GPU; `86` / `8.6` are appropriate for RTX 3090 and RTX A6000:
 
 ```bash
-cd <workspace>/src/tensor_nvcomp/python
+cd <workspace>/src/tensor_cucomp/python
 TORCH_CUDA_ARCH_LIST="8.6" \
 pip install -v --no-build-isolation --no-deps \
-  --config-settings=cmake.define.TENSOR_NVCOMP_CUDA_ARCHITECTURES="86" \
+  --config-settings=cmake.define.TENSOR_CUCOMP_CUDA_ARCHITECTURES="86" \
   .
 ```
 
@@ -113,7 +113,7 @@ pip install --no-build-isolation --no-deps .
 rm /tmp/lmcache-common-no-torch.txt
 ```
 
-Repeat the `tensor_nvcomp` and LMCache install steps in both `vllm` and `sglang` environments if you plan to run both engines.
+Repeat the TensorCuComp and LMCache install steps in both `vllm` and `sglang` environments if you plan to run both engines.
 
 ## Models
 
@@ -158,7 +158,7 @@ The benchmark runners do not download models or datasets during timed runs. If a
 
 ## Common Entry Points
 
-Run the integrated tensor_nvcomp weight benchmark:
+Run the integrated TensorCuComp weight benchmark:
 
 ```bash
 cd <workspace>/benchmarks/pythonAPI
@@ -169,9 +169,9 @@ python benchmark_weight.py \
   --execution-modes single_stream
 ```
 
-This flow compresses weights, writes a temporary package, restores the requested scope, records results under `benchmarks/pythonAPI/results/tensor_nvcomp_weight/<model_name>/`, and deletes the temporary package before moving to the next flow.
+This flow compresses weights, writes a temporary package, restores the requested scope, records results under `benchmarks/pythonAPI/results/tensor_cucomp_weight/<model_name>/`, and deletes the temporary package before moving to the next flow.
 
-Run the integrated tensor_nvcomp KV-cache benchmark:
+Run the integrated TensorCuComp KV-cache benchmark:
 
 ```bash
 cd <workspace>/benchmarks/pythonAPI
@@ -186,13 +186,13 @@ python benchmark_kvcache.py \
   --tiers l1_gpu l2_cpu l3_remote_cpu l4_ssd
 ```
 
-This flow generates KV cache from LongBench-v2, writes temporary raw KV safetensors, compresses it, restores it from each selected tier, records results under `benchmarks/pythonAPI/results/tensor_nvcomp_kvcache/<model_name>/`, and deletes temporary files automatically.
+This flow generates KV cache from LongBench-v2, writes temporary raw KV safetensors, compresses it, restores it from each selected tier, records results under `benchmarks/pythonAPI/results/tensor_cucomp_kvcache/<model_name>/`, and deletes temporary files automatically.
 
 Run online E2E benchmarks:
 
 ```bash
 cd <workspace>/benchmarks/LMCache_e2e
-python benchmark_vllm_lmcache_tensornvcomp.py \
+python benchmark_vllm_lmcache_tensor_cucomp.py \
   --model-name Qwen/Qwen3-4B-Instruct-2507
 ```
 

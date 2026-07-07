@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""tensor_nvcomp compressed-at-rest controller for LMCache MP mode."""
+"""tensor_cucomp compressed-at-rest controller for LMCache MP mode."""
 
-# ------------------for lmcache+tensor_nvcomp------------------
+# ------------------for lmcache+tensor_cucomp------------------
 from __future__ import annotations
 
 from importlib import import_module
@@ -18,31 +18,31 @@ from lmcache.v1.distributed.l1_compression_blob import (
     _byte_layout_desc,
     _logical_bytes,
 )
-from lmcache.v1.distributed.l1_compression_metrics import TensorNvcompMetrics
+from lmcache.v1.distributed.l1_compression_metrics import TensorCuCompMetrics
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 
 if TYPE_CHECKING:
-    from lmcache.v1.distributed.config import TensorNvcompModeConfig
+    from lmcache.v1.distributed.config import TensorCuCompModeConfig
     from lmcache.v1.distributed.l1_manager import L1Manager
 
 logger = init_logger(__name__)
 
 
 class L1CompressionController:
-    """Runs tensor_nvcomp directly from LMCache GPU staging slots."""
+    """Runs tensor_cucomp directly from LMCache GPU staging slots."""
 
     def __init__(
-        self, l1_manager: "L1Manager", config: "TensorNvcompModeConfig"
+        self, l1_manager: "L1Manager", config: "TensorCuCompModeConfig"
     ) -> None:
-        if config.type != "tensor_nvcomp":
-            raise ValueError(f"unsupported tensor_nvcomp mode type: {config.type!r}")
-        module = import_module("tensor_nvcomp.integrations.lmcache")
-        self._codec = module.create_tensor_nvcomp_blob_codec(config.kwargs)
+        if config.type != "tensor_cucomp":
+            raise ValueError(f"unsupported tensor_cucomp mode type: {config.type!r}")
+        module = import_module("tensor_cucomp.integrations.lmcache")
+        self._codec = module.create_tensor_cucomp_blob_codec(config.kwargs)
         self._store_batch_chunks = config.store_batch_chunks
         self._l1_manager = l1_manager
-        self._metrics = TensorNvcompMetrics()
+        self._metrics = TensorCuCompMetrics()
         self._event_bus = get_event_bus()
 
     @property
@@ -72,7 +72,7 @@ class L1CompressionController:
             gather_enqueue_ms=gather_enqueue_ms,
         )
         self._publish_metrics_event(
-            EventType.TENSOR_NVCOMP_STORE_GATHER,
+            EventType.TENSOR_CUCOMP_STORE_GATHER,
             {
                 "batch_size": int(batch_size),
                 "gather_ms": float(gather_ms),
@@ -447,7 +447,7 @@ class L1CompressionController:
             blob_write_ms = (time.perf_counter() - write_t0) * 1000.0
             if written != serialized_size:
                 raise ValueError(
-                    f"tensor_nvcomp blob writer returned {written} bytes, "
+                    f"tensor_cucomp blob writer returned {written} bytes, "
                     f"expected {serialized_size}"
                 )
             return (
@@ -531,7 +531,7 @@ class L1CompressionController:
                 copy_ms=copy_ms,
             )
             self._publish_metrics_event(
-                EventType.TENSOR_NVCOMP_PREFETCH_COMPACT,
+                EventType.TENSOR_CUCOMP_PREFETCH_COMPACT,
                 {
                     "attempt_count": 1,
                     "success_count": 1 if success else 0,
@@ -561,7 +561,7 @@ class L1CompressionController:
         blob_write_ms: float,
     ) -> None:
         self._publish_metrics_event(
-            EventType.TENSOR_NVCOMP_STORE,
+            EventType.TENSOR_CUCOMP_STORE,
             {
                 "attempt_count": int(attempt_count),
                 "success_count": int(success_count),
@@ -589,7 +589,7 @@ class L1CompressionController:
         decompress_ms: float,
     ) -> None:
         self._publish_metrics_event(
-            EventType.TENSOR_NVCOMP_RETRIEVE,
+            EventType.TENSOR_CUCOMP_RETRIEVE,
             {
                 "attempt_count": int(attempt_count),
                 "success_count": int(success_count),
@@ -607,4 +607,4 @@ class L1CompressionController:
         if self._event_bus.has_subscribers(event_type):
             self._event_bus.publish(Event(event_type=event_type, metadata=metadata))
 
-# ------------------for lmcache+tensor_nvcomp------------------
+# ------------------for lmcache+tensor_cucomp------------------

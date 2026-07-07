@@ -4,10 +4,10 @@ from __future__ import annotations
 from pathlib import Path
 
 
-PAYLOAD_DIRNAME = "tensor_nvcomp"
+PAYLOAD_DIRNAME = "tensor_cucomp"
 RESULT_DIRNAME = "results"
-WEIGHT_RESULT_DIRNAME = "tensor_nvcomp_weight"
-KVCACHE_RESULT_DIRNAME = "tensor_nvcomp_kvcache"
+WEIGHT_RESULT_DIRNAME = "tensor_cucomp_weight"
+KVCACHE_RESULT_DIRNAME = "tensor_cucomp_kvcache"
 
 def sanitize_token(value: str) -> str:
     out: list[str] = []

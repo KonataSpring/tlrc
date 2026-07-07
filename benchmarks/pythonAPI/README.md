@@ -1,6 +1,6 @@
-# tensor_nvcomp PythonAPI Benchmarks
+# TensorCuComp PythonAPI Benchmarks
 
-This folder contains benchmarks that call the public `tensor_nvcomp` Python API directly. Run commands from this directory:
+This folder contains benchmarks that call the public `tensor_cucomp` Python API directly. Run commands from this directory:
 
 ```bash
 cd <workspace>/benchmarks/pythonAPI
@@ -24,8 +24,8 @@ The new weight benchmark is a single integrated flow:
 ```text
 model tensors
   -> tensors_split_compress
-  -> temporary single-file .tnvc package
-  -> tensor_nvcomp package loader
+  -> temporary single-file .tccp package
+  -> TensorCuComp package loader
   -> tensors_decompress_merge for single layer / selected layers / full model
   -> delete temporary package file
 ```
@@ -34,10 +34,10 @@ Output is written to a stable per-configuration directory (re-running the same
 model + scope overwrites the same files):
 
 ```text
-<workspace>/benchmarks/pythonAPI/results/tensor_nvcomp_weight/<model_name>/<scope>/
-  tensor_nvcomp_weight_runs.csv
-  tensor_nvcomp_weight_summary.json
-  tensor_nvcomp_weight_meta.json
+<workspace>/benchmarks/pythonAPI/results/tensor_cucomp_weight/<model_name>/<scope>/
+  tensor_cucomp_weight_runs.csv
+  tensor_cucomp_weight_summary.json
+  tensor_cucomp_weight_meta.json
 ```
 
 For example, `run_weight_matrix.sh` writes
@@ -84,7 +84,7 @@ Important options:
 - `--scope`: `single_layer`, `layer_window`, `all_layers`, or `full_model`.
 - `--package-loader`: `cpp_device`, `cpp_device_pageable`, or `cpp_mmap`. Weight and KV-cache benchmarks default to `cpp_mmap`.
 - `--workspace-reuse`: defaults to `1` for the weight and KV-cache benchmarks.
-- `--generate-report`: defaults to `0`. Enable it only for diagnostic runs that need tensor_nvcomp internal report fields. Package loader/save I/O metrics are automatically enabled with `collect_io_metrics=generate_report`.
+- `--generate-report`: defaults to `0`. Enable it only for diagnostic runs that need TensorCuComp internal report fields. Package loader/save I/O metrics are automatically enabled with `collect_io_metrics=generate_report`.
 - `--verify`: defaults to `0`. Set to `1` to compare restored tensors with raw model tensors after timing.
 
 The temporary package file is deleted after each measured flow, not at the end of the whole benchmark.
@@ -95,10 +95,10 @@ Default full sweep:
 bash run_weight_matrix.sh
 ```
 
-This sweeps `Qwen/Qwen3-1.7B` and `Qwen/Qwen3-4B-Instruct-2507`, all tensor_nvcomp algorithms, chunk sizes `16384 32768 65536`, LOW_LEVEL backend, `sequential` and `single_stream`, plus `single_layer` (`model.layers.0`) and `full_model` restore scopes. Logs are written under:
+This sweeps `Qwen/Qwen3-1.7B` and `Qwen/Qwen3-4B-Instruct-2507`, all TensorCuComp algorithms, chunk sizes `16384 32768 65536`, LOW_LEVEL backend, `sequential` and `single_stream`, plus `single_layer` (`model.layers.0`) and `full_model` restore scopes. Logs are written under:
 
 ```text
-<workspace>/benchmarks/pythonAPI/logs/tensor_nvcomp_weight/<run_id>/
+<workspace>/benchmarks/pythonAPI/logs/tensor_cucomp_weight/<run_id>/
 ```
 
 ## KV-Cache Package Benchmark
@@ -122,10 +122,10 @@ Output is written to a stable per-configuration directory (re-running the same
 model + chunk_tokens overwrites the same files):
 
 ```text
-<workspace>/benchmarks/pythonAPI/results/tensor_nvcomp_kvcache/<model_name>/kvchunk<chunk_tokens>/
-  tensor_nvcomp_kvcache_runs.csv
-  tensor_nvcomp_kvcache_summary.json
-  tensor_nvcomp_kvcache_meta.json
+<workspace>/benchmarks/pythonAPI/results/tensor_cucomp_kvcache/<model_name>/kvchunk<chunk_tokens>/
+  tensor_cucomp_kvcache_runs.csv
+  tensor_cucomp_kvcache_summary.json
+  tensor_cucomp_kvcache_meta.json
 ```
 
 For example, `run_kvcache_matrix.sh` writes
@@ -187,7 +187,7 @@ Important options:
 - `--workspace-reuse`: defaults to `1`.
 - `--batched-codec-backends`: codec API/backend dimension: `high_level` or `low_level`.
 - `--execution-modes`: scheduler execution dimension: `sequential`, `single_stream`, or `multi_stream`.
-- `--generate-report`: defaults to `0`. Enable it only for diagnostic runs that need tensor_nvcomp internal report fields. Package loader/save I/O metrics are automatically enabled with `collect_io_metrics=generate_report`.
+- `--generate-report`: defaults to `0`. Enable it only for diagnostic runs that need TensorCuComp internal report fields. Package loader/save I/O metrics are automatically enabled with `collect_io_metrics=generate_report`.
 - `--verify`: defaults to `0`. Set to `1` to compare restored KV tensors against the generated raw KV tensors.
 
 The benchmark records model forward time separately as `materialize_forward_ms`. Store/fetch timings start after the raw KV tensors have already been generated.
@@ -200,10 +200,10 @@ Default full sweep:
 bash run_kvcache_matrix.sh
 ```
 
-This sweeps `Qwen/Qwen3-4B-Instruct-2507`, LongBench-v2 32K KV generation, `chunk_tokens=128 256`, all tensor_nvcomp algorithms, chunk sizes `16384 32768 65536`, LOW_LEVEL backend, `sequential` and `single_stream`, and L3 bandwidth caps `3.125 12.5 25 50` GB/s. Logs are written under:
+This sweeps `Qwen/Qwen3-4B-Instruct-2507`, LongBench-v2 32K KV generation, `chunk_tokens=128 256`, all TensorCuComp algorithms, chunk sizes `16384 32768 65536`, LOW_LEVEL backend, `sequential` and `single_stream`, and L3 bandwidth caps `3.125 12.5 25 50` GB/s. Logs are written under:
 
 ```text
-<workspace>/benchmarks/pythonAPI/logs/tensor_nvcomp_kvcache/<run_id>/
+<workspace>/benchmarks/pythonAPI/logs/tensor_cucomp_kvcache/<run_id>/
 ```
 
 ## Notes
@@ -211,5 +211,5 @@ This sweeps `Qwen/Qwen3-4B-Instruct-2507`, LongBench-v2 32K KV generation, `chun
 - L1 means compressed package resident in GPU memory.
 - L2 means compressed package resident in local CPU DRAM.
 - L3 means compressed package served through localhost TCP as a remote CPU memory stand-in.
-- L4 means the compressed package is written to a temporary `.tnvc` file, loaded by the C++ package loader, then deleted after the flow.
-- The weight benchmark intentionally deletes its temporary `.tnvc` package after each flow.
+- L4 means the compressed package is written to a temporary `.tccp` file, loaded by the C++ package loader, then deleted after the flow.
+- The weight benchmark intentionally deletes its temporary `.tccp` package after each flow.

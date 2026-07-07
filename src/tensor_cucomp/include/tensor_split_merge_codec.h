@@ -1,0 +1,105 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <cuda_runtime.h>
+
+namespace tensor_cucomp {
+
+enum class TensorPrecision {
+  FP32,
+  FP16,
+  BF16
+};
+
+struct TensorLayout {
+  static constexpr int kMaxRank = 8;
+
+  int rank = 1;
+  std::array<int64_t, kMaxRank> sizes{};
+  std::array<int64_t, kMaxRank> strides{};
+  int64_t storage_offset = 0;
+  bool is_contiguous = true;
+
+  std::size_t numel() const;
+  std::size_t required_storage_elems() const;
+};
+
+struct SplitEncoding {
+  std::size_t exp_bytes_per_elem = 0;
+  std::size_t sm_bytes_per_elem = 0;
+};
+
+struct SplitTensorDescriptor {
+  const void* d_input = nullptr;
+  uint8_t* d_exp = nullptr;
+  uint8_t* d_sm = nullptr;
+  TensorPrecision precision = TensorPrecision::BF16;
+  TensorLayout layout{};
+};
+
+struct MergeTensorDescriptor {
+  const uint8_t* d_exp = nullptr;
+  const uint8_t* d_sm = nullptr;
+  void* d_output = nullptr;
+  TensorPrecision precision = TensorPrecision::BF16;
+  TensorLayout layout{};
+};
+
+struct SplitMergeRetryStats {
+  std::size_t oom_retry_count = 0;
+  std::size_t oom_retry_split_count = 0;
+  std::size_t oom_retry_max_depth = 0;
+};
+
+SplitEncoding split_encoding_for_precision(TensorPrecision precision);
+std::size_t storage_element_size(TensorPrecision precision);
+std::string tensor_precision_to_string(TensorPrecision precision);
+TensorPrecision tensor_precision_from_string(const std::string& s);
+
+TensorLayout make_contiguous_layout(std::size_t storage_numel);
+TensorLayout make_tensor_layout(
+    const std::vector<int64_t>& sizes,
+    const std::vector<int64_t>& strides,
+    int64_t storage_offset);
+
+void split_tensor_cuda(
+    const void* d_input,
+    uint8_t* d_exp,
+    uint8_t* d_sm,
+    TensorPrecision precision,
+    const TensorLayout& layout,
+    cudaStream_t stream);
+
+void merge_tensor_cuda(
+    const uint8_t* d_exp,
+    const uint8_t* d_sm,
+    void* d_output,
+    TensorPrecision precision,
+    const TensorLayout& layout,
+    cudaStream_t stream);
+
+void split_tensors_cuda_batched(
+    const std::vector<SplitTensorDescriptor>& tensors,
+    cudaStream_t stream);
+
+void merge_tensors_cuda_batched(
+    const std::vector<MergeTensorDescriptor>& tensors,
+    cudaStream_t stream);
+
+void split_tensors_cuda_batched_with_oom_retry(
+    const std::vector<SplitTensorDescriptor>& tensors,
+    cudaStream_t stream,
+    SplitMergeRetryStats* retry_stats = nullptr);
+
+void merge_tensors_cuda_batched_with_oom_retry(
+    const std::vector<MergeTensorDescriptor>& tensors,
+    cudaStream_t stream,
+    SplitMergeRetryStats* retry_stats = nullptr);
+
+} // namespace tensor_cucomp
+

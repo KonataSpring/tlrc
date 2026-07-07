@@ -33,7 +33,7 @@ MRC_ROUNDS=${MRC_ROUNDS:-3}
 MRC_PREFILL_TURNS=${MRC_PREFILL_TURNS:-1}
 TOKEN_PAIRS=${TOKEN_PAIRS:-"(16384,256)"}
 REQUEST_CONCURRENCY=${REQUEST_CONCURRENCY:-4}
-SCENARIOS=${SCENARIOS:-"baseline tensor_nvcomp"}
+SCENARIOS=${SCENARIOS:-"baseline tensor_cucomp"}
 RUN_ID_PREFIX=${RUN_ID_PREFIX:-$(date +%Y%m%d-%H%M%S)_multi-round-chat_sharegpt}
 DATASET_PATH_ARG=()
 if [[ -n "${DATASET_PATH:-}" ]]; then
@@ -42,8 +42,8 @@ fi
 
 for engine in $ENGINES; do
   case "$engine" in
-    vllm) benchmark_script="benchmark_vllm_lmcache_tensornvcomp.py" ;;
-    sglang) benchmark_script="benchmark_sglang_lmcache_tensornvcomp.py" ;;
+    vllm) benchmark_script="benchmark_vllm_lmcache_tensor_cucomp.py" ;;
+    sglang) benchmark_script="benchmark_sglang_lmcache_tensor_cucomp.py" ;;
     *) echo "Unsupported engine: $engine" >&2; exit 2 ;;
   esac
   engine_python_cmd "$engine"

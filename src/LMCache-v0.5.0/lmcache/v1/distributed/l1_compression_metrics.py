@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""tensor_nvcomp compressed-at-rest metrics for LMCache MP mode."""
+"""tensor_cucomp compressed-at-rest metrics for LMCache MP mode."""
 
-# ------------------for lmcache+tensor_nvcomp------------------
+# ------------------for lmcache+tensor_cucomp------------------
 from __future__ import annotations
 
 from typing import Any
 import threading
 
-class TensorNvcompMetrics:
-    """Thread-safe cumulative counters for LMCache tensor_nvcomp mode."""
+class TensorCuCompMetrics:
+    """Thread-safe cumulative counters for LMCache tensor_cucomp mode."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -314,4 +314,4 @@ def _classify_retrieve_error(error: BaseException | None) -> str:
         return "cuda"
     return "other"
 
-# ------------------for lmcache+tensor_nvcomp------------------
+# ------------------for lmcache+tensor_cucomp------------------

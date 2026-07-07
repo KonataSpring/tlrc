@@ -64,25 +64,25 @@ logger = init_logger(__name__)
 class StorageManager:
     def __init__(self, config: StorageManagerConfig):
         if (
-            config.tensor_nvcomp_mode is not None
+            config.tensor_cucomp_mode is not None
             and config.l1_manager_config.gds_l1_config is not None
         ):
             raise ValueError(
-                "tensor_nvcomp_mode requires tensor-backed CPU L1 memory; "
+                "tensor_cucomp_mode requires tensor-backed CPU L1 memory; "
                 "GDS L1 is not supported for compressed-at-rest objects"
             )
-        if config.tensor_nvcomp_mode is not None and any(
+        if config.tensor_cucomp_mode is not None and any(
             ac.serde_config is not None for ac in config.l2_adapter_config.adapters
         ):
             raise ValueError(
-                "tensor_nvcomp_mode cannot be combined with per-adapter L2 serde"
+                "tensor_cucomp_mode cannot be combined with per-adapter L2 serde"
             )
 
         self._l1_manager = L1Manager(config.l1_manager_config)
         self._event_bus = get_event_bus()
-        self._tensor_nvcomp_controller = (
-            L1CompressionController(self._l1_manager, config.tensor_nvcomp_mode)
-            if config.tensor_nvcomp_mode is not None
+        self._tensor_cucomp_controller = (
+            L1CompressionController(self._l1_manager, config.tensor_cucomp_mode)
+            if config.tensor_cucomp_mode is not None
             else None
         )
         self._prefetch_metrics_lock = threading.Lock()
@@ -181,7 +181,7 @@ class StorageManager:
             adapter_descriptors=list(self._adapter_descriptors.values()),
             policy=create_prefetch_policy(config.prefetch_policy),
             max_in_flight=config.prefetch_max_in_flight,
-            tensor_nvcomp_controller=self._tensor_nvcomp_controller,
+            tensor_cucomp_controller=self._tensor_cucomp_controller,
         )
         self._prefetch_controller.start()
 
@@ -199,26 +199,26 @@ class StorageManager:
 
     # External APIs for serving engine integration code to call
     @property
-    def tensor_nvcomp_mode_enabled(self) -> bool:
-        return self._tensor_nvcomp_controller is not None
+    def tensor_cucomp_mode_enabled(self) -> bool:
+        return self._tensor_cucomp_controller is not None
 
     @property
     def store_compress_batch_chunks(self) -> int:
-        controller = self._tensor_nvcomp_controller
+        controller = self._tensor_cucomp_controller
         return 0 if controller is None else controller.store_batch_chunks
 
     def should_store_gpu_staging(self, key: ObjectKey) -> bool:
-        controller = self._tensor_nvcomp_controller
+        controller = self._tensor_cucomp_controller
         return controller is not None and controller.should_store_gpu_staging(key)
 
-    def record_tensor_nvcomp_store_gather(
+    def record_tensor_cucomp_store_gather(
         self,
         *,
         batch_size: int,
         gather_ms: float,
         gather_enqueue_ms: float,
     ) -> None:
-        controller = self._tensor_nvcomp_controller
+        controller = self._tensor_cucomp_controller
         if controller is not None:
             controller.record_store_gather(
                 batch_size=batch_size,
@@ -235,9 +235,9 @@ class StorageManager:
         external_stream: int,
     ) -> list[tuple[ObjectKey, int | None]]:
         """Store gathered GPU chunks as ready compressed L1 blobs."""
-        controller = self._tensor_nvcomp_controller
+        controller = self._tensor_cucomp_controller
         if controller is None:
-            raise RuntimeError("L1 tensor_nvcomp compression is disabled")
+            raise RuntimeError("L1 tensor_cucomp compression is disabled")
         keys = [key for key, _ in items]
         try:
             results, alloc_failed_keys = controller.store_gpu_staging_batch(
@@ -298,7 +298,7 @@ class StorageManager:
         external_stream: int,
     ) -> list[bool]:
         """Restore compressed blobs in-place into target contiguous CUDA views."""
-        controller = self._tensor_nvcomp_controller
+        controller = self._tensor_cucomp_controller
         if controller is None:
             return [False] * len(memory_objs)
         return controller.restore_gpu_staging_batch(
@@ -315,7 +315,7 @@ class StorageManager:
         external_stream: int,
     ) -> bool:
         """Restore one compressed L1 blob directly into CUDA views."""
-        controller = self._tensor_nvcomp_controller
+        controller = self._tensor_cucomp_controller
         return (
             controller is not None
             and controller.restore_gpu_staging(
@@ -365,9 +365,9 @@ class StorageManager:
                 reserved memory objects. Note that not all requested keys could be
                 reserved (e.g., out of memory or write conflict)
         """
-        if self._tensor_nvcomp_controller is not None:
+        if self._tensor_cucomp_controller is not None:
             raise RuntimeError(
-                "L1 tensor_nvcomp mode accepts GPU staging writes only; "
+                "L1 tensor_cucomp mode accepts GPU staging writes only; "
                 "raw CPU reserve_write staging is disabled"
             )
         reserve_result = self._l1_manager.reserve_write(
@@ -1115,8 +1115,8 @@ class StorageManager:
         self._store_controller.stop()
         self._eviction_controller.stop()
         self._l2_eviction_controller.stop()
-        if self._tensor_nvcomp_controller is not None:
-            self._tensor_nvcomp_controller.close()
+        if self._tensor_cucomp_controller is not None:
+            self._tensor_cucomp_controller.close()
 
         PeriodicEventNotifier.shutdown()
 
@@ -1133,14 +1133,14 @@ class StorageManager:
         l1_eviction = self._eviction_controller.report_status()
         l2_eviction = self._l2_eviction_controller.report_status()
         adapters = [a.report_status() for _id, _desc, a in self._snapshot_adapters()]
-        tensor_nvcomp = (
-            self._tensor_nvcomp_controller.report_status()
-            if self._tensor_nvcomp_controller is not None
+        tensor_cucomp = (
+            self._tensor_cucomp_controller.report_status()
+            if self._tensor_cucomp_controller is not None
             else None
         )
         children = [l1, store, prefetch, l1_eviction, l2_eviction] + adapters
-        if tensor_nvcomp is not None:
-            children.append(tensor_nvcomp)
+        if tensor_cucomp is not None:
+            children.append(tensor_cucomp)
         return {
             "is_healthy": all(c["is_healthy"] for c in children),
             "l1_manager": l1,
@@ -1149,7 +1149,7 @@ class StorageManager:
             "prefetch_metrics": self._prefetch_metrics_snapshot(),
             "l1_eviction_controller": l1_eviction,
             "l2_eviction_controller": l2_eviction,
-            "tensor_nvcomp_controller": tensor_nvcomp,
+            "tensor_cucomp_controller": tensor_cucomp,
             "l2_adapters": adapters,
             "num_l2_adapters": len(adapters),
         }

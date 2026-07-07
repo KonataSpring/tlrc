@@ -1,0 +1,805 @@
+# TensorCuComp
+
+TensorCuComp is a CUDA/NVIDIA nvCOMP based library for splitting floating-point tensors into `EXP` and `SM` parts, compressing the `EXP` stream, and reconstructing tensors with the inverse workflow.
+
+<!-- ------------------for lmcache+tensor_cucomp------------------ -->
+The Python package also provides an optional
+`tensor_cucomp.integrations.lmcache` plugin. It exposes a compact, versioned
+blob codec for LMCache compressed-at-rest objects without changing the core
+in-memory `CompressionPackage` representation. LMCache MP mode uses contiguous GPU
+staging slots whenever TensorCuComp mode is enabled, avoiding raw CPU KV
+staging while preserving framework-native paged KV layout. Compact blob payloads
+use allocator-owned zero-copy views, and an optional event-driven GPU staging
+slot pool lets LMCache schedule compression in the background with synchronous
+backpressure fallback.
+<!-- ------------------for lmcache+tensor_cucomp------------------ -->
+
+The repository currently provides:
+
+- A C++ library with a top-level API in [`include/tensor_cucomp.h`](include/tensor_cucomp.h)
+- An optional ATen/libtorch adapter in [`include/tensor_cucomp_aten.h`](include/tensor_cucomp_aten.h)
+- A Python package in [`python/`](python/) that wraps the same top-level workflow for `torch.Tensor`
+
+## Repository Layout
+
+- [`include/`](include/): public C++ headers
+- [`src/`](src/): core implementation
+- [`python/`](python/): Python/Torch bindings
+- [`CMakeLists.txt`](CMakeLists.txt): C++ build and install entry
+
+## C++ API
+
+The main public entry points are:
+
+- `tensor_cucomp::tensors_split_compress`
+- `tensor_cucomp::tensors_decompress_merge`
+- `tensor_cucomp::load_compression_package_from_file`
+- `tensor_cucomp::save_compression_package_to_file`
+- `tensor_cucomp::serialize_compression_package_meta_binary`
+- `tensor_cucomp::deserialize_compression_package_meta_binary`
+
+At a high level:
+
+1. `tensors_split_compress` accepts tensor views
+   - host or device input views are supported
+   - the library stages to device only when needed
+2. The library splits each tensor into `EXP` and `SM`
+   - `EXP` is compressed with nvCOMP
+   - `SM` is stored raw
+3. `tensors_decompress_merge` takes the `CompressionPackage`
+   - decompresses `EXP`
+   - merges `EXP + SM`
+   - writes directly into caller-owned output tensor views
+
+The public C++ API is intentionally centered on the tensor-view workflow:
+
+- `tensors_split_compress`
+  - accepts host or device input views
+  - stages to device only when needed
+  - avoids first packing a synthetic `merge_payload`
+  - returns a `CompressionPackage`
+- `tensors_decompress_merge`
+  - takes a `CompressionPackage` plus caller-owned output views
+  - accepts host or device package payloads
+  - accepts host or device output views
+  - stages only when needed
+  - merges directly into the provided output tensors
+  - does not materialize an intermediate merged-payload package
+- `load_compression_package_from_file`
+  - rebuilds a full `CompressionPackage` from the single-file TensorCuComp package container
+  - supports the same `DEVICE_STAGED` and `HOST_MMAP` targets
+- `save_compression_package_to_file`
+  - writes a full `CompressionPackage` as one single-file TensorCuComp package container
+  - accepts HOST or DEVICE payloads; DEVICE payloads are staged through a bounded pinned buffer
+
+The older explicit merged-payload package-flow implementation has been removed.
+Format/tooling work should use the tensor-view API plus `CompressionPackage`
+metadata serialization directly.
+
+## Public Configuration
+
+### `CodecOptions`
+
+| Field | Values | Default | Purpose |
+| --- | --- | --- | --- |
+| `algorithm` | `ANS`, `BITCOMP`, `CASCADED`, `GDEFLATE`, `DEFLATE`, `LZ4`, `SNAPPY`, `ZSTD` | `ANS` | Selects the nvCOMP codec family used for the `EXP` stream. |
+| `data_type` | `CHAR`, `UCHAR`, `SHORT`, `USHORT`, `INT`, `UINT`, `LONGLONG`, `ULONGLONG`, `FLOAT16` | `CHAR` | Selects the low-level codec data type for the compressed `EXP` stream. |
+| `chunk_size` | Positive integer byte count (`> 0`) | `65536` | Internal chunk size passed to the nvCOMP manager. |
+| `cascaded_internal_chunk_bytes` | Integer byte count in `[512, 16384]` | `4096` | Cascaded internal chunk size; official nvCOMP docs recommend this range and `4096` as the default. |
+| `cascaded_rles` | Non-negative integer count (`>= 0`) | `4` | Number of RLE stages in the cascaded pipeline. |
+| `cascaded_deltas` | Non-negative integer count (`>= 0`) | `2` | Number of delta stages in the cascaded pipeline. |
+| `cascaded_use_bp` | `0`, `1` | `1` | Enables or disables final bitpacking in cascaded compression. |
+| `bitcomp_algorithm` | `0`, `1` | `0` | Bitcomp mode: `0` is the default algorithm, `1` is the sparse-data algorithm. |
+| `deflate_algorithm` | `0`, `1`, `2`, `3`, `4`, `5` | `1` | Deflate compression level from highest-throughput / entropy-only (`0`) to lowest-throughput / highest-compression (`5`). |
+| `gdeflate_algorithm` | `0`, `1`, `2`, `3`, `4`, `5` | `1` | GDeflate compression level from highest-throughput / entropy-only (`0`) to lowest-throughput / highest-compression (`5`). |
+| `ans_scheme` | `AUTO`, `RANS` | `RANS` | Selects the ANS scheme when `algorithm=ANS`. |
+| `checksum_mode` | `NO_CHECKSUM`, `COMPUTE_AND_VERIFY` | `NO_CHECKSUM` | Controls checksum generation and verification. |
+| `bitstream_mode` | `NVCOMP_NATIVE`, `RAW` | `NVCOMP_NATIVE` | Controls whether nvCOMP writes its native wrapped bitstream or the raw algorithm stream. |
+| `decompress_backend` | `default`, `cuda`, `gpu`, `hardware`, `hw`, `de`, `cpu`, `hybrid` | `"cuda"` | Selects the decompression backend for algorithms that support multiple backends. |
+| `sort_before_hw_decompress` | `0`, `1` | `0` | Enables pre-sort optimization for hardware decompression paths where supported. |
+
+### `SchedulerOptions`
+
+| Field | Values | Default | Purpose |
+| --- | --- | --- | --- |
+| `execution_mode` | `SEQUENTIAL`, `SINGLE_STREAM`, `MULTI_STREAM` | `SINGLE_STREAM` | Chooses the top-level scheduling strategy. |
+| `max_concurrent_streams` | Non-negative integer count (`>= 0`) | `0` | Caps stream concurrency in multistream execution; `0` means implementation default. |
+| `batch_memory_fraction` | Floating-point value in `(0, 1]` | `0.90` | Fraction of current free GPU memory considered usable for automatic byte-aware batching. |
+| `batched_codec_backend` | `HIGH_LEVEL`, `LOW_LEVEL` | `LOW_LEVEL` | Chooses the batched codec backend. `LOW_LEVEL` uses nvCOMP batched low-level APIs with explicit `codec_opts.chunk_size` sub-chunking and backend-aware metadata. `HIGH_LEVEL` uses nvCOMP high-level batched managers. Both require `bitstream_mode=NVCOMP_NATIVE` for batched package semantics. |
+| `workspace_reuse` | `0`, `1` | `0` | Reuses internal stream-ordered workspaces across batches. Final package payloads never enter the workspace pool. |
+| `pinned_host_outputs` | `0`, `1` | `0` | Uses pinned host memory for library-owned HOST compression package payloads where applicable. |
+| `use_default_stream` | `0`, `1` | `0` | Forces use of the CUDA default stream instead of a caller-provided external stream. |
+| `external_stream` | CUDA stream handle or `nullptr` | `nullptr` | Lets callers bind work to a non-default CUDA stream. |
+
+### `SplitMergeOptions`
+
+| Field | Values | Default | Purpose |
+| --- | --- | --- | --- |
+| `gpu` | Integer device index (`>= 0`) | `0` | Selects the CUDA device used for staging and compute. |
+| `use_default_stream` | `0`, `1` | `0` | Uses the CUDA default stream for the split/merge stage helpers. |
+
+### `ReportOptions`
+
+| Field | Values | Default | Purpose |
+| --- | --- | --- | --- |
+| `generate_report` | `0`, `1` | `0` | Enables or disables timing/statistics collection and report construction. |
+
+When reports are enabled, `LibraryRunReport.batch_planner` records byte-aware
+planning and retry observability for `SINGLE_STREAM` and `MULTI_STREAM`.
+It includes budget provenance (`budget_source`, CUDA free/total memory,
+fraction, and usable bytes), planned and executed batch lists,
+per-batch timing, estimated memory breakdown, real EXP/SM/stored byte totals,
+task indices, public tensor indices, names, layer names, and multistream
+stream/round planned-load summaries. Retry observability includes
+`oom_retry_count`, `oom_retry_split_count`, and `oom_retry_max_depth` for codec
+retries, plus `split_merge_oom_retry_count`,
+`split_merge_oom_retry_split_count`, and `split_merge_oom_retry_max_depth` for
+batched split/merge retries. `SEQUENTIAL` keeps this report disabled because it does
+not use the batched planner.
+
+Byte-aware scheduling changes only internal execution policy (batch grouping,
+round scheduling, and OOM retry behavior). It does not change the compression
+package format, metadata schema, tensor descriptor semantics, or decode output
+correctness.
+
+### `DecompressSelection`
+
+| Field | Values | Default | Purpose |
+| --- | --- | --- | --- |
+| `tensor_names` | List of tensor names | Empty | Select specific tensors by name. |
+| `layer_names` | List of layer names | Empty | Select specific layers by layer label. |
+| `tensor_indices` | List of non-negative tensor indices | Empty | Select specific tensors by recorded tensor index. |
+| `decompress_all` | `0`, `1` | `1` | `1` decompresses everything; `0` requires one or more selectors above. |
+
+## Metadata Serialization
+
+`CompressionPackageMeta` is produced by the core compression path and can be
+serialized independently of `exp_payload` / `sm_payload`.
+
+The public C++ API exposes:
+
+- `tensor_cucomp::serialize_compression_package_meta_binary(...)`
+- `tensor_cucomp::deserialize_compression_package_meta_binary(...)`
+- `tensor_cucomp::load_compression_package_from_file(...)`
+- `tensor_cucomp::save_compression_package_to_file(...)`
+
+The metadata helpers only encode/decode metadata. They do not serialize payload
+buffers by themselves. `load_compression_package_from_file(...)` is the full
+package loader: it reads binary metadata, validates payload sizes, and returns a
+host-mapped or device-staged `CompressionPackage` without changing package
+format. `save_compression_package_to_file(...)` is the matching package writer:
+it stores a fixed container header, binary metadata, EXP payload, and SM payload
+in one file.
+
+For `DEVICE_STAGED`, `PackageLoadOptions.staging_chunk_bytes` is the per-buffer
+CPU staging size. `PackageLoadOptions.staging_memory` selects pinned or pageable
+host staging. Pinned staging is the default and gives CUDA the best chance to
+overlap host file reads with the previous chunk's H2D copy. Pageable staging is
+available as an experimental path to avoid expensive pinned allocation/free cost
+when measuring loader behavior. Reported `payload_read_ms` remains host read
+time, while `host_to_device_ms` is measured with CUDA events when
+`PackageLoadOptions.collect_io_metrics` is enabled; because read and H2D can
+overlap in the pinned path, their sum is not expected to equal loader wall time.
+This package I/O switch is separate from `ReportOptions.generate_report`, which
+controls split/compress/decompress reports. Higher-level benchmark flows bind
+`collect_io_metrics` to `generate_report` by default, while standalone
+loader/save experiments can enable it independently.
+
+The intended runtime-facing flow is:
+
+- `CompressionPackageMeta` in memory
+- compact binary metadata bytes for storage or transport
+- `CompressionPackageMeta` restored from those bytes
+
+The runtime package-file path stores these metadata bytes inside the single-file
+TensorCuComp container. Optional debug metadata dumps are not part of the
+default package layout.
+
+## Optional ATen Adapter
+
+If your downstream C++ project uses ATen/libtorch tensors, you can include:
+
+- [`include/tensor_cucomp_aten.h`](include/tensor_cucomp_aten.h)
+
+This header is intentionally header-only. It does not change the core
+`tensor_cucomp` target dependencies, so plain C++ consumers do not need Torch.
+
+The adapter provides:
+
+- `tensor_cucomp::AtenTensorEntry`
+- `tensor_cucomp::AtenSplitCompressRequest`
+- `tensor_cucomp::AtenDecompressMergeRequest`
+- `tensor_cucomp::AtenDecompressMergeResult`
+- ATen-friendly overloads of:
+  - `tensor_cucomp::tensors_split_compress(...)`
+  - `tensor_cucomp::tensors_decompress_merge(...)`
+
+These overloads:
+
+- accept `at::Tensor` inputs directly
+- preserve shape/stride/storage_offset information
+- map libtorch tensors into the existing tensor-view workflow
+- allocate ATen outputs directly on CUDA during decompression by default
+- allow caller-provided ATen output entries for explicit output reuse
+- use only documented ATen tensor metadata APIs
+
+For tensors with `storage_offset() != 0`, the adapter intentionally does not
+guess the backing storage base pointer through undocumented storage internals.
+Instead, populate `AtenTensorEntry.storage_base_ptr` explicitly for those
+inputs. Tensors with `storage_offset() == 0` work directly from `tensor.data_ptr()`.
+
+When using this adapter in a downstream CMake project, keep:
+
+```cmake
+find_package(tensor_cucomp CONFIG REQUIRED)
+find_package(Torch REQUIRED)
+```
+
+The core `tensor_cucomp` package config does not force a Torch dependency.
+
+Minimal shape:
+
+```cpp
+#include <tensor_cucomp_aten.h>
+
+std::vector<tensor_cucomp::AtenTensorEntry> entries;
+entries.push_back({"w1", some_aten_tensor, "layer0", 0});
+
+auto compressed = tensor_cucomp::tensors_split_compress(entries);
+auto restored = tensor_cucomp::tensors_decompress_merge(
+    compressed.package,
+    tensor_cucomp::DecompressSelection{},
+    c10::Device(c10::DeviceType::CUDA, 0));
+```
+
+## Compression Package Layout
+
+`CompressionPackage` is descriptor-driven. Downstream readers must treat
+`CompressionPackageMeta.tensors[*].exp_payload_offset` and
+`CompressionPackageMeta.tensors[*].sm_payload_offset` as authoritative.
+
+In particular:
+
+- `SM` payload is currently stored tightly
+- `EXP` payload may include alignment padding between tensor parts
+- `CompressionPackageMeta.payload_holes` indicates whether such padding is present
+- `CompressionPackageMeta.payload_alignment` records the alignment used for `EXP`
+- LOW_LEVEL packages also store
+  `TensorPartDescriptor.exp_low_level_subchunk_compressed_sizes` so decompression
+  can build nvCOMP sub-chunk tables directly from metadata
+
+That means low-level consumers must not assume:
+
+- `exp_payload_bytes == sum(exp_stored_bytes)`
+- the next `EXP` block starts immediately after the previous one
+
+Always slice payloads through the recorded descriptor offsets and sizes.
+
+## Workspace Reuse Notes
+
+`SchedulerOptions.workspace_reuse` controls reuse of
+`tensor_cucomp`-managed device-side temporary buffers only. It does not control
+nvCOMP/backend-internal scratch allocation; report-enabled scratch
+observability records those allocations separately where the backend exposes
+them.
+
+When enabled, the internal workspace pool uses a per-device adaptive soft cache
+limit. It combines a stable total-memory cap with a throttled free-memory cap:
+
+- static cap = `clamp(totalGlobalMem * 0.10, 256 MiB, 2 GiB)`
+- dynamic cap = `freeMem * 0.25`
+- effective limit = `min(static cap, dynamic cap)`
+
+`freeMem` is sampled with `cudaMemGetInfo(...)` when a device pool is first
+used, then refreshed during release/recycle only when either:
+
+- at least `64` buffers have been returned since the previous refresh
+- the returned buffer is at least `128 MiB`
+
+This is an internal policy, not a public runtime knob yet. If you need to tune
+it for your environment, edit the constants in:
+
+- [`src/common/workspace_pool.cpp`](src/common/workspace_pool.cpp)
+
+Look for:
+
+- `kWorkspaceReuseSoftLimitRatio`
+- `kWorkspaceReuseSoftLimitMinBytes`
+- `kWorkspaceReuseSoftLimitMaxBytes`
+- `kWorkspaceReuseFreeMemLimitRatio`
+- `kWorkspaceReuseFreeMemRefreshReleaseCount`
+- `kWorkspaceReuseFreeMemRefreshLargeBufferBytes`
+
+Prepared decompression plans are cached separately from `workspace_reuse`.
+That cache is CPU-side metadata/planning state, not GPU workspace. Its capacity
+is adaptive based on package tensor count, with internal bounds currently set in
+[`src/top/tensor_view.cpp`](src/top/tensor_view.cpp):
+
+- minimum capacity = `16`
+- maximum capacity = `128`
+- suggested capacity grows by roughly one cache entry per `8` tensors, rounded
+  up to a power of two
+
+## Host/Device Transfer Notes
+
+Host/device staging copies owned by `tensor_cucomp` are stream-ordered with
+`cudaMemcpyAsync` and synchronized only at API/lifetime boundaries. The public
+API remains synchronous: returned packages and output tensors are ready to use.
+
+`SchedulerOptions.pinned_host_outputs` controls only library-owned HOST
+compression package payloads:
+
+- default `0`: HOST package payloads use normal pageable host memory
+- `1`: HOST package payloads returned by compression use pinned host memory
+  where applicable
+
+The library does not register or replace caller-provided CPU tensors. If a
+caller passes an already-pinned CPU tensor as input or reusable output, CUDA can
+still benefit from the async transfer path naturally.
+
+## Requirements
+
+- CMake 3.24+
+- A compiler toolchain with C++17 support and CUDA language support
+- CUDA Toolkit 13.x (validated target). The project still compiles against CUDA 12 in principle since `find_package(CUDAToolkit)` accepts either, but **only CUDA 13 is officially supported**; CUDA 12 builds are out of scope for our Docker image and are not regression-tested.
+- NVIDIA nvCOMP for CUDA 13 (`*_cuda13-archive.tar.xz`), installed with the CMake package files available to `find_package(nvcomp REQUIRED)`
+- NVIDIA driver compatible with CUDA 13 (Linux >= 525.60.13 for nvCOMP 5.x; CUDA 13 requires a newer driver per the [CUDA Compatibility Guide](https://docs.nvidia.com/deploy/cuda-compatibility/))
+
+### GPU Compatibility
+
+`tensor_cucomp` itself has no architecture floor beyond what nvCOMP requires. nvCOMP supports compute capability >= 6.0 (Pascal) and recommends >= 7.0 (Volta and newer). The project has been validated on Ampere (CC 8.6, e.g. RTX 3090, RTX A6000) and is expected to work on any Volta/Turing/Ampere/Ada/Hopper/Blackwell GPU paired with a matching CUDA Toolkit. Pin `TENSOR_CUCOMP_CUDA_ARCHITECTURES` to your target architectures to keep build time and binary size in check.
+
+## Installation
+
+`tensor_cucomp` supports two deployment paths. Pick whichever matches the
+environment you are working in:
+
+- **Local install** - build the C++ core directly on the host and install the
+  PyTorch bindings into the active Python environment. Best for development on
+  a single workstation. The CUDA Toolkit and PyTorch are assumed to be
+  preinstalled by you, and **nvCOMP must also be installed manually before
+  cmake is invoked** - there is no auto-install step on this path. See
+  [Install nvCOMP (prerequisite)](#install-nvcomp-prerequisite) for the
+  recommended way to get it onto the host.
+- **Standalone Docker install** - build a self-contained image for isolated
+  `tensor_cucomp` development and smoke testing. It bakes in the CUDA Toolkit,
+  nvCOMP, PyTorch, and a prebuilt copy of `tensor_cucomp`, but it is not the
+  deployment image for the integrated vLLM/SGLang/LMCache serving stack. For
+  those engine-specific images, use the workspace-level Docker files under
+  [`../../docker/`](../../docker/).
+
+### Local Install
+
+The local path consists of four steps the user runs sequentially: install
+nvCOMP as a prerequisite, build the C++ core, install it into a prefix, and
+finally install the PyTorch bindings into the active Python environment. An
+optional uninstall recipe is at the end.
+
+> Unlike the Docker path, the local install does **not** auto-install nvCOMP
+> for you. Make sure step 1 below succeeds before running cmake in step 2.
+
+#### Install nvCOMP (prerequisite)
+
+`tensor_cucomp` consumes nvCOMP through `find_package(nvcomp REQUIRED)`, so a
+matching nvCOMP must be present on the host before `cmake` is invoked.
+Download the official CUDA 13 tarball from NVIDIA:
+
+[https://developer.nvidia.com/nvcomp-downloads](https://developer.nvidia.com/nvcomp-downloads)
+
+Pick the `*_cuda13-archive.tar.xz` artifact for your platform, follow the
+extraction instructions on that page, and remember the install prefix you
+extracted it under (for example `/opt/nvcomp`). You will pass that prefix to
+cmake in the next step.
+
+#### Build the C++ core
+
+The recommended default for single-machine local builds is to let CMake match
+the host's GPUs automatically:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build build -j
+```
+
+`CMAKE_CUDA_ARCHITECTURES=native` (CMake 3.24+) is forwarded to `nvcc`, which
+queries every GPU visible to the build host through `cudaGetDeviceProperties`
+and emits SASS for each unique compute capability. On a multi-GPU box this is
+sufficient - for example a workstation with both an RTX 3090 and an RTX 6000
+Ada will produce one binary that contains both `sm_86` and `sm_89` code paths.
+Do note that any GPU hidden by `CUDA_VISIBLE_DEVICES` will be excluded, and a
+build host without a GPU at all cannot use this mode.
+
+If you installed nvCOMP under a custom prefix and did not export
+`CMAKE_PREFIX_PATH` in step 1, pass it here instead:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_PREFIX_PATH=/path/to/nvcomp \
+    -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build build -j
+```
+
+`/path/to/nvcomp` is the extraction prefix you used, for example `/opt/nvcomp`.
+
+For build-once-deploy-many workflows, where the build host's GPUs are
+different from (or absent compared to) the deployment hosts, pin the target
+architectures explicitly through this project's `TENSOR_CUCOMP_CUDA_ARCHITECTURES`
+cache variable (defined in [`CMakeLists.txt`](CMakeLists.txt)):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    -DTENSOR_CUCOMP_CUDA_ARCHITECTURES="80;86;89;90"
+cmake --build build -j
+```
+
+If neither variable is provided, CMake falls back to nvcc's compiler-baked
+default architecture (which under CUDA 13 is the toolkit's minimum supported
+SM, currently `sm_75` - Turing). The build will succeed but the resulting
+SASS will not target your actual GPUs, so we still recommend setting one of
+the two variables above explicitly.
+
+#### Install the C++ core
+
+Install into a prefix:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+cmake --install build --prefix /path/to/tensor_cucomp_install
+```
+
+This exports a CMake package config so downstream projects can use:
+
+```cmake
+find_package(tensor_cucomp CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE tensor_cucomp::tensor_cucomp)
+```
+
+#### Install the Python bindings
+
+The PyTorch bindings live in [`python/`](python/) and are part of the local
+install path. Before installing them you must already have:
+
+- the C++ core built (the previous two steps; `python/CMakeLists.txt` re-uses
+  it as a subproject through `find_package`-free path lookup)
+- the exact PyTorch build you intend to use preinstalled in the active Python
+  environment (the bindings are intentionally not bundled with a torch wheel)
+- `scikit-build-core`, `cmake`, `ninja`, and `pybind11` available in that
+  environment
+
+Then install from the `python/` subdirectory:
+
+```bash
+cd python
+pip install --no-build-isolation --no-deps .
+```
+
+For editable development installs:
+
+```bash
+cd python
+pip install --no-build-isolation --no-deps -e .
+```
+
+See [`python/README.md`](python/README.md) for the full preinstall workflow,
+the supported tensor types, and the tested examples.
+
+#### Uninstall
+
+The C++ install currently does not provide a dedicated `uninstall` target, so the cleanest approach is to install into a dedicated prefix and remove that prefix when you no longer need the installed version.
+
+Recommended pattern:
+
+```bash
+cmake --install build --prefix /path/to/tensor_cucomp_install
+```
+
+Then uninstall by removing that install directory.
+
+If you installed into a shared prefix, CMake's build directory also records the installed file list in `install_manifest.txt`. You can use that manifest to see exactly which files were installed and remove them manually.
+
+To remove the Python bindings:
+
+```bash
+pip uninstall tensor-cucomp
+```
+
+### Standalone Docker Install
+
+The repository ships a [`Dockerfile`](Dockerfile) that builds the C++ core
+library, links against the official nvCOMP CUDA 13 tarball/archive, and installs
+the PyTorch bindings on top of NVIDIA's NGC PyTorch container. This image is a
+standalone `tensor_cucomp` environment for core-library development, smoke
+tests, and small reproductions.
+
+It is intentionally **not** the vLLM/SGLang/LMCache deployment image. The NGC
+PyTorch base used here currently provides a different Torch stack from the
+serving environments in this workspace. For integrated serving images, build
+from the workspace-level [`../../docker/README.md`](../../docker/README.md)
+instructions so `tensor_cucomp` links against the exact PyTorch used by vLLM or
+SGLang.
+
+#### Host prerequisites
+
+- NVIDIA GPU driver compatible with CUDA 13 (Linux: refer to the [CUDA 13 release notes](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/) for the minimum driver version)
+- Docker Engine 20.10+
+- [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) (`nvidia-container-toolkit`) so `docker run --gpus all` works
+
+You can verify the driver is GPU-passthrough ready with:
+
+```bash
+docker run --rm --gpus all nvcr.io/nvidia/cuda:13.0.2-base-ubuntu24.04 nvidia-smi
+```
+
+#### Container choice
+
+The default base image is [`nvcr.io/nvidia/pytorch:25.11-py3`](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/pytorch). It is intentionally chosen because it bundles a matched (CUDA Toolkit 13.0.2, PyTorch 2.10, Python 3.12, GCC 13, CMake, Ninja) toolchain on Ubuntu 24.04, which removes most version-pinning headaches when building both the C++ core and the Python bindings in the same step.
+
+Do not use this standalone image as the base for the current vLLM/SGLang
+integration: the serving stacks resolve their own CUDA-compatible PyTorch
+environments, so `tensor_cucomp` must be built inside the corresponding serving
+environment instead.
+
+If you only need the C++ library and want a slimmer image, you can swap the base for `nvcr.io/nvidia/cuda:13.0.2-devel-ubuntu24.04` and remove the Python build step from the Dockerfile.
+
+#### Building the image
+
+From the workspace root, build the standalone image with `src/tensor_cucomp/`
+as the Docker build context:
+
+```bash
+docker build \
+    -t tensor_cucomp:cu13 \
+    -f src/tensor_cucomp/Dockerfile \
+    src/tensor_cucomp
+```
+
+Useful build arguments:
+
+| Argument | Default | Purpose |
+| --- | --- | --- |
+| `NGC_PYTORCH_TAG` | `25.11-py3` | Pin a specific NGC PyTorch container tag. |
+| `NVIDIA_DOWNLOAD_BASE_URL` | `https://developer.download.nvidia.com` | Base URL for downloading the nvCOMP tarball. Use `https://developer.download.nvidia.cn` on networks where the China endpoint is faster. |
+| `TENSOR_CUCOMP_CUDA_ARCHS` | `86` | CUDA architectures forwarded to `TENSOR_CUCOMP_CUDA_ARCHITECTURES`. RTX 3090 and RTX A6000 are both Ampere CC 8.6, so the default suffices for both targets. Use an explicit list such as `"80;86;89;90"` for broader coverage. Avoid `native` in normal Docker builds because GPUs are not exposed to the build container. |
+| `NVCOMP_VERSION` | `5.2.0.10` | Version label of the nvCOMP CUDA 13 tarball to fetch from NVIDIA's redist index. |
+| `TARGETARCH` | auto from BuildKit | Selects `linux-x86_64` for amd64/x86_64 builds and `linux-sbsa` for arm64/aarch64 builds. |
+| `NVCOMP_SHA256_AMD64` | (matches `NVCOMP_VERSION`) | SHA-256 of the nvCOMP `linux-x86_64` tarball; the `RUN` step rejects the download if this does not match. |
+| `NVCOMP_SHA256_ARM64` | (matches `NVCOMP_VERSION`) | SHA-256 of the nvCOMP `linux-sbsa` tarball; the `RUN` step rejects the download if this does not match. |
+
+> Upgrading nvCOMP requires updating `NVCOMP_VERSION`,
+> `NVCOMP_SHA256_AMD64`, and `NVCOMP_SHA256_ARM64` together. The Dockerfile
+> pins them by default to a known-good release; the latest version label and
+> its SHA-256 values are
+> published in
+> [`redistrib_<version>.json`](https://developer.download.nvidia.com/compute/nvcomp/redist/)
+> on NVIDIA's redist index. Only nvCOMP for CUDA 13 is supported by this
+> image; CUDA 12 is out of scope.
+
+For example, to build a single image that covers RTX 3090 / RTX A6000 (Ampere) and also Hopper, run:
+
+```bash
+docker build \
+    --build-arg TENSOR_CUCOMP_CUDA_ARCHS="86;90" \
+    -t tensor_cucomp:cu13 \
+    -f src/tensor_cucomp/Dockerfile \
+    src/tensor_cucomp
+```
+
+##### A note on `native` inside `docker build`
+
+The local build path (see [Build the C++ core](#build-the-c-core)) can use
+`-DCMAKE_CUDA_ARCHITECTURES=native` because nvcc can directly probe the host's
+GPUs. Normal `docker build` does not expose GPUs to the build container, so
+`native` is not a reliable Docker default. Use an explicit architecture list
+instead, for example `--build-arg TENSOR_CUCOMP_CUDA_ARCHS="86;90"`.
+
+If you need true GPU-visible build steps, use Docker Buildx with a CDI-enabled
+GPU builder and adapt the Dockerfile for that environment. That is an advanced
+path; the supported Docker workflow for this project is build-once with an
+explicit architecture list, then run with `docker run --gpus all`.
+
+#### Running the container
+
+```bash
+docker run --rm -it --gpus all tensor_cucomp:cu13
+```
+
+For a development workflow, mount the repository in for in-place edits:
+
+```bash
+docker run --rm -it --gpus all \
+    -v "$PWD":/workspace \
+    -w /workspace \
+    tensor_cucomp:cu13 bash
+```
+
+If you also want to run the sibling `benchmarks/` against compressed model artifacts, mount your model and benchmark directories as well:
+
+```bash
+docker run --rm -it --gpus all \
+    -v "$PWD/src/tensor_cucomp":/opt/tensor_cucomp_src \
+    -v "$PWD/benchmarks":/workspace/benchmarks \
+    -v "$PWD/model":/workspace/model \
+    -w /workspace \
+    tensor_cucomp:cu13 bash
+```
+
+#### Smoke test
+
+Once inside the container, confirm the C++ core, the nvCOMP runtime, and the Python bindings all load:
+
+```bash
+nvidia-smi
+python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
+python -c "import tensor_cucomp as t; \
+    import torch; \
+    out = t.tensors_split_compress({'w': torch.arange(16, dtype=torch.float16, device='cuda')}); \
+    rec = t.tensors_decompress_merge(out.package).to_dict(strict_unique_names=True); \
+    print('roundtrip ok:', torch.equal(rec['w'], torch.arange(16, dtype=torch.float16, device='cuda')))"
+```
+
+For a fuller test, run the bundled pytest suite:
+
+```bash
+cd /opt/tensor_cucomp_src/python
+pytest -q
+```
+
+#### Moving the standalone image to multiple servers
+
+Because the image already contains a build of the C++ library and the Python
+bindings against CUDA 13, you do not need a separate compile step on hosts where
+you only want to run standalone `tensor_cucomp` checks. A typical workflow:
+
+1. Build once on a build host (or your laptop):
+
+   ```bash
+   docker build -t tensor_cucomp:cu13 -f src/tensor_cucomp/Dockerfile src/tensor_cucomp
+   ```
+
+2. Push to a registry your servers can reach (`docker push your-registry/tensor_cucomp:cu13`), or `docker save | docker load` if you only need offline transport.
+
+3. On each server, pull and run:
+
+   ```bash
+   docker pull your-registry/tensor_cucomp:cu13
+   docker run --rm -it --gpus all your-registry/tensor_cucomp:cu13
+   ```
+
+Both servers share the same Ampere SM_86 binary, so a single standalone image is
+sufficient for isolated `tensor_cucomp` checks on both targets.
+
+#### Notes and caveats
+
+- nvCOMP is fetched as the official `*_cuda13-archive.tar.xz` from NVIDIA's redist index, verified against the architecture-specific SHA-256, and extracted to `/opt/nvcomp`. The Dockerfile then exports `CMAKE_PREFIX_PATH=/opt/nvcomp` and `LD_LIBRARY_PATH=/opt/nvcomp/lib` so that `find_package(nvcomp REQUIRED)` and the dynamic loader both find it without further configuration.
+- Bumping nvCOMP requires editing `NVCOMP_VERSION`, `NVCOMP_SHA256_AMD64`, and `NVCOMP_SHA256_ARM64` build-args (or passing them via `--build-arg`). The Dockerfile's SHA-256 check will hard-fail if you change the version label without updating the digest, which is intentional - that mismatch is the only thing protecting the image from a corrupted or tampered tarball.
+- Only nvCOMP for CUDA 13 is wired up. CUDA 12 builds are out of scope; if you need them you must edit the Dockerfile yourself (different base image and a `*_cuda12-archive.tar.xz` URL).
+- The NGC PyTorch container's preinstalled PyTorch is reused as-is; the Python bindings build with `--no-build-isolation --no-deps` so they always link against the container's torch, never an alternate copy from PyPI.
+- `pip install nvidia-nvcomp-cu13` (the official Python binding to nvCOMP) is intentionally NOT installed because this project ships its own PyTorch-aware bindings under [`python/`](python/). Adding it is harmless but unnecessary.
+
+## Minimal C++ Consumer Example
+
+`CMakeLists.txt`
+
+```cmake
+cmake_minimum_required(VERSION 3.24)
+project(tensor_cucomp_demo LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(tensor_cucomp CONFIG REQUIRED)
+
+add_executable(demo main.cpp)
+target_link_libraries(demo PRIVATE tensor_cucomp::tensor_cucomp)
+```
+
+`main.cpp`
+
+```cpp
+#include <tensor_cucomp.h>
+
+#include <iostream>
+#include <vector>
+
+int main() {
+  using namespace tensor_cucomp;
+
+  std::vector<uint16_t> bf16_values = {0x3f80, 0x4000, 0x4040, 0x4080};
+  TensorInputView input;
+  input.ptr = bf16_values.data();
+  input.storage_byte_size = bf16_values.size() * sizeof(uint16_t);
+  input.precision = TensorPrecision::BF16;
+  input.layout = make_contiguous_layout(bf16_values.size());
+  input.name = "demo";
+  input.layer_name = "layer0";
+  input.tensor_index = 0;
+
+  CompressTensorViewsRequest compress_req;
+  compress_req.tensors.push_back(input);
+  compress_req.output_location = MemoryLocation::HOST;
+
+  auto compressed = tensors_split_compress(compress_req);
+
+  std::vector<uint16_t> restored_values(bf16_values.size(), 0);
+  TensorOutputView output;
+  output.ptr = restored_values.data();
+  output.storage_byte_size = restored_values.size() * sizeof(uint16_t);
+  output.precision = TensorPrecision::BF16;
+  output.layout = make_contiguous_layout(restored_values.size());
+  output.name = "demo";
+  output.layer_name = "layer0";
+  output.tensor_index = 0;
+
+  DecompressIntoTensorViewsRequest decompress_req;
+  decompress_req.package = compressed.package;
+  decompress_req.outputs.push_back(output);
+  decompress_req.selection.decompress_all = 1;
+
+  auto restored = tensors_decompress_merge(decompress_req);
+
+  std::cout << "exp bytes: " << compressed.package.exp_payload.bytes << "\n";
+  std::cout << "sm bytes: " << compressed.package.sm_payload.bytes << "\n";
+  std::cout << "restored elems: " << restored_values.size() << "\n";
+
+  free_compression_package(compressed.package);
+  return 0;
+}
+```
+
+## Notes
+
+- The top-level API auto-detects whether input payload pointers are on host or device.
+- `output_location` controls where returned compressed payload buffers live.
+- The public API and internal safe path are tensor-view oriented; explicit merged-payload package-flow entry points are no longer kept.
+- For the direct-view API, `TensorInputView.ptr` and `TensorOutputView.ptr` must point to the backing storage base that matches `TensorLayout.storage_offset`, not merely the first logical element pointer of a view tensor.
+- `CompressionPackage` consumers must respect `exp_payload_offset`, `sm_payload_offset`, `payload_holes`, and `payload_alignment`; newer packages may include aligned holes in `EXP`.
+- `tensors_decompress_merge` writes directly into caller-provided `TensorOutputView`s; automatic decompression-output allocation is provided by higher-level adapters such as the ATen adapter and Python bindings.
+- Returned library-owned buffers should be released with:
+  - `free_compression_package`
+- `SchedulerOptions.execution_mode`, `batched_codec_backend`, and `workspace_reuse` can materially affect peak memory and throughput.
+- When `ReportOptions.generate_report=1`, `report.summary` also includes
+  safe-path management costs such as:
+  - `validation_ms`
+  - `selection_ms`
+  - `plan_ms`
+  - `host_to_device_stage_ms`
+  - `device_to_host_stage_ms`
+  - `output_alloc_ms`
+  - `python_marshal_ms`
+  - `package_assembly_ms`
+  - `codec_finalize_sync_ms`
+
+## Python Bindings
+
+The Python/Torch package lives in [`python/`](python/). Installation is covered
+in [Local Install -> Install the Python bindings](#install-the-python-bindings)
+and the in-container variant of the same step is part of the
+[Standalone Docker Install](#standalone-docker-install) flow. See [`python/README.md`](python/README.md)
+for the detailed preinstall workflow and usage examples.
+
+The top-level Python package intentionally exposes a small public surface:
+
+- `tensor_cucomp.tensors_split_compress(...)`
+- `tensor_cucomp.tensors_decompress_merge(...)`
+- `tensor_cucomp.load_compression_package_from_file(...)`
+- `tensor_cucomp.serialize_compression_package_meta_binary(...)`
+- `tensor_cucomp.deserialize_compression_package_meta_binary(...)`
+
+On the Python side, `tensors_decompress_merge(...)` supports both:
+
+- automatic CUDA output allocation
+- explicit output reuse through `outputs=...`
+
+## Benchmarks
+
+Benchmark scripts that use this library live in the sibling `benchmarks/pythonAPI/` directory in the surrounding workspace layout. The current benchmark flow is documented in:
+
+- `benchmarks/README.md`
+
+That benchmark README covers:
+
+- generating compressed artifacts with the Python API
+- the first-layer-ready benchmark semantics
+- required directory layout and model location

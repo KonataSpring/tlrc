@@ -33,13 +33,13 @@ LDQA_DOCUMENT_LENGTH=${LDQA_DOCUMENT_LENGTH:-32768}
 LDQA_QUERY_PER_DOCUMENT=${LDQA_QUERY_PER_DOCUMENT:-2}
 LDQA_QUESTION_TOKEN_RESERVE=${LDQA_QUESTION_TOKEN_RESERVE:-512}
 REQUEST_CONCURRENCY=${REQUEST_CONCURRENCY:-2}
-SCENARIOS=${SCENARIOS:-"baseline tensor_nvcomp"}
+SCENARIOS=${SCENARIOS:-"baseline tensor_cucomp"}
 RUN_ID_PREFIX=${RUN_ID_PREFIX:-$(date +%Y%m%d-%H%M%S)_long-doc-qa_longbenchv2}
 
 for engine in $ENGINES; do
   case "$engine" in
-    vllm) benchmark_script="benchmark_vllm_lmcache_tensornvcomp.py" ;;
-    sglang) benchmark_script="benchmark_sglang_lmcache_tensornvcomp.py" ;;
+    vllm) benchmark_script="benchmark_vllm_lmcache_tensor_cucomp.py" ;;
+    sglang) benchmark_script="benchmark_sglang_lmcache_tensor_cucomp.py" ;;
     *) echo "Unsupported engine: $engine" >&2; exit 2 ;;
   esac
   engine_python_cmd "$engine"

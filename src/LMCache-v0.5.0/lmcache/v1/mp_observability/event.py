@@ -58,11 +58,11 @@ class EventType(Enum):
     # L2 failure events (LM-291 health monitoring)
     L2_PREFETCH_FAILED = "l2.prefetch.failed"
 
-    # tensor_nvcomp compressed-at-rest events
-    TENSOR_NVCOMP_STORE = "tensor_nvcomp.store"
-    TENSOR_NVCOMP_RETRIEVE = "tensor_nvcomp.retrieve"
-    TENSOR_NVCOMP_STORE_GATHER = "tensor_nvcomp.store_gather"
-    TENSOR_NVCOMP_PREFETCH_COMPACT = "tensor_nvcomp.prefetch_compact"
+    # tensor_cucomp compressed-at-rest events
+    TENSOR_CUCOMP_STORE = "tensor_cucomp.store"
+    TENSOR_CUCOMP_RETRIEVE = "tensor_cucomp.retrieve"
+    TENSOR_CUCOMP_STORE_GATHER = "tensor_cucomp.store_gather"
+    TENSOR_CUCOMP_PREFETCH_COMPACT = "tensor_cucomp.prefetch_compact"
 
     # MP Server request-level events (start/end pairs)
     MP_STORE_START = "mp.store.start"
