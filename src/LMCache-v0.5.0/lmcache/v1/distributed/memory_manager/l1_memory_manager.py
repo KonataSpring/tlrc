@@ -162,7 +162,10 @@ class L1MemoryManager:
             L1Error: Error code indicating the result of the operation.
             It will be `L1Error.SUCCESS` if the operation succeeds.
         """
-        self._allocator.batched_free(mem_objs)
+        allocator_objs = [obj.allocator_owned_obj() for obj in mem_objs]
+        if len({id(obj) for obj in allocator_objs}) != len(allocator_objs):
+            raise ValueError("cannot free the same allocator-owned object twice")
+        self._allocator.batched_free(allocator_objs)
         return L1Error.SUCCESS
 
     def get_memory_usage(self) -> tuple[int, int]:

@@ -19,6 +19,7 @@ void pack_low_level_compressed_tensors(
     bool reusable_outputs,
     std::size_t result_count,
     const std::vector<std::pair<std::size_t, std::size_t>>& tensor_ranges,
+    std::size_t subchunk_count,
     const std::size_t* h_output_sizes,
     const DeviceBuffer& d_chunk_output_ptrs,
     const DeviceBuffer& d_chunk_output_sizes,
@@ -29,17 +30,37 @@ void pack_low_level_compressed_tensors(
     LowLevelPackWorkspace* pack_workspace) {
   const std::size_t payload_alignment =
       low_level_payload_alignment(opts.codec_opts);
+  if (tensor_ranges.size() != result_count) {
+    throw_runtime(
+        "LOW_LEVEL pack tensor range count does not match result count");
+  }
+  if (subchunk_count != 0 && h_output_sizes == nullptr) {
+    throw_runtime("LOW_LEVEL pack output-size table is null");
+  }
+  std::size_t expected_range_begin = 0;
+  for (std::size_t tensor_index = 0; tensor_index < result_count;
+       ++tensor_index) {
+    const auto& range = tensor_ranges[tensor_index];
+    if (range.first != expected_range_begin || range.second < range.first ||
+        range.second > subchunk_count) {
+      throw_runtime(
+          "LOW_LEVEL pack tensor ranges do not form a canonical sub-chunk partition");
+    }
+    expected_range_begin = range.second;
+  }
+  if (expected_range_begin != subchunk_count) {
+    throw_runtime(
+        "LOW_LEVEL pack tensor ranges do not cover every sub-chunk");
+  }
   std::vector<LowLevelPackTensorDescriptor> local_pack_descs;
   auto& pack_descs =
       pack_workspace != nullptr ? pack_workspace->host_tensor_descs : local_pack_descs;
   pack_descs.clear();
   pack_descs.reserve(result_count);
-  std::size_t pack_subchunk_count = 0;
+  std::vector<std::size_t> packed_sizes(result_count, 0);
+  std::vector<std::size_t> header_region_sizes(result_count, 0);
 
   for (std::size_t tensor_index = 0; tensor_index < result_count; ++tensor_index) {
-    if (tensor_index >= tensor_ranges.size()) {
-      break;
-    }
     const auto& range = tensor_ranges[tensor_index];
     if (range.first >= range.second) {
       continue;
@@ -65,42 +86,127 @@ void pack_low_level_compressed_tensors(
           "LOW_LEVEL packed tensor bytes");
     }
 
-    DeviceBuffer packed_buf;
-    if (reusable_outputs) {
-      packed_buf = common::acquire_workspace_reuse_buffer(device, packed_bytes, stream);
-    } else {
-      packed_buf.bytes = packed_bytes;
-      check_cuda(
-          cudaMalloc(&packed_buf.ptr, packed_bytes),
-          "cudaMalloc failed for LOW_LEVEL packed tensor output");
-    }
-    DeviceBufferCleanupGuard packed_cleanup(packed_buf, reusable_outputs, device, stream);
-
-    const std::size_t header_region_bytes = align_up(
+    packed_sizes[tensor_index] = packed_bytes;
+    header_region_sizes[tensor_index] = align_up(
         low_level_packed_header_bytes(num_subchunks),
         payload_alignment);
-    pack_descs.push_back(LowLevelPackTensorDescriptor{
-        static_cast<std::uint8_t*>(packed_buf.ptr),
-        range.first,
-        range.second,
-        header_region_bytes});
-    pack_subchunk_count = std::max(pack_subchunk_count, range.second);
-
-    if (reusable_outputs && packed_buf.ptr != nullptr) {
-      common::register_workspace_reuse_buffer(packed_buf, device);
-    }
-
-    out.compressed.device_chunks[tensor_index] = packed_buf;
     out.compressed.compressed_bytes[tensor_index] = packed_bytes;
-    packed_cleanup.dismiss();
   }
 
-  if (pack_subchunk_count != 0) {
+  if (opts.aggregate_compressed_outputs != 0) {
+    std::vector<std::size_t> packed_offsets(result_count, 0);
+    std::size_t packed_slab_bytes = 0;
+    for (std::size_t tensor_index = 0; tensor_index < result_count; ++tensor_index) {
+      if (packed_sizes[tensor_index] == 0) {
+        continue;
+      }
+      packed_slab_bytes = align_up(packed_slab_bytes, payload_alignment);
+      packed_offsets[tensor_index] = packed_slab_bytes;
+      packed_slab_bytes = checked_size_add(
+          packed_slab_bytes,
+          packed_sizes[tensor_index],
+          "LOW_LEVEL aggregate packed output bytes");
+    }
+
+    DeviceBuffer packed_slab;
+    if (reusable_outputs) {
+      packed_slab = common::acquire_workspace_reuse_buffer(
+          device,
+          packed_slab_bytes,
+          stream);
+    } else if (packed_slab_bytes != 0) {
+      packed_slab.bytes = packed_slab_bytes;
+      check_cuda(
+          cudaMalloc(&packed_slab.ptr, packed_slab_bytes),
+          "cudaMalloc failed for LOW_LEVEL aggregate packed output");
+    }
+    DeviceBufferCleanupGuard packed_slab_cleanup(
+        packed_slab,
+        reusable_outputs,
+        device,
+        stream);
+
+    if (reusable_outputs && packed_slab.ptr != nullptr) {
+      common::register_workspace_reuse_buffer(packed_slab, device);
+    }
+    if (packed_slab.ptr != nullptr) {
+      out.compressed.owned_device_allocations.push_back(
+          BatchedOwnedDeviceAllocation{packed_slab, 0, result_count});
+    }
+    // Ownership has transferred to out.compressed. From this point onward,
+    // its cleanup guard is the only object allowed to release the slab.
+    packed_slab_cleanup.dismiss();
+    if (packed_slab.ptr != nullptr) {
+      // The final package uses the same payload alignment. Clearing the exact
+      // slab span makes alignment holes deterministic and allows the top-level
+      // assembly path to copy one contiguous span per codec batch.
+      check_cuda(
+          cudaMemsetAsync(packed_slab.ptr, 0, packed_slab_bytes, stream),
+          "cudaMemsetAsync failed for LOW_LEVEL aggregate packed output");
+    }
+
+    auto* packed_slab_base = static_cast<std::uint8_t*>(packed_slab.ptr);
+    for (std::size_t tensor_index = 0; tensor_index < result_count; ++tensor_index) {
+      if (packed_sizes[tensor_index] == 0) {
+        continue;
+      }
+      const auto& range = tensor_ranges[tensor_index];
+      DeviceBuffer packed_view{
+          packed_slab_base + packed_offsets[tensor_index],
+          packed_sizes[tensor_index]};
+      out.compressed.device_chunks[tensor_index] = packed_view;
+      pack_descs.push_back(LowLevelPackTensorDescriptor{
+          static_cast<std::uint8_t*>(packed_view.ptr),
+          range.first,
+          range.second,
+          header_region_sizes[tensor_index]});
+    }
+  } else {
+    for (std::size_t tensor_index = 0; tensor_index < result_count; ++tensor_index) {
+      if (packed_sizes[tensor_index] == 0) {
+        continue;
+      }
+      const auto& range = tensor_ranges[tensor_index];
+
+      DeviceBuffer packed_buf;
+      if (reusable_outputs) {
+        packed_buf = common::acquire_workspace_reuse_buffer(
+            device,
+            packed_sizes[tensor_index],
+            stream);
+      } else {
+        packed_buf.bytes = packed_sizes[tensor_index];
+        check_cuda(
+            cudaMalloc(&packed_buf.ptr, packed_buf.bytes),
+            "cudaMalloc failed for LOW_LEVEL packed tensor output");
+      }
+      DeviceBufferCleanupGuard packed_cleanup(
+          packed_buf,
+          reusable_outputs,
+          device,
+          stream);
+
+      pack_descs.push_back(LowLevelPackTensorDescriptor{
+          static_cast<std::uint8_t*>(packed_buf.ptr),
+          range.first,
+          range.second,
+          header_region_sizes[tensor_index]});
+
+      if (reusable_outputs && packed_buf.ptr != nullptr) {
+        common::register_workspace_reuse_buffer(packed_buf, device);
+      }
+
+      out.compressed.device_chunks[tensor_index] = packed_buf;
+      packed_cleanup.dismiss();
+    }
+  }
+
+  if (subchunk_count != 0) {
     launch_low_level_gpu_pack_async(
         pack_descs,
         d_chunk_output_ptrs,
         d_chunk_output_sizes,
-        pack_subchunk_count,
+        subchunk_count,
         payload_alignment,
         pack_workspace,
         scratch_stats,

@@ -152,7 +152,7 @@ std::shared_ptr<nvcomp::nvcompManagerBase> make_high_level_manager_for_batched_c
 bool high_level_manager_session_needed(const BatchedCodecOptions& opts) {
   return resolve_batched_codec_backend_checked(opts) ==
              BatchedCodecBackend::HIGH_LEVEL &&
-         should_use_high_level_manager_batched(opts);
+         high_level_batched_bitstream_supported(opts);
 }
 
 void check_high_level_compress_statuses(const std::vector<nvcomp::CompressionConfig>& configs) {
@@ -176,11 +176,12 @@ void check_high_level_decompress_statuses(const std::vector<nvcomp::Decompressio
 HighLevelManagerSession::HighLevelManagerSession(
     const BatchedCodecOptions& opts,
     cudaStream_t stream,
-    int /*device*/) {
+    int device) {
   if (!high_level_manager_session_needed(opts)) {
     return;
   }
   stream_ = stream;
+  device_ = device;
   reuse_staging_ = (opts.workspace_reuse != 0);
   manager_ = make_high_level_manager_for_batched_codec(opts, stream);
   if (opts.collect_scratch_metrics != 0) {
@@ -189,9 +190,25 @@ HighLevelManagerSession::HighLevelManagerSession(
   }
 }
 
-HighLevelManagerSession::~HighLevelManagerSession() {
+HighLevelManagerSession::~HighLevelManagerSession() noexcept {
+  common::ScopedDeviceNoThrow scoped_device(device_);
+  if (!scoped_device.ready()) {
+    return;
+  }
+  if (stream_work_in_flight_ || batch_compaction_workspace_.in_flight) {
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+      cudaGetLastError();
+    }
+    batch_compaction_workspace_.in_flight = false;
+    stream_work_in_flight_ = false;
+  }
   if (manager_ != nullptr) {
-    manager_->deallocate_gpu_mem();
+    try {
+      manager_->deallocate_gpu_mem();
+    } catch (...) {
+      cudaGetLastError();
+    }
+    manager_.reset();
   }
 }
 
@@ -226,6 +243,19 @@ CodecDeviceBufferOwner& HighLevelManagerSession::ensure_device_size_buffer(std::
     d_comp_sizes_ = CodecDeviceBufferOwner(bytes, stream_, true);
   }
   return d_comp_sizes_;
+}
+
+common::DeviceBufferOwner& HighLevelManagerSession::ensure_bound_output_arena(
+    std::size_t bytes) {
+  if (!reuse_staging_) {
+    throw_runtime(
+        "internal error: HIGH_LEVEL bound arena reuse requires workspace_reuse");
+  }
+  if (bound_output_arena_.bytes < bytes) {
+    bound_output_arena_ =
+        common::DeviceBufferOwner(bytes, device_, stream_, true);
+  }
+  return bound_output_arena_;
 }
 
 } // namespace tensor_cucomp::nvcomp_codec::high_level

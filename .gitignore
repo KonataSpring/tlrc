@@ -1,33 +1,71 @@
-# Top-level paths not part of TensorCuComp
+# Workspace-local paths not owned by the TensorCuComp source repository
 /agents/
 /.agents/
+/.idea/
+/.vs/
 /.vscode/
+/BM_results/
 /dataset/
 /docs/
-/logs/
 /model/
 /papers/
 /ref/
-/results/
 /tmp/
-*.pdf
+/*.pdf
 
-# Python / test caches
+# Local environments and secrets
+/.venv/
+/venv/
+.env
+.env.*
+!.env.example
+
+# Python and test caches
 **/__pycache__/
-**/*.pyc
-**/*.pyo
-**/.pytest_cache/
+**/*.py[cod]
+**/.coverage
+**/.coverage.*
+**/.eggs/
+**/.hypothesis/
+**/.ipynb_checkpoints/
 **/.mypy_cache/
+**/.nox/
+**/.pytest_cache/
 **/.ruff_cache/
+**/.tox/
 **/*.egg-info/
+htmlcov/
 
-# Native / packaging build outputs
+# Native and packaging build outputs
 build/
 dist/
-src/tensor_cucomp/build/
-src/tensor_cucomp/python/build/
-src/LMCache-v0.5.0/build/
-src/LMCache-v0.5.0/dist/
+_skbuild/
+wheelhouse/
+**/CMakeFiles/
+**/CMakeCache.txt
+**/cmake_install.cmake
+**/compile_commands.json
+**/.ninja_*
+*.a
+*.dll
+*.dylib
+*.lib
+*.o
+*.obj
+*.pdb
+*.ptx
+*.pyd
+*.so
+*.whl
 
-# Logs and local run artifacts
-**/*.log
+# Logs, crash dumps, and editor temporaries
+*.log
+debuglog*.txt
+core
+core.*
+*.dmp
+*.stackdump
+*.swp
+*.swo
+*.tmp
+*~

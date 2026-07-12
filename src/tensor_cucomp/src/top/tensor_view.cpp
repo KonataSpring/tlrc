@@ -11,6 +11,7 @@
 #include <limits>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -41,8 +42,6 @@ StagedDeviceBuffer stage_tensor_view_input_to_device(
     int gpu,
     int workspace_reuse,
     cudaStream_t stream,
-    bool collect_metrics,
-    double& read_ms_accumulator,
     std::unordered_map<const void*, MemoryLocation>* location_cache) {
   OwnedBuffer input;
   input.ptr = view.ptr;
@@ -57,8 +56,6 @@ StagedDeviceBuffer stage_tensor_view_input_to_device(
       gpu,
       workspace_reuse,
       stream,
-      collect_metrics,
-      read_ms_accumulator,
       location_cache);
 }
 
@@ -103,16 +100,11 @@ StagedOutputBuffer stage_output_view_to_device(
 void copy_output_view_back_to_host(
     const TensorOutputView& output,
     const OwnedBuffer& staged_device_buffer,
-    cudaStream_t stream,
-    bool collect_metrics,
-    double& write_ms_accumulator) {
+    cudaStream_t stream) {
   if (output.storage_byte_size == 0) {
     return;
   }
 
-  const auto copy_t0 = collect_metrics
-                           ? std::chrono::steady_clock::now()
-                           : std::chrono::steady_clock::time_point{};
   const auto label = decompress_tensor_view_label(output);
   common::copy_buffer_to_host_async(
       output.ptr,
@@ -120,13 +112,6 @@ void copy_output_view_back_to_host(
       output.storage_byte_size,
       stream,
       (std::string("cudaMemcpy D2H staging failed for ") + label).c_str());
-  if (collect_metrics) {
-    common::check_cuda(cudaStreamSynchronize(stream), "D2H staging sync failed for metrics");
-  }
-  if (collect_metrics) {
-    const auto copy_t1 = std::chrono::steady_clock::now();
-    write_ms_accumulator += common::wall_elapsed_ms(copy_t0, copy_t1);
-  }
 }
 
 constexpr std::size_t kPreparedDecompressPlanCacheMinCapacity = 16;
@@ -514,23 +499,43 @@ CompressTensorViewsResult tensors_split_compress(const CompressTensorViewsReques
   double read_ms = 0.0;
   double write_ms = 0.0;
   try {
+    std::optional<common::ScopedEventPair> input_stage_events;
+    if (collect_metrics) {
+      input_stage_events.emplace();
+      common::check_cuda(
+          cudaEventRecord(input_stage_events->start, stream),
+          "record tensor input H2D staging start failed");
+    }
+    bool copied_inputs_to_device = false;
     for (const auto& tensor : req.tensors) {
       staged_inputs.push_back(stage_tensor_view_input_to_device(
           tensor,
           req.split_merge_opts.gpu,
           req.scheduler_opts.workspace_reuse,
           stream,
-          collect_metrics,
-          read_ms,
           &location_cache));
+      copied_inputs_to_device =
+          copied_inputs_to_device || staged_inputs.back().copied_to_device;
 
       auto device_view = tensor;
       device_view.ptr = staged_inputs.back().buffer.ptr;
       device_req.tensors.push_back(std::move(device_view));
     }
+    if (collect_metrics && copied_inputs_to_device) {
+      common::check_cuda(
+          cudaEventRecord(input_stage_events->stop, stream),
+          "record tensor input H2D staging stop failed");
+    }
 
     result = compress_tensor_views_device_only(device_req);
     package_owner.reset(std::move(result.package));
+    if (collect_metrics && copied_inputs_to_device) {
+      // The device-only operation has completed this stream, so the staging
+      // event is ready without an earlier host-side barrier.
+      read_ms += common::elapsed_ms(
+          input_stage_events->start,
+          input_stage_events->stop);
+    }
 
     if (req.output_location != MemoryLocation::DEVICE) {
       package_owner.reset(
@@ -559,7 +564,9 @@ CompressTensorViewsResult tensors_split_compress(const CompressTensorViewsReques
     result.package = package_owner.release();
     return result;
   } catch (...) {
-    cudaStreamSynchronize(stream);
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      cudaGetLastError();
+    }
     result.report.reset();
     throw;
   }
@@ -595,14 +602,19 @@ DecompressIntoTensorViewsResult tensors_decompress_merge(
   StagedDeviceBuffer staged_exp_payload;
   StagedDeviceBuffer staged_sm_payload;
   try {
+    std::optional<common::ScopedEventPair> package_stage_events;
+    if (collect_metrics) {
+      package_stage_events.emplace();
+      common::check_cuda(
+          cudaEventRecord(package_stage_events->start, stream),
+          "record package H2D staging start failed");
+    }
     staged_exp_payload = stage_input_buffer_to_device(
         req.package.exp_payload,
         "package.exp_payload.ptr",
         req.split_merge_opts.gpu,
         req.scheduler_opts.workspace_reuse,
         stream,
-        collect_metrics,
-        read_ms,
         nullptr);
     device_req.package.exp_payload = staged_exp_payload.buffer;
     staged_sm_payload = stage_input_buffer_to_device(
@@ -611,10 +623,16 @@ DecompressIntoTensorViewsResult tensors_decompress_merge(
         req.split_merge_opts.gpu,
         req.scheduler_opts.workspace_reuse,
         stream,
-        collect_metrics,
-        read_ms,
         nullptr);
     device_req.package.sm_payload = staged_sm_payload.buffer;
+    const bool copied_package_to_device =
+        staged_exp_payload.copied_to_device ||
+        staged_sm_payload.copied_to_device;
+    if (collect_metrics && copied_package_to_device) {
+      common::check_cuda(
+          cudaEventRecord(package_stage_events->stop, stream),
+          "record package H2D staging stop failed");
+    }
 
     device_req.outputs.clear();
     device_req.outputs.reserve(req.outputs.size());
@@ -636,7 +654,20 @@ DecompressIntoTensorViewsResult tensors_decompress_merge(
 
     result = decompress_into_tensor_views_device_only(device_req);
     have_result = true;
+    if (collect_metrics && copied_package_to_device) {
+      // The restore operation synchronizes the same stream before returning.
+      read_ms += common::elapsed_ms(
+          package_stage_events->start,
+          package_stage_events->stop);
+    }
 
+    std::optional<common::ScopedEventPair> output_stage_events;
+    if (collect_metrics) {
+      output_stage_events.emplace();
+      common::check_cuda(
+          cudaEventRecord(output_stage_events->start, stream),
+          "record tensor output D2H staging start failed");
+    }
     bool copied_outputs_to_host = false;
     for (std::size_t i = 0; i < req.outputs.size(); ++i) {
       if (staged_output_buffers[i].original_location == MemoryLocation::HOST) {
@@ -646,13 +677,25 @@ DecompressIntoTensorViewsResult tensors_decompress_merge(
         copy_output_view_back_to_host(
             req.outputs[i],
             staged_output_buffers[i].buffer,
-            stream,
-            collect_metrics,
-            write_ms);
+            stream);
       }
     }
     if (copied_outputs_to_host) {
-      common::check_cuda(cudaStreamSynchronize(stream), "tensor output D2H staging sync failed");
+      if (collect_metrics) {
+        common::check_cuda(
+            cudaEventRecord(output_stage_events->stop, stream),
+            "record tensor output D2H staging stop failed");
+        common::check_cuda(
+            cudaEventSynchronize(output_stage_events->stop),
+            "tensor output D2H staging event sync failed");
+        write_ms += common::elapsed_ms(
+            output_stage_events->start,
+            output_stage_events->stop);
+      } else {
+        common::check_cuda(
+            cudaStreamSynchronize(stream),
+            "tensor output D2H staging sync failed");
+      }
     }
 
     if (result.report) {
@@ -666,7 +709,9 @@ DecompressIntoTensorViewsResult tensors_decompress_merge(
 
     return result;
   } catch (...) {
-    cudaStreamSynchronize(stream);
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      cudaGetLastError();
+    }
     if (have_result) {
       result.report.reset();
     }

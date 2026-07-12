@@ -88,8 +88,9 @@ The two main benchmark groups are:
   benchmarks;
 - `benchmarks/LMCache_e2e`: online vLLM/SGLang + LMCache E2E benchmarks.
 
-Benchmark results, logs, models, and datasets are local experiment artifacts and
-should not be committed to the source repository.
+Benchmark results and logs are centralized under `BM_results/`; models and
+datasets remain under `model/` and `dataset/`. These are local experiment
+artifacts and should not be committed to the source repository.
 
 ## License
 

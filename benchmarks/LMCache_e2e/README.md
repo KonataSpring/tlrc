@@ -35,20 +35,8 @@ Verify the resolved launchers before a long run:
 DRY_RUN=1 ENGINES="vllm" ./run_qwen3_4b_2507_matrix.sh
 ```
 
-## E2E report
-
-After a matrix run, regenerate the analysis report (outlier-trimmed aggregates, charts, and
-`docs/e2ereport/README.md`):
-
-```bash
-python benchmarks/LMCache_e2e/tools/generate_e2e_report.py
-```
-
-Full write-up: [`docs/e2ereport/README.md`](../../docs/e2ereport/README.md).
-
 ## Files
 
-- `tools/generate_e2e_report.py`: aggregate results -> `docs/e2ereport/`.
 - `benchmark_vllm_lmcache_tensor_cucomp.py`: vLLM entrypoint.
 - `benchmark_sglang_lmcache_tensor_cucomp.py`: SGLang entrypoint.
 - `benchmark_lmcache_tensor_cucomp_common.py`: shared runner, workload generation, metrics.
@@ -92,23 +80,36 @@ The runner never downloads models or datasets during timed runs.
   Uses the same **16 / 32 / 48 GiB** L1 sweep as SCBench.
 - `multi-round-chat_sharegpt`: real multi-session chat from ShareGPT.
 
-Measured-pass semantics (aligned with `lmcache bench engine`):
+Measured-pass semantics follow the workload structure used by LMCache's official
+long-document and multi-round benchmarks:
 
-- `warmup`: primes the engine/KV cache; stats are not written to the CSV. For
-  `long-doc-qa`, each source document is sent once with `max_tokens=1`. For
-  `multi-round-chat`, each session gets one short `Hello` request with
-  `max_tokens=1`, matching the official workloads.
-- `fill`: the first measured benchmark pass after warmup; populates the LMCache
-  working set without clearing L1/L2 mid-run.
-- `warm`: repeats the same workload to exercise prefix hits / retrieve pressure.
-  Iteration 1 records one `fill` plus one `warm`; later iterations record `warm`
-  only.
+- Before measurement, the runner sends five unrelated, shorter-than-one-LMCache-
+  chunk requests with `max_tokens=1`. This warms the serving engine without
+  priming any measured document or chat session. The runner then waits for storage
+  activity to finish, clears L1, verifies that L1 is empty, and takes the counter
+  baseline. The run is rejected if store/prefetch high-watermarks or eviction /
+  admission counters show that warmup exercised the measured storage pipeline.
+- `--iters N` means exactly **N measured passes**. Engine warmup is fixed and is
+  never included in this count or written to the CSV.
+- `long-doc-qa` uses **quiescent** storage semantics. Pass 1 (`fill`) sends each
+  document once and measures the cold document-prime round. Passes 2 through N
+  (`reuse`) send the document-query workload. Every pass waits for compressed L1
+  publication, prefetch, and L2 store work to finish before its terminal status
+  snapshot, so each row is independently committed.
+- `multi-round-chat` uses **continuous** storage semantics. All N passes run
+  without an intermediate `/status` request, L2 directory scan, or storage drain;
+  asynchronous store work may overlap subsequent chat traffic. Only the final
+  pass drains storage and records the terminal LMCache snapshot. Intermediate
+  rows therefore contain request latency/TTFT metrics but intentionally leave
+  storage snapshots empty.
 
-For both vLLM and SGLang, the harness starts an LMCache MP server and polls its
-`/status` endpoint after warmup and each measured pass until `store_controller`
-has no pending or in-flight L2 stores. There is no timeout; the next pass starts
-only after the drain completes (or immediately if `store_controller` status is
-unavailable).
+The runs CSV records `storage_mode`, `storage_metric_scope`, `storage_settle_ms`,
+and committed-window throughput separately from request-only `wall_ms`. It also
+records cumulative and delta counters for actual L1 eviction-controller outcomes
+and capacity-driven L1 store admission rejections. Store and prefetch pending /
+in-flight high-watermarks preserve the peak asynchronous backlog even though the
+final drain returns the current queue depths to zero. For continuous MRC, the
+final row's committed fields and LMCache deltas cover the complete N-pass window.
 
 ## Primary Qwen Run
 
@@ -218,30 +219,52 @@ server.
 Direct Python entrypoints write to:
 
 ```text
-<workspace>/benchmarks/LMCache_e2e/<org>/<model>/results/lmcache_tensor_cucomp_online/<engine>/<run_id>/
+<workspace>/BM_results/LMCache_e2e/direct/<org>/<model>/<engine>/<run_id>/
 ```
 
-Matrix scripts write to:
+Matrix scripts create one root per invocation:
 
 ```text
-<workspace>/benchmarks/LMCache_e2e/results/<matrix_name>/<stage_label>/
+<workspace>/BM_results/LMCache_e2e/matrices/<matrix_name>/<run_id>/
+  <stage_label>/
+  logs/
+    <stage_label>.log
+    failures.txt
 ```
 
-Each matrix run also creates:
+Within each stage directory, aggregate CSV/JSON files stay at the stage root;
+token-pair/scenario process logs are nested below that stage:
 
 ```text
-logs/<run_id>_failures.txt
-logs/<run_id>_<stage>_<engine>_<scenario>.log
+<stage_label>/<token_pair>/<scenario>/logs/{lmcache,<engine>}.log
 ```
 
-The failures file is created at startup and may be empty.
+The matrix `failures.txt` is created at startup and remains empty when all cells
+succeed. Set `BM_RESULTS_ROOT` to move the complete matrix tree, or set
+`OUTPUT_ROOT` and optional `LOG_ROOT` for one matrix invocation. Direct Python
+entrypoints can use `--output-dir`.
 
 ## Key Metrics
 
 Most useful CSV columns:
 
 - Latency and throughput: `mean_ttft_ms`, `p50_latency_ms`, `p95_latency_ms`, `request_throughput_rps`, `input_throughput_tokens_s`, `output_throughput_tokens_s`.
+- Measurement scope and commit cost: `phase`, `storage_mode`,
+  `storage_metric_scope`, `storage_settle_ms`, `storage_settle_poll_count`,
+  `committed_request_count`, `committed_wall_ms`, and
+  `committed_request_throughput_rps`.
 - Capacity and cache state: `lmcache_l1_used_bytes`, `lmcache_l1_total_bytes`, `lmcache_l1_object_count`, `lmcache_l1_temporary_count`.
+- Asynchronous pressure high-watermarks:
+  `lmcache_store_pending_keys_high_watermark`,
+  `lmcache_store_inflight_tasks_high_watermark`,
+  `lmcache_prefetch_pending_queue_high_watermark`, and
+  `lmcache_prefetch_inflight_requests_high_watermark`.
+- L1 capacity decisions per committed window:
+  `lmcache_l1_eviction_trigger_count_delta`,
+  `lmcache_l1_eviction_evicted_keys_delta`,
+  `lmcache_l1_eviction_failed_keys_delta`,
+  `lmcache_l1_store_oom_rejection_event_count_delta`, and
+  `lmcache_l1_store_oom_rejected_keys_delta`.
 - Prefix hit metrics, when exposed by LMCache `/status`: `lmcache_prefetch_l1_hit_keys_delta`, `lmcache_prefetch_l1_hit_rate_delta`, `lmcache_prefetch_overall_hit_rate_delta`.
 - TensorCuComp metrics: `lmcache_tensor_cucomp_store_compression_ratio`, `lmcache_tensor_cucomp_retrieve_compressed_compression_ratio`, `lmcache_tensor_cucomp_store_total_ms_delta`, `lmcache_tensor_cucomp_retrieve_compressed_total_ms_delta`.
 
@@ -256,6 +279,8 @@ Prefix-hit counts use LMCache semantics: matching stops at the first missing chu
 - `RETAIN_PREFETCHED_SWEEP`: TensorCuComp prefetch retention off/on.
 - `CONTINUE_ON_ERROR`: keep running matrix after a failed sub-run, default `1`.
 - `DRY_RUN`: print commands without running them.
+- `BM_RESULTS_ROOT`: matrix result/log root, default `<workspace>/BM_results`.
+- `OUTPUT_ROOT`: explicit result root for one matrix invocation; `LOG_ROOT` optionally relocates its shell logs.
 
 ## Troubleshooting
 

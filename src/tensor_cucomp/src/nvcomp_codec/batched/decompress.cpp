@@ -1,4 +1,5 @@
 #include "nvcomp_codec/common/batched_error.h"
+#include "common/common_internal.h"
 #include "nvcomp_codec/common/batched_options.h"
 #include "nvcomp_codec/common/batched_validation.h"
 #include "nvcomp_codec/batched/pending_internal.h"
@@ -40,7 +41,11 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_high_level(
   }
   auto impl = std::make_shared<nvcomp_codec::PendingBatchedDecompressionImpl>();
   impl->stream = stream;
+  nvcomp_codec::check_cuda(
+      cudaGetDevice(&impl->device),
+      "cudaGetDevice failed for HIGH_LEVEL decompression");
   impl->manager = high_level_session->manager();
+  impl->high_level_session = high_level_session;
   impl->release_manager_scratch_on_finalize = false;
   if (const auto& tracker = high_level_session->scratch_tracker()) {
     tracker->reset_interval();
@@ -68,7 +73,6 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_high_level(
   std::vector<uint8_t*>* host_decomp_ptrs = &impl->host_decomp_ptrs;
   if (high_level_session->reuse_staging()) {
     high_level_session->begin_staging();
-    impl->high_level_session = high_level_session;
     impl->high_level_session_staging_active = true;
     host_comp_ptrs = &high_level_session->host_input_ptrs();
     host_decomp_ptrs = &high_level_session->host_output_ptrs();
@@ -100,8 +104,11 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_high_level(
 
   const std::size_t batch_size = host_comp_ptrs->size();
   const size_t* d_comp_sizes_ptr = nullptr;
-  size_t* d_comp_sizes_mut_ptr = nullptr;
   if (opts.codec_opts.bitstream_mode == BitstreamKind::RAW) {
+    const std::size_t comp_size_table_bytes = common::checked_mul(
+        batch_size,
+        sizeof(std::size_t),
+        "HIGH_LEVEL decompression compressed-size table bytes");
     std::size_t* h_comp_sizes_ptr = nullptr;
     if (high_level_session->reuse_staging()) {
       auto& h_comp_sizes = high_level_session->ensure_pinned_size_buffer(batch_size);
@@ -117,11 +124,11 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_high_level(
     void* d_comp_sizes_storage = nullptr;
     if (high_level_session->reuse_staging()) {
       auto& d_comp_sizes =
-          high_level_session->ensure_device_size_buffer(batch_size * sizeof(std::size_t));
+          high_level_session->ensure_device_size_buffer(comp_size_table_bytes);
       d_comp_sizes_storage = d_comp_sizes.buf.ptr;
     } else {
       impl->staged_comp_chunks.emplace_back(
-          batch_size * sizeof(std::size_t),
+          comp_size_table_bytes,
           stream,
           true);
       d_comp_sizes_storage = impl->staged_comp_chunks.back().buf.ptr;
@@ -130,13 +137,11 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_high_level(
         cudaMemcpyAsync(
             d_comp_sizes_storage,
             h_comp_sizes_ptr,
-            batch_size * sizeof(std::size_t),
+            comp_size_table_bytes,
             cudaMemcpyHostToDevice,
             stream),
         "cudaMemcpyAsync failed for HIGH_LEVEL batched compressed sizes");
-    d_comp_sizes_mut_ptr =
-        static_cast<size_t*>(d_comp_sizes_storage);
-    d_comp_sizes_ptr = d_comp_sizes_mut_ptr;
+    d_comp_sizes_ptr = static_cast<const size_t*>(d_comp_sizes_storage);
   }
 
   auto check_config_size =
@@ -151,64 +156,23 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_high_level(
     }
   };
 
-  impl->high_level_decomp_configs.reserve(batch_size);
-  impl->high_level_decomp_config_groups.reserve(
-      opts.force_high_level_single_buffer_decompress != 0 ? 0 : 1);
-
-  auto launch_single_run = [&](std::size_t local) {
-    size_t* single_comp_size =
-        (d_comp_sizes_mut_ptr == nullptr) ? nullptr : (d_comp_sizes_mut_ptr + local);
-    auto config = impl->manager->configure_decompression(
-        (*host_comp_ptrs)[local],
-        single_comp_size);
-    check_config_size(config, local);
-    impl->high_level_decomp_configs.push_back(std::move(config));
-    auto& stored_config = impl->high_level_decomp_configs.back();
-    impl->manager->decompress(
-        (*host_decomp_ptrs)[local],
-        (*host_comp_ptrs)[local],
-        stored_config,
-        single_comp_size);
-  };
-
-  // Retained alternate path: callers may set
-  // force_high_level_single_buffer_decompress to route every tensor through
-  // launch_single_run(). Otherwise, HIGH_LEVEL decompression uses the nvCOMP batched
-  // overload for all tensors in the batch.
-  auto launch_batched_run = [&](std::size_t begin, std::size_t end) {
-    const std::size_t count = end - begin;
-    if (count == 0) {
-      return;
-    }
-    const size_t* run_comp_sizes =
-        (d_comp_sizes_ptr == nullptr) ? nullptr : (d_comp_sizes_ptr + begin);
-    auto configs = impl->manager->configure_decompression(
-        host_comp_ptrs->data() + begin,
-        count,
-        run_comp_sizes);
-    if (configs.size() != count) {
-      nvcomp_codec::throw_runtime(
-          "HIGH_LEVEL configure_decompression returned unexpected batch size");
-    }
-    for (std::size_t j = 0; j < count; ++j) {
-      check_config_size(configs[j], begin + j);
-    }
-    impl->high_level_decomp_config_groups.push_back(std::move(configs));
-    auto& group = impl->high_level_decomp_config_groups.back();
-    impl->manager->decompress(
-        host_decomp_ptrs->data() + begin,
-        host_comp_ptrs->data() + begin,
-        group,
-        run_comp_sizes);
-  };
-
-  if (opts.force_high_level_single_buffer_decompress != 0) {
-    for (std::size_t local = 0; local < batch_size; ++local) {
-      launch_single_run(local);
-    }
-  } else {
-    launch_batched_run(0, batch_size);
+  impl->high_level_decomp_configs = impl->manager->configure_decompression(
+      host_comp_ptrs->data(),
+      batch_size,
+      d_comp_sizes_ptr);
+  if (impl->high_level_decomp_configs.size() != batch_size) {
+    nvcomp_codec::throw_runtime(
+        "HIGH_LEVEL configure_decompression returned unexpected batch size");
   }
+  for (std::size_t local = 0; local < batch_size; ++local) {
+    check_config_size(impl->high_level_decomp_configs[local], local);
+  }
+  impl->manager->decompress(
+      host_decomp_ptrs->data(),
+      host_comp_ptrs->data(),
+      impl->high_level_decomp_configs,
+      d_comp_sizes_ptr);
+  high_level_session->note_stream_work_queued();
 
   PendingBatchedDecompression pending;
   pending.impl = std::move(impl);
@@ -445,10 +409,11 @@ ScratchStats finalize_decompress_device_buffers_batched(
         cudaStreamSynchronize(stream),
         "HIGH_LEVEL batched decompression sync failed");
   }
-  nvcomp_codec::check_high_level_decompress_statuses(impl->high_level_decomp_configs);
-  for (const auto& group : impl->high_level_decomp_config_groups) {
-    nvcomp_codec::check_high_level_decompress_statuses(group);
+  if (impl->high_level_session != nullptr) {
+    impl->high_level_session->note_stream_synchronized();
   }
+  nvcomp_codec::check_high_level_decompress_statuses(
+      impl->high_level_decomp_configs);
   ScratchStats scratch{};
   if (impl->release_manager_scratch_on_finalize) {
     scratch = nvcomp_codec::finalize_high_level_scratch_tracker(
@@ -467,21 +432,6 @@ ScratchStats finalize_decompress_device_buffers_batched(
     impl->high_level_session_staging_active = false;
   }
   return scratch;
-}
-
-void decompress_device_buffers_batched(
-    const BatchedCompressedBuffer& compressed,
-    const std::vector<BatchedOutputBufferView>& outputs,
-    const std::vector<std::size_t>& uncompressed_bytes,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream) {
-  decompress_device_buffers_batched_with_oom_retry(
-      compressed,
-      outputs,
-      uncompressed_bytes,
-      opts,
-      stream,
-      nullptr);
 }
 
 void decompress_device_buffers_batched_with_oom_retry(
@@ -556,20 +506,6 @@ ScratchStats finalize_decompress_device_buffers_batched(
       pending,
       stream,
       stream_already_synchronized);
-}
-
-void decompress_device_buffers_batched(
-    const BatchedCompressedBuffer& compressed,
-    const std::vector<BatchedOutputBufferView>& outputs,
-    const std::vector<std::size_t>& uncompressed_bytes,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream) {
-  batched::decompress_device_buffers_batched(
-      compressed,
-      outputs,
-      uncompressed_bytes,
-      opts,
-      stream);
 }
 
 void decompress_device_buffers_batched_with_oom_retry(

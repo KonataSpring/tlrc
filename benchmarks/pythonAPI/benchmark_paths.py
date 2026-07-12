@@ -5,9 +5,11 @@ from pathlib import Path
 
 
 PAYLOAD_DIRNAME = "tensor_cucomp"
-RESULT_DIRNAME = "results"
-WEIGHT_RESULT_DIRNAME = "tensor_cucomp_weight"
-KVCACHE_RESULT_DIRNAME = "tensor_cucomp_kvcache"
+BM_RESULTS_DIRNAME = "BM_results"
+PYTHON_API_DIRNAME = "pythonAPI"
+WEIGHT_RESULT_DIRNAME = "weight"
+KVCACHE_RESULT_DIRNAME = "kvcache"
+
 
 def sanitize_token(value: str) -> str:
     out: list[str] = []
@@ -30,20 +32,27 @@ def sanitize_model_path(model_name: str) -> Path:
     return Path(*parts)
 
 
+def bm_results_root(script_dir: Path) -> Path:
+    workspace_root = script_dir.resolve().parent.parent
+    return workspace_root / BM_RESULTS_DIRNAME
+
+
 def weight_result_dir(script_dir: Path, model_name: str) -> Path:
     return (
-        script_dir
-        / RESULT_DIRNAME
+        bm_results_root(script_dir)
+        / PYTHON_API_DIRNAME
         / WEIGHT_RESULT_DIRNAME
+        / "results"
         / sanitize_model_path(model_name)
     ).resolve()
 
 
 def kvcache_result_dir(script_dir: Path, model_name: str) -> Path:
     return (
-        script_dir
-        / RESULT_DIRNAME
+        bm_results_root(script_dir)
+        / PYTHON_API_DIRNAME
         / KVCACHE_RESULT_DIRNAME
+        / "results"
         / sanitize_model_path(model_name)
     ).resolve()
 

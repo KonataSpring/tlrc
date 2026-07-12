@@ -137,6 +137,20 @@ void destroy_event_noexcept(cudaEvent_t& event) noexcept {
   event = nullptr;
 }
 
+void destroy_event_on_device_noexcept(int device, cudaEvent_t& event) noexcept {
+  if (event == nullptr) {
+    return;
+  }
+
+  int restore_device = -1;
+  bool switched = false;
+  if (!select_device_noexcept(device, restore_device, switched)) {
+    return;
+  }
+  destroy_event_noexcept(event);
+  restore_device_noexcept(restore_device, switched);
+}
+
 bool record_ready_event_noexcept(cudaStream_t stream, cudaEvent_t& event) noexcept {
   event = nullptr;
   if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
@@ -193,8 +207,9 @@ bool event_ready_on_device_noexcept(int device, cudaEvent_t event) noexcept {
 }
 
 void synchronize_stream_noexcept(cudaStream_t stream) noexcept {
-  const cudaError_t err =
-      (stream == nullptr) ? cudaDeviceSynchronize() : cudaStreamSynchronize(stream);
+  // cudaStream_t{} denotes the default stream and is a valid argument here.
+  // Draining the whole device would unnecessarily wait for unrelated work.
+  const cudaError_t err = cudaStreamSynchronize(stream);
   if (err != cudaSuccess) {
     cudaGetLastError();
   }
@@ -218,8 +233,6 @@ void free_entry_noexcept(const ReusableWorkspaceBuffer& entry) noexcept {
   int restore_device = -1;
   bool switched = false;
   if (!select_device_noexcept(entry.device, restore_device, switched)) {
-    cudaEvent_t event = entry.ready_event;
-    destroy_event_noexcept(event);
     return;
   }
 
@@ -343,7 +356,7 @@ class WorkspaceBufferPool {
         if (!is_ready &&
             event_ready_on_device_noexcept(device, entry.ready_event)) {
           entry.ready_sticky = true;
-          destroy_event_noexcept(entry.ready_event);
+          destroy_event_on_device_noexcept(device, entry.ready_event);
           is_ready = true;
         }
         if (is_ready) {
@@ -373,7 +386,7 @@ class WorkspaceBufferPool {
               cudaStreamWaitEvent(stream, entry.ready_event, 0),
               "cudaStreamWaitEvent failed in workspace buffer pool acquire");
         }
-        destroy_event_noexcept(entry.ready_event);
+        destroy_event_on_device_noexcept(device, entry.ready_event);
         DeviceBuffer out = entry.buf;
         state.free_list.erase(state.free_list.begin() + static_cast<std::ptrdiff_t>(best));
         state.cached_bytes -= out.bytes;
@@ -460,7 +473,7 @@ class WorkspaceBufferPool {
           state.free_list.reserve(free_count_after_return);
           pending_free.reserve(free_count_after_return);
         } catch (...) {
-          destroy_event_noexcept(ready_event);
+          destroy_event_on_device_noexcept(device, ready_event);
           have_ready_event = false;
         }
       }
@@ -483,7 +496,7 @@ class WorkspaceBufferPool {
       buf.ptr = nullptr;
       buf.bytes = 0;
     } catch (...) {
-      destroy_event_noexcept(ready_event);
+      destroy_event_on_device_noexcept(device, ready_event);
       synchronize_stream_on_device_noexcept(device, stream);
       free_entry_noexcept(ReusableWorkspaceBuffer{buf, device});
       buf.ptr = nullptr;
@@ -528,7 +541,7 @@ class WorkspaceBufferPool {
           state->free_list.reserve(free_count_after_return);
           pending_free.reserve(free_count_after_return);
         } catch (...) {
-          destroy_event_noexcept(ready_event);
+          destroy_event_on_device_noexcept(device, ready_event);
           have_ready_event = false;
         }
       }
@@ -554,7 +567,7 @@ class WorkspaceBufferPool {
       buf.ptr = nullptr;
       buf.bytes = 0;
     } catch (...) {
-      destroy_event_noexcept(ready_event);
+      destroy_event_on_device_noexcept(device, ready_event);
       return false;
     }
 
@@ -615,6 +628,63 @@ class WorkspaceBufferPool {
     free_entries(pending_free);
   }
 
+  void trim_for_allocation(int device, std::size_t required_free_bytes) {
+    if (required_free_bytes == 0) {
+      return;
+    }
+    if (device < 0 && cudaGetDevice(&device) != cudaSuccess) {
+      cudaGetLastError();
+      return;
+    }
+
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    if (!query_device_memory_info_noexcept(device, free_bytes, total_bytes) ||
+        free_bytes >= required_free_bytes) {
+      return;
+    }
+    static_cast<void>(total_bytes);
+    const std::size_t bytes_needed = required_free_bytes - free_bytes;
+
+    std::vector<ReusableWorkspaceBuffer> pending_free;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto it = devices_.find(device);
+      if (it == devices_.end()) {
+        return;
+      }
+      auto& state = it->second;
+      std::size_t selected_bytes = 0;
+      while (selected_bytes < bytes_needed && !state.free_list.empty()) {
+        std::size_t victim_index =
+            find_largest_ready_free_buffer_index(state, device);
+        if (victim_index == state.free_list.size()) {
+          victim_index = find_largest_free_buffer_index(state);
+        }
+        if (victim_index == state.free_list.size()) {
+          break;
+        }
+        ReusableWorkspaceBuffer victim = state.free_list[victim_index];
+        pending_free.push_back(victim);
+        state.free_list.erase(
+            state.free_list.begin() +
+            static_cast<std::ptrdiff_t>(victim_index));
+        state.cached_bytes =
+            (state.cached_bytes >= victim.buf.bytes)
+                ? (state.cached_bytes - victim.buf.bytes)
+                : 0;
+        const std::size_t remaining = bytes_needed - selected_bytes;
+        selected_bytes =
+            (victim.buf.bytes >= remaining)
+                ? bytes_needed
+                : selected_bytes + victim.buf.bytes;
+        state.evict_count += 1;
+        state.evicted_bytes += victim.buf.bytes;
+      }
+    }
+    free_entries(pending_free);
+  }
+
  private:
   static WorkspaceReusePoolStats snapshot_locked(const DeviceWorkspaceState& state) {
     WorkspaceReusePoolStats out;
@@ -662,6 +732,21 @@ class WorkspaceBufferPool {
         continue;
       }
       if (best == state.free_list.size() || entry.buf.bytes > best_bytes) {
+        best = i;
+        best_bytes = entry.buf.bytes;
+      }
+    }
+    return best;
+  }
+
+  static std::size_t find_largest_free_buffer_index(
+      const DeviceWorkspaceState& state) {
+    std::size_t best = state.free_list.size();
+    std::size_t best_bytes = 0;
+    for (std::size_t i = 0; i < state.free_list.size(); ++i) {
+      const auto& entry = state.free_list[i];
+      if (entry.buf.ptr != nullptr &&
+          (best == state.free_list.size() || entry.buf.bytes > best_bytes)) {
         best = i;
         best_bytes = entry.buf.bytes;
       }
@@ -772,6 +857,14 @@ WorkspaceReusePoolStats get_workspace_reuse_pool_stats(int device) {
 
 void trim_workspace_reuse_pool(int device) {
   g_workspace_buffer_pool.trim(device);
+}
+
+void trim_workspace_reuse_pool_for_allocation(
+    int device,
+    std::size_t required_free_bytes) {
+  g_workspace_buffer_pool.trim_for_allocation(
+      device,
+      required_free_bytes);
 }
 
 void shutdown_workspace_reuse_pool() {

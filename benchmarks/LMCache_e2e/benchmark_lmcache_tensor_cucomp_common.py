@@ -55,10 +55,10 @@ DEFAULT_SHAREGPT_RELATIVE_PATH = (
 )
 DEFAULT_DATASET_SPLIT = "train"
 DEFAULT_MODEL_NAME = "Qwen/Qwen3-4B-Instruct-2507"
-DEFAULT_RESULTS_SUBDIR = "lmcache_tensor_cucomp_online"
 DEFAULT_TOKEN_PAIR_SPECS = ("(32768,256)",)
 DEFAULT_LDQA_DOCUMENT_LENGTH = 10000
 DEFAULT_LDQA_QUESTION_TOKEN_RESERVE = 512
+ENGINE_WARMUP_REQUEST_COUNT = 5
 AUTO_MODEL_LEN_MARGIN_TOKENS = 256
 DEFAULT_CHAT_TEMPLATE_MARGIN_TOKENS = 16
 MODEL_CONTEXT_LIMIT_KEYS = (
@@ -259,11 +259,19 @@ L2_FS_COUNTER_DELTA_KEYS = (
     "load_read_bytes_total",
     "load_elapsed_ms_total",
 )
+L1_CONTROL_COUNTER_DELTA_KEYS = (
+    "eviction_trigger_count",
+    "eviction_evicted_keys_total",
+    "eviction_failed_keys_total",
+    "store_oom_rejection_event_count",
+    "store_oom_rejected_keys_total",
+)
 
 
 Engine = Literal["vllm", "sglang"]
 Scenario = Literal["baseline", "tensor_cucomp"]
-Phase = Literal["warmup", "fill", "warm"]
+Phase = Literal["fill", "reuse", "continuous"]
+StorageMode = Literal["quiescent", "continuous"]
 
 
 @dataclass
@@ -304,6 +312,13 @@ class TokenPair:
     max_tokens: int
 
 
+@dataclass(frozen=True)
+class StorageSettleResult:
+    elapsed_ms: float
+    poll_count: int
+    status: dict[str, Any]
+
+
 @dataclass
 class RequestMetric:
     scenario: str
@@ -338,6 +353,8 @@ class IterationMetric:
     max_tokens: int
     max_model_len: int | None
     phase: str
+    storage_mode: str
+    storage_metric_scope: str
     iteration: int
     request_count: int
     ok_count: int
@@ -345,6 +362,11 @@ class IterationMetric:
     total_input_tokens: int
     total_output_tokens: int | None
     wall_ms: float
+    storage_settle_ms: float | None
+    storage_settle_poll_count: int | None
+    committed_request_count: int | None
+    committed_wall_ms: float | None
+    committed_request_throughput_rps: float | None
     mean_latency_ms: float | None
     p50_latency_ms: float | None
     p95_latency_ms: float | None
@@ -361,8 +383,12 @@ class IterationMetric:
     lmcache_pending_compressed_writes: int | None
     lmcache_store_pending_keys: int | None
     lmcache_store_inflight_tasks: int | None
+    lmcache_store_pending_keys_high_watermark: int | None
+    lmcache_store_inflight_tasks_high_watermark: int | None
     lmcache_prefetch_pending_queue: int | None
     lmcache_prefetch_inflight_requests: int | None
+    lmcache_prefetch_pending_queue_high_watermark: int | None
+    lmcache_prefetch_inflight_requests_high_watermark: int | None
     lmcache_prefetch_lookup_phase: int | None
     lmcache_prefetch_load_phase: int | None
     lmcache_prefetch_completed_results: int | None
@@ -394,6 +420,16 @@ class IterationMetric:
     lmcache_l1_eviction_policy: str
     lmcache_l1_eviction_trigger_watermark: float | None
     lmcache_l1_eviction_ratio: float | None
+    lmcache_l1_eviction_trigger_count: int | float | None
+    lmcache_l1_eviction_evicted_keys_total: int | float | None
+    lmcache_l1_eviction_failed_keys_total: int | float | None
+    lmcache_l1_store_oom_rejection_event_count: int | float | None
+    lmcache_l1_store_oom_rejected_keys_total: int | float | None
+    lmcache_l1_eviction_trigger_count_delta: int | float | None
+    lmcache_l1_eviction_evicted_keys_delta: int | float | None
+    lmcache_l1_eviction_failed_keys_delta: int | float | None
+    lmcache_l1_store_oom_rejection_event_count_delta: int | float | None
+    lmcache_l1_store_oom_rejected_keys_delta: int | float | None
     lmcache_l2_eviction_policy: str
     lmcache_l2_eviction_current_usage: float | None
     lmcache_l2_eviction_total_bytes_used: int | None
@@ -740,10 +776,11 @@ def model_output_path(model_name: str) -> Path:
 
 def default_output_dir(model_name: str, run_id: str, engine: str) -> Path:
     return (
-        SCRIPT_DIR
+        PROJECT_ROOT
+        / "BM_results"
+        / "LMCache_e2e"
+        / "direct"
         / model_output_path(model_name)
-        / "results"
-        / DEFAULT_RESULTS_SUBDIR
         / engine
         / run_id
     ).resolve()
@@ -1741,14 +1778,17 @@ def source_question_block(args: argparse.Namespace, source: SourceText, query_id
     return synthetic_question_block(query_idx)
 
 
-def compose_ldqa_prompt(
-    args: argparse.Namespace, *, source: SourceText, document: str, question: str, query_idx: int
-) -> str:
+def compose_ldqa_document_prefix(*, source: SourceText, document: str) -> str:
     return (
         f"Document ID: {source.source_id}\n\n"
         f"Document:\n{document}\n\n"
-        f"{question}"
     )
+
+
+def compose_ldqa_prompt(
+    *, source: SourceText, document: str, question: str
+) -> str:
+    return compose_ldqa_document_prefix(source=source, document=document) + question
 
 
 def ldqa_document_token_budget(args: argparse.Namespace) -> int | None:
@@ -1794,7 +1834,9 @@ def make_long_doc_qa_prompt_records(
         for query_idx in range(max_queries):
             question = source_question_block(args, source, query_idx)
             prompt = compose_ldqa_prompt(
-                args, source=source, document=document, question=question, query_idx=query_idx
+                source=source,
+                document=document,
+                question=question,
             )
             prompt, input_tokens = truncate_prompt(tokenizer, prompt, args.max_input_tokens)
             if args.min_input_tokens and input_tokens < args.min_input_tokens:
@@ -1830,12 +1872,12 @@ def make_long_doc_qa_prompt_records(
     return records
 
 
-def make_ldqa_warmup_prompt_records(
+def make_ldqa_fill_prompt_records(
     args: argparse.Namespace,
     tokenizer: Any,
     source_texts: Sequence[SourceText],
 ) -> list[PromptRecord]:
-    """Prime KV cache with each document once, matching ``lmcache bench`` long-doc-qa."""
+    """Build the measured document-prime round used by LMCache long-doc-qa."""
     records: list[PromptRecord] = []
     split_name = (
         args.dataset_split
@@ -1843,60 +1885,64 @@ def make_ldqa_warmup_prompt_records(
         else "synthetic"
     )
     for source in source_texts:
-        document, input_tokens = source_document_for_ldqa(args, tokenizer, source)
+        document, _ = source_document_for_ldqa(args, tokenizer, source)
+        prompt = compose_ldqa_document_prefix(source=source, document=document)
+        prompt, input_tokens = truncate_prompt(tokenizer, prompt, args.max_input_tokens)
         records.append(
             make_single_user_prompt_record(
-                prompt_id=f"warmup_{source.source_id}",
+                prompt_id=f"fill_{source.source_id}",
                 dataset_row_index=source.row_index,
                 dataset_config=ldqa_dataset_config_label(args, source),
                 dataset_split=split_name,
-                prompt=document,
+                prompt=prompt,
                 input_tokens=input_tokens,
             )
         )
     if not records:
-        raise RuntimeError("No usable long-doc-qa warmup prompts were generated")
+        raise RuntimeError("No usable long-doc-qa fill prompts were generated")
     return records
 
 
-def make_mrc_warmup_prompt_records(
+def make_engine_warmup_prompt_records(
     args: argparse.Namespace,
     tokenizer: Any,
-    source_texts: Sequence[SourceText],
 ) -> list[PromptRecord]:
-    """Prime one short request per session, matching ``lmcache bench`` multi-round-chat."""
-    session_count = args.mrc_session_count or args.sample_limit
-    split_name = (
-        args.dataset_split
-        if args.data_source in {"longbench", "scbench"}
-        else args.data_source
+    """Build unrelated sub-chunk requests that warm only the serving engine."""
+    max_warmup_tokens = max(
+        1,
+        min(args.max_input_tokens, args.lmcache_chunk_size - 1, 128),
     )
     records: list[PromptRecord] = []
-    for session_idx in range(session_count):
-        base_messages = make_multi_round_session_messages(
-            args, tokenizer, session_idx, source_texts
-        )
+    for request_idx in range(ENGINE_WARMUP_REQUEST_COUNT):
         messages, input_tokens = fit_messages_to_max_input(
             tokenizer,
-            base_messages + [{"role": "user", "content": "Hello"}],
-            args.max_input_tokens,
+            [
+                {
+                    "role": "user",
+                    "content": (
+                        f"Engine warmup request {request_idx}. "
+                        "Reply with the single word OK."
+                    ),
+                }
+            ],
+            max_warmup_tokens,
         )
-        source = source_texts[session_idx % len(source_texts)]
+        if input_tokens >= args.lmcache_chunk_size:
+            raise RuntimeError(
+                "Engine warmup prompt reached one complete LMCache chunk; "
+                "it would contaminate the cold storage baseline"
+            )
         records.append(
             PromptRecord(
-                prompt_id=f"warmup_session{session_idx:04d}",
-                dataset_row_index=source.row_index,
-                dataset_config=(
-                    f"multi-round-chat/{args.data_source}/{args.mrc_schedule_policy}"
-                ),
-                dataset_split=split_name,
+                prompt_id=f"engine_warmup_{request_idx:02d}",
+                dataset_row_index=-1,
+                dataset_config="engine-warmup",
+                dataset_split="synthetic",
                 prompt=messages_to_text(messages),
                 messages=messages,
                 input_tokens=input_tokens,
             )
         )
-    if not records:
-        raise RuntimeError("No usable multi-round-chat warmup prompts were generated")
     return records
 
 
@@ -1953,8 +1999,8 @@ def try_http_request_json(
         return None
 
 
-def lmcache_store_idle(status: Any | None) -> bool | None:
-    """Return whether the MP store controller has drained, or None if unknown."""
+def lmcache_storage_idle(status: Any | None) -> bool | None:
+    """Return whether LMCache has no pending store or prefetch work."""
     if not isinstance(status, dict):
         return None
     sm = status.get("storage_manager")
@@ -1962,96 +2008,125 @@ def lmcache_store_idle(status: Any | None) -> bool | None:
         sm = status
     if not isinstance(sm, dict):
         return None
+    l1 = sm.get("l1_manager")
     store = sm.get("store_controller")
-    if not isinstance(store, dict):
+    prefetch = sm.get("prefetch_controller")
+    if not all(isinstance(item, dict) for item in (l1, store, prefetch)):
         return None
-    inflight = store.get("in_flight_task_count")
-    pending = store.get("pending_keys_count")
-    if inflight is None and pending is None:
+    assert (
+        isinstance(l1, dict)
+        and isinstance(store, dict)
+        and isinstance(prefetch, dict)
+    )
+    raw_values = (
+        l1.get("pending_unpublished_write_count"),
+        store.get("in_flight_task_count"),
+        store.get("pending_keys_count"),
+        prefetch.get("submission_queue_size"),
+        prefetch.get("pending_queue_size"),
+        prefetch.get("in_flight_request_count"),
+        prefetch.get("lookup_phase_count"),
+        prefetch.get("load_phase_count"),
+    )
+    if any(value is None for value in raw_values):
         return None
-    return int(inflight or 0) == 0 and int(pending or 0) == 0
+    pending_values = [int(value or 0) for value in raw_values]
+    return all(value == 0 for value in pending_values)
 
 
-def wait_for_lmcache_store_idle(
+def wait_for_lmcache_storage_idle(
     args: argparse.Namespace,
     *,
-    poll_s: float = 2.0,
-) -> bool:
-    """Poll LMCache /status until async L2 stores drain."""
+    poll_s: float = 0.25,
+) -> StorageSettleResult:
+    """Poll LMCache /status until all asynchronous storage work drains."""
+    started = time.perf_counter()
+    deadline = started + args.request_timeout_s
+    poll_count = 0
     while True:
         status = try_http_request_json(
             "GET",
             f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/status",
             timeout_s=10.0,
         )
-        idle = lmcache_store_idle(status)
+        poll_count += 1
+        idle = lmcache_storage_idle(status)
         if idle is True:
-            return True
+            assert isinstance(status, dict)
+            return StorageSettleResult(
+                elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                poll_count=poll_count,
+                status=status,
+            )
         if idle is None:
-            return False
+            raise RuntimeError(
+                "LMCache /status does not expose enough controller state to "
+                "establish storage quiescence"
+            )
+        if time.perf_counter() >= deadline:
+            raise TimeoutError(
+                "Timed out waiting for LMCache storage to become quiescent "
+                f"after {args.request_timeout_s:.1f}s"
+            )
         time.sleep(poll_s)
 
 
-def settle_lmcache_storage(args: argparse.Namespace) -> None:
-    """Let async LMCache stores finish before sampling /status metrics."""
-    if not wait_for_lmcache_store_idle(args):
-        warn_optional_metric_once(
-            "lmcache_store_idle_unavailable",
-            (
-                "LMCache store_controller drain status unavailable; "
-                "metrics may include in-flight L2 stores."
-            ),
-        )
+def settle_lmcache_storage(args: argparse.Namespace) -> StorageSettleResult:
+    """Commit asynchronous LMCache work and return its terminal status."""
+    return wait_for_lmcache_storage_idle(args)
 
 
-def sample_lmcache_status(
+def clear_lmcache_l1_after_engine_warmup(
     args: argparse.Namespace,
-    *,
-    engine: Engine,
-) -> Any | None:
-    if engine in {"vllm", "sglang"}:
-        return try_http_request_json(
-            "GET",
-            f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/status",
-            timeout_s=10.0,
-        )
-    return None
-
-
-def sample_lmcache_status_validated(
-    args: argparse.Namespace,
-    *,
-    engine: Engine,
-    scenario: Scenario,
-    label: str,
-    max_attempts: int = 5,
-    retry_s: float = 0.5,
-) -> Any:
-    """Sample /status (or SGLang metrics) and retry until required metrics exist."""
-    last_error: str | None = None
-    for attempt in range(max_attempts):
-        status = sample_lmcache_status(
-            args,
-            engine=engine,
-        )
-        try:
-            validate_lmcache_metrics_available(
-                engine=engine,
-                scenario=scenario,
-                phase="baseline",
-                iteration=0,
-                status=status,
-            )
-            return status
-        except RuntimeError as exc:
-            last_error = str(exc)
-            if attempt + 1 >= max_attempts:
-                break
-            time.sleep(retry_s)
-    raise RuntimeError(
-        f"Failed to sample usable LMCache status for {label} after "
-        f"{max_attempts} attempts. Last error: {last_error}"
+) -> StorageSettleResult:
+    """Clear warmup objects after storage is idle, then verify an empty L1."""
+    response = http_request_json(
+        "POST",
+        f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/clear-cache",
+        timeout_s=30.0,
     )
+    if not isinstance(response, dict) or response.get("status") != "ok":
+        raise RuntimeError(f"LMCache clear-cache failed: {response!r}")
+    result = settle_lmcache_storage(args)
+    metrics = extract_lmcache_status(result.status)
+    if metrics["lmcache_l1_object_count"] != 0:
+        raise RuntimeError(
+            "LMCache L1 is not empty after engine warmup cleanup: "
+            f"object_count={metrics['lmcache_l1_object_count']}"
+        )
+    if metrics["lmcache_pending_compressed_writes"] not in (None, 0):
+        raise RuntimeError(
+            "LMCache still has unpublished compressed writes after warmup cleanup"
+        )
+    return result
+
+
+def validate_cold_storage_baseline(status: dict[str, Any]) -> None:
+    """Reject engine warmup that exercised the measured storage pipeline."""
+    metrics = extract_lmcache_status(status)
+    zero_expected = (
+        "lmcache_l1_object_count",
+        "lmcache_pending_compressed_writes",
+        "lmcache_store_pending_keys_high_watermark",
+        "lmcache_store_inflight_tasks_high_watermark",
+        "lmcache_prefetch_pending_queue_high_watermark",
+        "lmcache_prefetch_inflight_requests_high_watermark",
+        "lmcache_l1_eviction_trigger_count",
+        "lmcache_l1_eviction_evicted_keys_total",
+        "lmcache_l1_eviction_failed_keys_total",
+        "lmcache_l1_store_oom_rejection_event_count",
+        "lmcache_l1_store_oom_rejected_keys_total",
+    )
+    nonzero = {
+        key: metrics[key]
+        for key in zero_expected
+        if metrics.get(key) not in (None, 0)
+    }
+    if nonzero:
+        raise RuntimeError(
+            "Engine warmup contaminated the cold LMCache baseline: "
+            f"{nonzero}"
+        )
 
 
 def _metric_has_value(value: Any) -> bool:
@@ -2098,6 +2173,27 @@ def validate_lmcache_metrics_available(
         raise RuntimeError(
             f"LMCache L1 metrics are missing from /status for {location}. "
             "Check that the modified LMCache server is installed and exposing l1_manager."
+        )
+    missing_control_metrics = [
+        key
+        for key in (
+            "lmcache_l1_eviction_trigger_count",
+            "lmcache_l1_eviction_evicted_keys_total",
+            "lmcache_l1_eviction_failed_keys_total",
+            "lmcache_l1_store_oom_rejection_event_count",
+            "lmcache_l1_store_oom_rejected_keys_total",
+            "lmcache_store_pending_keys_high_watermark",
+            "lmcache_store_inflight_tasks_high_watermark",
+            "lmcache_prefetch_pending_queue_high_watermark",
+            "lmcache_prefetch_inflight_requests_high_watermark",
+        )
+        if not _metric_has_value(metrics.get(key))
+    ]
+    if missing_control_metrics:
+        raise RuntimeError(
+            f"LMCache control metrics are missing for {location}: "
+            f"{', '.join(missing_control_metrics)}. Install the workspace "
+            "LMCache build before running the benchmark."
         )
     if not _has_any_metric(
         metrics,
@@ -2385,14 +2481,23 @@ def extract_lmcache_status(status: Any | None) -> dict[str, Any]:
         "lmcache_pending_compressed_writes": None,
         "lmcache_store_pending_keys": None,
         "lmcache_store_inflight_tasks": None,
+        "lmcache_store_pending_keys_high_watermark": None,
+        "lmcache_store_inflight_tasks_high_watermark": None,
         "lmcache_prefetch_pending_queue": None,
         "lmcache_prefetch_inflight_requests": None,
+        "lmcache_prefetch_pending_queue_high_watermark": None,
+        "lmcache_prefetch_inflight_requests_high_watermark": None,
         "lmcache_prefetch_lookup_phase": None,
         "lmcache_prefetch_load_phase": None,
         "lmcache_prefetch_completed_results": None,
         "lmcache_l1_eviction_policy": "",
         "lmcache_l1_eviction_trigger_watermark": None,
         "lmcache_l1_eviction_ratio": None,
+        "lmcache_l1_eviction_trigger_count": None,
+        "lmcache_l1_eviction_evicted_keys_total": None,
+        "lmcache_l1_eviction_failed_keys_total": None,
+        "lmcache_l1_store_oom_rejection_event_count": None,
+        "lmcache_l1_store_oom_rejected_keys_total": None,
         "lmcache_l2_eviction_policy": "",
         "lmcache_l2_eviction_current_usage": None,
         "lmcache_l2_eviction_total_bytes_used": None,
@@ -2440,6 +2545,12 @@ def extract_lmcache_status(status: Any | None) -> dict[str, Any]:
         result["lmcache_store_inflight_tasks"] = _int_or_none(
             store.get("in_flight_task_count")
         )
+        result["lmcache_store_pending_keys_high_watermark"] = _int_or_none(
+            store.get("pending_keys_high_watermark")
+        )
+        result["lmcache_store_inflight_tasks_high_watermark"] = _int_or_none(
+            store.get("in_flight_task_high_watermark")
+        )
 
     prefetch = sm.get("prefetch_controller")
     if isinstance(prefetch, dict):
@@ -2448,6 +2559,12 @@ def extract_lmcache_status(status: Any | None) -> dict[str, Any]:
         )
         result["lmcache_prefetch_inflight_requests"] = _int_or_none(
             prefetch.get("in_flight_request_count")
+        )
+        result["lmcache_prefetch_pending_queue_high_watermark"] = _int_or_none(
+            prefetch.get("pending_queue_high_watermark")
+        )
+        result["lmcache_prefetch_inflight_requests_high_watermark"] = _int_or_none(
+            prefetch.get("in_flight_request_high_watermark")
         )
         result["lmcache_prefetch_lookup_phase"] = _int_or_none(
             prefetch.get("lookup_phase_count")
@@ -2476,6 +2593,24 @@ def extract_lmcache_status(status: Any | None) -> dict[str, Any]:
         )
         result["lmcache_l1_eviction_ratio"] = _float_or_none(
             l1_eviction.get("eviction_ratio")
+        )
+        result["lmcache_l1_eviction_trigger_count"] = _number_or_none(
+            l1_eviction.get("trigger_count")
+        )
+        result["lmcache_l1_eviction_evicted_keys_total"] = _number_or_none(
+            l1_eviction.get("evicted_keys_total")
+        )
+        result["lmcache_l1_eviction_failed_keys_total"] = _number_or_none(
+            l1_eviction.get("failed_keys_total")
+        )
+
+    l1_admission = sm.get("l1_admission_metrics")
+    if isinstance(l1_admission, dict):
+        result["lmcache_l1_store_oom_rejection_event_count"] = _number_or_none(
+            l1_admission.get("store_oom_rejection_event_count")
+        )
+        result["lmcache_l1_store_oom_rejected_keys_total"] = _number_or_none(
+            l1_admission.get("store_oom_rejected_keys_total")
         )
 
     l2_eviction = sm.get("l2_eviction_controller")
@@ -2664,6 +2799,20 @@ def make_l2_fs_delta_metrics(
         delta["load_elapsed_ms_total"],
     )
     return delta
+
+
+def make_l1_control_delta_metrics(
+    lmcache: dict[str, Any],
+    previous_lmcache: dict[str, Any] | None,
+) -> dict[str, int | float | None]:
+    return {
+        key: _metric_delta(
+            lmcache,
+            previous_lmcache,
+            f"lmcache_l1_{key}",
+        )
+        for key in L1_CONTROL_COUNTER_DELTA_KEYS
+    }
 
 
 def make_tensor_cucomp_delta_metrics(
@@ -3090,9 +3239,15 @@ def aggregate_iteration(
     engine: str,
     tensor_cucomp_enabled: bool,
     phase: str,
+    storage_mode: StorageMode,
+    storage_metric_scope: str,
     iteration: int,
     request_metrics: Sequence[RequestMetric],
     wall_ms: float,
+    storage_settle_ms: float | None,
+    storage_settle_poll_count: int | None,
+    committed_request_count: int | None,
+    committed_wall_ms: float | None,
     lmcache_status: Any | None,
     previous_lmcache_status: Any | None,
     l2_path: Path | None,
@@ -3111,11 +3266,17 @@ def aggregate_iteration(
         else extract_lmcache_status(previous_lmcache_status)
     )
     prefetch_delta = make_prefetch_delta_metrics(lmcache, previous_lmcache)
+    l1_control_delta = make_l1_control_delta_metrics(lmcache, previous_lmcache)
     l2_fs_delta = make_l2_fs_delta_metrics(lmcache, previous_lmcache)
     tensor_cucomp_delta = make_tensor_cucomp_delta_metrics(
         lmcache, previous_lmcache
     )
     elapsed_s = wall_ms / 1000.0 if wall_ms > 0 else 0.0
+    committed_elapsed_s = (
+        committed_wall_ms / 1000.0
+        if committed_wall_ms is not None and committed_wall_ms > 0
+        else 0.0
+    )
     return IterationMetric(
         scenario=scenario,
         engine=engine,
@@ -3127,6 +3288,8 @@ def aggregate_iteration(
         max_tokens=args.max_tokens,
         max_model_len=args.max_model_len,
         phase=phase,
+        storage_mode=storage_mode,
+        storage_metric_scope=storage_metric_scope,
         iteration=iteration,
         request_count=len(request_metrics),
         ok_count=len(ok_metrics),
@@ -3134,6 +3297,15 @@ def aggregate_iteration(
         total_input_tokens=total_input,
         total_output_tokens=total_output,
         wall_ms=wall_ms,
+        storage_settle_ms=storage_settle_ms,
+        storage_settle_poll_count=storage_settle_poll_count,
+        committed_request_count=committed_request_count,
+        committed_wall_ms=committed_wall_ms,
+        committed_request_throughput_rps=(
+            None
+            if committed_request_count is None or committed_elapsed_s <= 0
+            else committed_request_count / committed_elapsed_s
+        ),
         mean_latency_ms=None if not latencies else statistics.mean(latencies),
         p50_latency_ms=percentile(latencies, 0.50),
         p95_latency_ms=percentile(latencies, 0.95),
@@ -3154,9 +3326,21 @@ def aggregate_iteration(
         ],
         lmcache_store_pending_keys=lmcache["lmcache_store_pending_keys"],
         lmcache_store_inflight_tasks=lmcache["lmcache_store_inflight_tasks"],
+        lmcache_store_pending_keys_high_watermark=lmcache[
+            "lmcache_store_pending_keys_high_watermark"
+        ],
+        lmcache_store_inflight_tasks_high_watermark=lmcache[
+            "lmcache_store_inflight_tasks_high_watermark"
+        ],
         lmcache_prefetch_pending_queue=lmcache["lmcache_prefetch_pending_queue"],
         lmcache_prefetch_inflight_requests=lmcache[
             "lmcache_prefetch_inflight_requests"
+        ],
+        lmcache_prefetch_pending_queue_high_watermark=lmcache[
+            "lmcache_prefetch_pending_queue_high_watermark"
+        ],
+        lmcache_prefetch_inflight_requests_high_watermark=lmcache[
+            "lmcache_prefetch_inflight_requests_high_watermark"
         ],
         lmcache_prefetch_lookup_phase=lmcache["lmcache_prefetch_lookup_phase"],
         lmcache_prefetch_load_phase=lmcache["lmcache_prefetch_load_phase"],
@@ -3229,6 +3413,36 @@ def aggregate_iteration(
             "lmcache_l1_eviction_trigger_watermark"
         ],
         lmcache_l1_eviction_ratio=lmcache["lmcache_l1_eviction_ratio"],
+        lmcache_l1_eviction_trigger_count=lmcache[
+            "lmcache_l1_eviction_trigger_count"
+        ],
+        lmcache_l1_eviction_evicted_keys_total=lmcache[
+            "lmcache_l1_eviction_evicted_keys_total"
+        ],
+        lmcache_l1_eviction_failed_keys_total=lmcache[
+            "lmcache_l1_eviction_failed_keys_total"
+        ],
+        lmcache_l1_store_oom_rejection_event_count=lmcache[
+            "lmcache_l1_store_oom_rejection_event_count"
+        ],
+        lmcache_l1_store_oom_rejected_keys_total=lmcache[
+            "lmcache_l1_store_oom_rejected_keys_total"
+        ],
+        lmcache_l1_eviction_trigger_count_delta=l1_control_delta[
+            "eviction_trigger_count"
+        ],
+        lmcache_l1_eviction_evicted_keys_delta=l1_control_delta[
+            "eviction_evicted_keys_total"
+        ],
+        lmcache_l1_eviction_failed_keys_delta=l1_control_delta[
+            "eviction_failed_keys_total"
+        ],
+        lmcache_l1_store_oom_rejection_event_count_delta=l1_control_delta[
+            "store_oom_rejection_event_count"
+        ],
+        lmcache_l1_store_oom_rejected_keys_delta=l1_control_delta[
+            "store_oom_rejected_keys_total"
+        ],
         lmcache_l2_eviction_policy=lmcache["lmcache_l2_eviction_policy"],
         lmcache_l2_eviction_current_usage=lmcache[
             "lmcache_l2_eviction_current_usage"
@@ -3941,6 +4155,7 @@ def run_engine_scenario(
     scenario: Scenario,
     model_dir: Path,
     prompts: Sequence[PromptRecord],
+    fill_prompts: Sequence[PromptRecord],
     source_texts: Sequence[SourceText],
     output_dir: Path,
     tokenizer: Any,
@@ -4011,63 +4226,87 @@ def run_engine_scenario(
             label=engine,
         )
 
-        if args.warmup_iters > 0:
-            for warm_idx in range(args.warmup_iters):
-                if args.workload == "multi-round-chat":
-                    warmup_prompts = make_mrc_warmup_prompt_records(
-                        args, tokenizer, source_texts
-                    )
-                elif args.workload == "long-doc-qa":
-                    warmup_prompts = make_ldqa_warmup_prompt_records(
-                        args, tokenizer, source_texts
-                    )
-                else:
-                    warmup_prompts = prompts[: min(1, len(prompts))]
-                run_warmup_prompts(
-                    args=args,
-                    scenario=scenario,
-                    engine=engine,
-                    iteration=-(warm_idx + 1),
-                    prompts=warmup_prompts,
-                    base_url=f"http://{args.host}:{args.port}",
-                    tokenizer=tokenizer,
-                )
-            settle_lmcache_storage(args)
+        engine_warmup_prompts = make_engine_warmup_prompt_records(args, tokenizer)
+        run_warmup_prompts(
+            args=args,
+            scenario=scenario,
+            engine=engine,
+            iteration=0,
+            prompts=engine_warmup_prompts,
+            base_url=f"http://{args.host}:{args.port}",
+            tokenizer=tokenizer,
+        )
+        settle_lmcache_storage(args)
+        warmup_cleanup = clear_lmcache_l1_after_engine_warmup(args)
 
         all_iter: list[IterationMetric] = []
         all_req: list[RequestMetric] = []
-        previous_lmcache_status = sample_lmcache_status_validated(
-            args,
+        validate_lmcache_metrics_available(
             engine=engine,
             scenario=scenario,
-            label=f"engine={engine} scenario={scenario} post-warmup baseline",
+            phase="baseline",
+            iteration=0,
+            status=warmup_cleanup.status,
         )
+        validate_cold_storage_baseline(warmup_cleanup.status)
+        previous_lmcache_status = warmup_cleanup.status
+        continuous_started_at: float | None = None
+        continuous_ok_request_count = 0
 
-        def append_measured_pass(*, phase: str, iteration: int, notes: str) -> None:
-            nonlocal previous_lmcache_status
+        def append_measured_pass(
+            *,
+            phase: str,
+            storage_mode: StorageMode,
+            iteration: int,
+            pass_prompts: Sequence[PromptRecord],
+            settle_after: bool,
+            notes: str,
+        ) -> None:
+            nonlocal previous_lmcache_status, continuous_ok_request_count
             req_metrics, wall_ms = run_workload_batch(
                 args=args,
                 scenario=scenario,
                 engine=engine,
                 phase=phase,
                 iteration=iteration,
-                prompts=prompts,
+                prompts=pass_prompts,
                 base_url=f"http://{args.host}:{args.port}",
                 tokenizer=tokenizer,
                 source_texts=source_texts,
             )
-            settle_lmcache_storage(args)
-            status = sample_lmcache_status(
-                args,
-                engine=engine,
+            ok_request_count = sum(item.ok for item in req_metrics)
+            settle_result = settle_lmcache_storage(args) if settle_after else None
+            status = (
+                settle_result.status
+                if settle_result is not None
+                else None
             )
-            validate_lmcache_metrics_available(
-                engine=engine,
-                scenario=scenario,
-                phase=phase,
-                iteration=iteration,
-                status=status,
-            )
+            if storage_mode == "quiescent":
+                assert settle_result is not None
+                committed_request_count: int | None = ok_request_count
+                committed_wall_ms: float | None = wall_ms + settle_result.elapsed_ms
+                storage_metric_scope = "quiescent_pass"
+            else:
+                continuous_ok_request_count += ok_request_count
+                if settle_result is None:
+                    committed_request_count = None
+                    committed_wall_ms = None
+                    storage_metric_scope = "continuous_progress"
+                else:
+                    assert continuous_started_at is not None
+                    committed_request_count = continuous_ok_request_count
+                    committed_wall_ms = (
+                        time.perf_counter() - continuous_started_at
+                    ) * 1000.0
+                    storage_metric_scope = "continuous_final"
+            if status is not None:
+                validate_lmcache_metrics_available(
+                    engine=engine,
+                    scenario=scenario,
+                    phase=phase,
+                    iteration=iteration,
+                    status=status,
+                )
             all_req.extend(req_metrics)
             all_iter.append(
                 aggregate_iteration(
@@ -4076,34 +4315,79 @@ def run_engine_scenario(
                     args=args,
                     tensor_cucomp_enabled=tensor_cucomp_enabled,
                     phase=phase,
+                    storage_mode=storage_mode,
+                    storage_metric_scope=storage_metric_scope,
                     iteration=iteration,
                     request_metrics=req_metrics,
                     wall_ms=wall_ms,
+                    storage_settle_ms=(
+                        None if settle_result is None else settle_result.elapsed_ms
+                    ),
+                    storage_settle_poll_count=(
+                        None if settle_result is None else settle_result.poll_count
+                    ),
+                    committed_request_count=committed_request_count,
+                    committed_wall_ms=committed_wall_ms,
                     lmcache_status=status,
                     previous_lmcache_status=previous_lmcache_status,
-                    l2_path=l2_path,
-                    engine_pid=engine_proc.pid,
-                    lmcache_pid=None if lmcache_proc is None else lmcache_proc.pid,
+                    l2_path=l2_path if settle_result is not None else None,
+                    engine_pid=engine_proc.pid if settle_result is not None else None,
+                    lmcache_pid=(
+                        None
+                        if settle_result is None or lmcache_proc is None
+                        else lmcache_proc.pid
+                    ),
                     notes=notes,
                 )
             )
-            previous_lmcache_status = status
+            if status is not None:
+                previous_lmcache_status = status
 
-        for iteration in range(1, args.iters + 1):
-            if iteration == 1:
+        if args.workload == "long-doc-qa":
+            if not fill_prompts:
+                raise RuntimeError(
+                    "long-doc-qa requires a non-empty measured fill round"
+                )
+            for iteration in range(1, args.iters + 1):
+                is_fill = iteration == 1
                 append_measured_pass(
-                    phase="fill",
+                    phase="fill" if is_fill else "reuse",
+                    storage_mode="quiescent",
                     iteration=iteration,
+                    pass_prompts=fill_prompts if is_fill else prompts,
+                    settle_after=True,
                     notes=(
-                        "first measured pass after warmup; populates the LMCache "
-                        "working set without clearing runtime storage"
+                        "measured document-prime round; storage is committed before "
+                        "the terminal status snapshot"
+                        if is_fill
+                        else "measured document-query reuse round; storage is "
+                        "committed before the terminal status snapshot"
                     ),
                 )
-            append_measured_pass(
-                phase="warm",
-                iteration=iteration,
-                notes="repeats the workload to exercise LMCache prefix hits",
-            )
+        elif args.workload == "multi-round-chat":
+            continuous_started_at = time.perf_counter()
+            for iteration in range(1, args.iters + 1):
+                final_iteration = iteration == args.iters
+                append_measured_pass(
+                    phase="continuous",
+                    storage_mode="continuous",
+                    iteration=iteration,
+                    pass_prompts=prompts,
+                    settle_after=final_iteration,
+                    notes=(
+                        "continuous MRC progress snapshot; asynchronous storage "
+                        "remains eligible to overlap the next pass"
+                        if not final_iteration
+                        else "final MRC pass followed by one storage drain; committed "
+                        "metrics cover the complete continuous window"
+                    ),
+                )
+        else:  # pragma: no cover
+            raise ValueError(f"Unsupported workload: {args.workload}")
+
+        storage_mode: StorageMode = (
+            "quiescent" if args.workload == "long-doc-qa" else "continuous"
+        )
         scenario_manifest = {
             "scenario": scenario,
             "engine": engine,
@@ -4114,6 +4398,15 @@ def run_engine_scenario(
             "max_input_tokens": args.max_input_tokens,
             "max_tokens": args.max_tokens,
             "max_model_len": args.max_model_len,
+            "storage_mode": storage_mode,
+            "measured_pass_count": args.iters,
+            "engine_warmup_request_count": len(engine_warmup_prompts),
+            "engine_warmup_max_input_tokens": max(
+                prompt.input_tokens for prompt in engine_warmup_prompts
+            ),
+            "engine_warmup_below_lmcache_chunk": True,
+            "engine_warmup_l1_cleared": True,
+            "fill_prompt_count": len(fill_prompts),
             "lmcache_log": path_for_record(logs_dir / "lmcache.log")
             if lmcache_proc is not None
             else None,
@@ -4186,8 +4479,17 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--temperature", type=float, default=0.0, **hidden)
-    parser.add_argument("--iters", type=positive_int, default=3)
-    parser.add_argument("--warmup-iters", type=nonnegative_int, default=1, **hidden)
+    parser.add_argument(
+        "--iters",
+        type=positive_int,
+        default=3,
+        help=(
+            "Exact number of measured passes. Long-doc-qa uses pass 1 for the "
+            "document fill and passes 2..N for quiescent reuse; multi-round-chat "
+            "uses all N passes in one continuous storage window. Engine warmup is "
+            "fixed, unmeasured, and cleared before pass 1."
+        ),
+    )
     parser.add_argument("--request-concurrency", type=positive_int, default=1)
     parser.add_argument("--request-timeout-s", type=positive_float, default=900.0, **hidden)
     parser.add_argument("--no-stream", dest="stream", action="store_false", default=True, **hidden)
@@ -4394,6 +4696,11 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
         runtime_args = make_token_pair_args(args, model_dir, token_pair)
         source_texts = load_source_texts(runtime_args, tokenizer)
         prompts = load_prompt_records(runtime_args, model_dir, tokenizer, source_texts)
+        fill_prompts = (
+            make_ldqa_fill_prompt_records(runtime_args, tokenizer, source_texts)
+            if runtime_args.workload == "long-doc-qa"
+            else []
+        )
         prompt_sets.append(
             {
                 "workload": runtime_args.workload,
@@ -4410,6 +4717,10 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
                 ),
                 "source_count": len(source_texts),
                 "sources": [asdict(source) | {"text": ""} for source in source_texts],
+                "fill_prompt_count": len(fill_prompts),
+                "fill_prompts": [
+                    prompt_record_for_manifest(prompt) for prompt in fill_prompts
+                ],
                 "prompts": [prompt_record_for_manifest(prompt) for prompt in prompts],
             }
         )
@@ -4421,6 +4732,7 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
                 scenario=scenario,
                 model_dir=model_dir,
                 prompts=prompts,
+                fill_prompts=fill_prompts,
                 source_texts=source_texts,
                 output_dir=output_dir,
                 tokenizer=tokenizer,

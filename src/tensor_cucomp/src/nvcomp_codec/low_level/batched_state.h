@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -27,14 +28,15 @@ std::size_t low_level_packed_tensor_bound_bytes(
     const CodecOptions& opts,
     std::size_t uncompressed_bytes);
 std::size_t low_level_packed_header_bytes(std::size_t num_subchunks);
-std::size_t low_level_intermediate_chunk_bound_bytes(
-    const CodecOptions& opts,
-    std::size_t uncompressed_bytes);
 std::size_t low_level_intermediate_chunk_slab_bound_bytes(
     const CodecOptions& opts,
     std::size_t uncompressed_bytes);
 std::size_t low_level_pack_workspace_bound_bytes(
     std::size_t tensor_count,
+    std::size_t subchunk_count);
+std::size_t low_level_pack_tensor_workspace_bound_bytes(
+    std::size_t tensor_count);
+std::size_t low_level_pack_subchunk_workspace_bound_bytes(
     std::size_t subchunk_count);
 
 struct LowLevelPackTensorDescriptor {
@@ -66,13 +68,6 @@ class LowLevelBatchedSession {
   LowLevelBatchedSession(const LowLevelBatchedSession&) = delete;
   LowLevelBatchedSession& operator=(const LowLevelBatchedSession&) = delete;
 
-  BatchedCodecResult compress_batched(
-      const std::vector<BatchedInputBufferView>& inputs);
-  void decompress_batched(
-      const BatchedCompressedBuffer& compressed,
-      const std::vector<BatchedOutputBufferView>& outputs,
-      const std::vector<std::size_t>& uncompressed_bytes);
-
  private:
   // Session-owned workspaces are only created when workspace_reuse is enabled.
   // Host pinned buffers here grow to the largest batch seen by this session and
@@ -84,6 +79,10 @@ class LowLevelBatchedSession {
 
   std::size_t workspace_num_chunks_ = 0;
   std::size_t workspace_max_chunk_bytes_ = 0;
+  // Official nvCOMP output-bound queries depend only on the session codec
+  // options and subchunk size. Most batches contain many repeated full-size
+  // chunks, so cache those exact query results for the session lifetime.
+  std::unordered_map<std::size_t, std::size_t> compress_output_bound_cache_;
   CodecDeviceBufferOwner d_temp_{};
   CodecDeviceBufferOwner d_input_ptrs_{};
   CodecDeviceBufferOwner d_input_sizes_{};
@@ -97,7 +96,8 @@ class LowLevelBatchedSession {
   std::size_t* h_input_sizes_ = nullptr;
   void** h_output_ptrs_ = nullptr;
   std::size_t* h_descriptor_output_sizes_ = nullptr;
-  std::vector<nvcompStatus_t> h_statuses_{};
+  PinnedByteBuffer h_statuses_{};
+  nvcompStatus_t* h_statuses_ptr_ = nullptr;
   // Owns all intermediate LOW_LEVEL chunk outputs as one contiguous allocation.
   // chunk_bound_outputs_ contains non-owning per-subchunk views into this slab.
   DeviceBuffer chunk_output_slab_{};
@@ -166,6 +166,7 @@ void pack_low_level_compressed_tensors(
     bool reusable_outputs,
     std::size_t result_count,
     const std::vector<std::pair<std::size_t, std::size_t>>& tensor_ranges,
+    std::size_t subchunk_count,
     const std::size_t* h_output_sizes,
     const DeviceBuffer& d_chunk_output_ptrs,
     const DeviceBuffer& d_chunk_output_sizes,
@@ -185,20 +186,6 @@ void launch_low_level_gpu_pack_async(
     ScratchStats* scratch_stats,
     cudaStream_t stream);
 
-BatchedCodecResult compress_device_buffers_batched_low_level(
-    const std::vector<BatchedInputBufferView>& inputs,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream,
-    LowLevelBatchedSession* session = nullptr);
-
-void decompress_device_buffers_batched_low_level(
-    const BatchedCompressedBuffer& compressed,
-    const std::vector<BatchedOutputBufferView>& outputs,
-    const std::vector<std::size_t>& uncompressed_bytes,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream,
-    LowLevelBatchedSession* session = nullptr);
-
 } // namespace tensor_cucomp::nvcomp_codec::low_level
 
 namespace tensor_cucomp::nvcomp_codec {
@@ -206,18 +193,17 @@ namespace tensor_cucomp::nvcomp_codec {
 using low_level::LowLevelBatchedSession;
 using low_level::LowLevelPackTensorDescriptor;
 using low_level::LowLevelPackWorkspace;
-using low_level::compress_device_buffers_batched_low_level;
-using low_level::decompress_device_buffers_batched_low_level;
 using low_level::finalize_compress_device_buffers_batched_low_level;
 using low_level::finalize_decompress_device_buffers_batched_low_level;
 using low_level::launch_compress_device_buffers_batched_low_level;
 using low_level::launch_decompress_device_buffers_batched_low_level;
 using low_level::launch_low_level_gpu_pack_async;
 using low_level::low_level_chunk_count_for_bytes;
-using low_level::low_level_intermediate_chunk_bound_bytes;
 using low_level::low_level_intermediate_chunk_slab_bound_bytes;
 using low_level::low_level_max_chunk_bytes;
 using low_level::low_level_pack_workspace_bound_bytes;
+using low_level::low_level_pack_tensor_workspace_bound_bytes;
+using low_level::low_level_pack_subchunk_workspace_bound_bytes;
 using low_level::low_level_packed_header_bytes;
 using low_level::low_level_packed_tensor_bound_bytes;
 

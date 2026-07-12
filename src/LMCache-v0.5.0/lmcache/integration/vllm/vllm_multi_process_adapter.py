@@ -294,7 +294,7 @@ def send_ping(
         return False
 
 
-@dataclass(init=False)
+@dataclass
 class ParallelStrategy:
     use_mla: bool
     """Whether to use the MLA."""
@@ -316,144 +316,6 @@ class ParallelStrategy:
 
     n_servers: int
     """Number of LMCache servers backing this deployment"""
-
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        """Create a parallel strategy from current or legacy connector shapes.
-
-        LMCache v0.5.0 represents the vLLM geometry with
-        ``vllm_world_size`` / ``vllm_worker_id`` plus ``n_servers``. The
-        builtin vLLM 0.24 connector may still import this adapter class while
-        constructing the older seven-field shape:
-
-        ``(use_mla, kv_world_size, kv_worker_id, actual_world_size,
-        actual_worker_id, tp_size, pp_size)``.
-
-        Keeping the normalization here makes the adapter boundary robust while
-        preserving one internal representation for all downstream code.
-        """
-        field_names = (
-            "use_mla",
-            "vllm_world_size",
-            "vllm_worker_id",
-            "tp_size",
-            "pp_size",
-            "n_servers",
-        )
-
-        if len(args) == 7 and not kwargs:
-            (
-                use_mla,
-                kv_world_size,
-                _kv_worker_id,
-                actual_world_size,
-                actual_worker_id,
-                tp_size,
-                pp_size,
-            ) = args
-            self.use_mla = bool(use_mla)
-            self.vllm_world_size = int(actual_world_size)
-            self.vllm_worker_id = int(actual_worker_id)
-            self.tp_size = int(tp_size)
-            self.pp_size = int(pp_size)
-            self.n_servers = self._infer_n_servers_from_legacy(
-                kv_world_size=int(kv_world_size),
-                actual_world_size=self.vllm_world_size,
-                use_mla=self.use_mla,
-            )
-            self._validate()
-            return
-
-        if len(args) > len(field_names):
-            raise TypeError(
-                "ParallelStrategy expected either six current fields "
-                "(use_mla, vllm_world_size, vllm_worker_id, tp_size, "
-                "pp_size, n_servers) or seven legacy vLLM fields "
-                "(use_mla, kv_world_size, kv_worker_id, actual_world_size, "
-                "actual_worker_id, tp_size, pp_size)"
-            )
-
-        values = dict(kwargs)
-        for name, value in zip(field_names, args):
-            if name in values:
-                raise TypeError(f"ParallelStrategy got multiple values for {name!r}")
-            values[name] = value
-
-        missing = [name for name in field_names if name not in values]
-        if missing:
-            raise TypeError(
-                "ParallelStrategy missing required argument(s): "
-                + ", ".join(missing)
-            )
-        extra = sorted(set(values) - set(field_names))
-        if extra:
-            raise TypeError(
-                "ParallelStrategy got unexpected argument(s): " + ", ".join(extra)
-            )
-
-        self.use_mla = bool(values["use_mla"])
-        self.vllm_world_size = int(values["vllm_world_size"])
-        self.vllm_worker_id = int(values["vllm_worker_id"])
-        self.tp_size = int(values["tp_size"])
-        self.pp_size = int(values["pp_size"])
-        self.n_servers = int(values["n_servers"])
-        self._validate()
-
-    @staticmethod
-    def _infer_n_servers_from_legacy(
-        *,
-        kv_world_size: int,
-        actual_world_size: int,
-        use_mla: bool,
-    ) -> int:
-        if use_mla:
-            # Older vLLM connector shapes predate LMCache's explicit
-            # multi-server geometry. MLA already folds TP out of
-            # kv_world_size, so keep the single-server interpretation.
-            return 1
-        if kv_world_size <= 0:
-            raise ValueError("kv_world_size must be positive")
-        if actual_world_size % kv_world_size != 0:
-            raise ValueError(
-                "legacy ParallelStrategy has inconsistent world sizes: "
-                f"actual_world_size={actual_world_size}, "
-                f"kv_world_size={kv_world_size}"
-            )
-        return actual_world_size // kv_world_size
-
-    def _validate(self) -> None:
-        if self.vllm_world_size <= 0:
-            raise ValueError("vllm_world_size must be positive")
-        if not (0 <= self.vllm_worker_id < self.vllm_world_size):
-            raise ValueError(
-                "vllm_worker_id must be in [0, vllm_world_size); got "
-                f"{self.vllm_worker_id} for world size {self.vllm_world_size}"
-            )
-        if self.tp_size <= 0:
-            raise ValueError("tp_size must be positive")
-        if self.pp_size <= 0:
-            raise ValueError("pp_size must be positive")
-        if self.n_servers <= 0:
-            raise ValueError("n_servers must be positive")
-        if self.vllm_world_size % self.n_servers != 0:
-            raise ValueError(
-                "vllm_world_size must be divisible by n_servers; got "
-                f"{self.vllm_world_size} and {self.n_servers}"
-            )
-        if self.tp_size % self.n_servers != 0:
-            raise ValueError(
-                "tp_size must be divisible by n_servers; got "
-                f"{self.tp_size} and {self.n_servers}"
-            )
-
-    @property
-    def actual_world_size(self) -> int:
-        """Compatibility alias for vLLM's older adapter naming."""
-        return self.vllm_world_size
-
-    @property
-    def actual_worker_id(self) -> int:
-        """Compatibility alias for vLLM's older adapter naming."""
-        return self.vllm_worker_id
 
     @property
     def kv_world_size(self) -> int:
@@ -695,37 +557,16 @@ RetrieveResult = bool
 LookupResult = int
 
 
-def _normalize_server_urls(
-    *,
-    server_urls: list[str] | tuple[str, ...] | str | None,
-    server_url: str | None,
-) -> list[str]:
-    if server_urls is not None and server_url is not None:
-        raise TypeError("Pass either server_urls or server_url, not both")
-    if server_url is not None:
-        urls = [server_url]
-    elif isinstance(server_urls, str):
-        urls = [server_urls]
-    elif server_urls is not None:
-        urls = list(server_urls)
-    else:
-        raise TypeError("LMCacheMPSchedulerAdapter requires server_urls or server_url")
-    if not urls:
-        raise ValueError("At least one server url is required")
-    return urls
-
-
 class LMCacheMPSchedulerAdapter:
     def __init__(
         self,
-        server_urls: list[str] | tuple[str, ...] | str | None = None,
-        context: zmq.Context | None = None,
-        model_name: str | None = None,
-        vllm_block_size: int | None = None,
-        parallel_strategy: ParallelStrategy | int | None = None,
+        server_urls: list[str],
+        context: zmq.Context,
+        model_name: str,
+        vllm_block_size: int,
+        parallel_strategy: ParallelStrategy | int,
         legacy_block_size: int | None = None,
         *,
-        server_url: str | None = None,
         mq_timeout: float = DEFAULT_MQ_TIMEOUT,
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
         extra_config: dict[str, Any] | None = None,
@@ -750,24 +591,13 @@ class LMCacheMPSchedulerAdapter:
                 ``lmcache.mp.`` (e.g., ``lmcache.mp.mq_timeout``). When
                 provided, it overrides ``mq_timeout`` / ``heartbeat_interval``.
         """
-        server_urls = _normalize_server_urls(
-            server_urls=server_urls,
-            server_url=server_url,
-        )
-        if context is None:
-            raise TypeError("LMCacheMPSchedulerAdapter requires context")
-        if model_name is None:
-            raise TypeError("LMCacheMPSchedulerAdapter requires model_name")
-        if vllm_block_size is None:
-            raise TypeError("LMCacheMPSchedulerAdapter requires vllm_block_size")
-        if parallel_strategy is None:
-            raise TypeError("LMCacheMPSchedulerAdapter requires parallel_strategy")
         vllm_block_size, parallel_strategy, mq_timeout = _normalize_adapter_init_args(
             vllm_block_size,
             parallel_strategy,
             legacy_block_size,
             mq_timeout,
         )
+        assert len(server_urls) >= 1, "At least one server url required"
         self._server_urls: list[str] = list(server_urls)
         self.mq_clients: dict[str, MessageQueueClient] = {
             url: MessageQueueClient(url, context) for url in self._server_urls
@@ -852,10 +682,10 @@ class LMCacheMPSchedulerAdapter:
 
     def _ensure_heartbeat_started(self) -> None:
         """Lazily start the heartbeat thread on first use."""
-        if self._heartbeats:
+        if self._heartbeats is not None:
             return
         with self._heartbeat_lock:
-            if self._heartbeats:
+            if self._heartbeats is not None:
                 return
             for url, client in self.mq_clients.items():
                 hb = HeartbeatThread(

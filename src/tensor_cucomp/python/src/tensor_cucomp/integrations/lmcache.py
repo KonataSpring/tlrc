@@ -15,10 +15,8 @@ from lmcache.v1.memory_management import MemoryObj
 _BLOB_MAGIC = b"TCCLMC01"
 _BLOB_VERSION = 1
 _BLOB_HEADER = struct.Struct("<8sIQQQQ")
-# Per-blob tensor naming shared by the store and retrieve paths. Every blob is
-# self-contained: descriptors are renumbered 0..G-1 with these names so blobs
-# produced by batched compression stay byte-compatible with blobs produced by
-# the original one-call-per-chunk path.
+# Stable per-blob tensor naming shared by the batched store and retrieve paths.
+# Every blob is self-contained and its descriptors are renumbered 0..G-1.
 _BLOB_TENSOR_PREFIX = "lmcache.gpu_staging"
 _OPTION_KEYS = {
     "algorithm",
@@ -97,6 +95,15 @@ def _enum_value(enum_type: Any, value: object) -> Any:
         raise ValueError(f"Unknown {enum_type.__name__} value: {value!r}") from exc
 
 
+def _binary_flag(kwargs: dict[str, object], key: str, default: bool) -> bool:
+    value = kwargs.get(key, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ValueError(f"tensor_cucomp LMCache option {key!r} must be boolean or 0/1")
+
+
 def _make_options(kwargs: dict[str, object]) -> _TensorCuCompBlobOptions:
     unknown_keys = sorted(set(kwargs) - _OPTION_KEYS)
     if unknown_keys:
@@ -112,6 +119,8 @@ def _make_options(kwargs: dict[str, object]) -> _TensorCuCompBlobOptions:
         codec.chunk_size = int(kwargs["codec_chunk_size"])
     elif "chunk_size" in kwargs:
         codec.chunk_size = int(kwargs["chunk_size"])
+    if int(codec.chunk_size) <= 0:
+        raise ValueError("tensor_cucomp LMCache chunk size must be positive")
 
     scheduler = _tcc.SchedulerOptions()
     scheduler.execution_mode = _enum_value(
@@ -124,10 +133,19 @@ def _make_options(kwargs: dict[str, object]) -> _TensorCuCompBlobOptions:
     # Default to the event-guarded workspace pool: it removes the per-call
     # cudaMalloc/cudaFree of split scratch and staging buffers, whose implicit
     # device-wide synchronization serializes otherwise-independent streams.
-    scheduler.workspace_reuse = int(bool(kwargs.get("workspace_reuse", True)))
+    scheduler.workspace_reuse = int(_binary_flag(kwargs, "workspace_reuse", True))
     scheduler.batch_memory_fraction = float(kwargs.get("batch_memory_fraction", 0.90))
+    if not (0.0 < scheduler.batch_memory_fraction <= 1.0):
+        raise ValueError(
+            "tensor_cucomp LMCache batch_memory_fraction must be in (0, 1]"
+        )
     if "max_concurrent_streams" in kwargs:
-        scheduler.max_concurrent_streams = int(kwargs["max_concurrent_streams"])
+        max_streams = int(kwargs["max_concurrent_streams"])
+        if max_streams < 0:
+            raise ValueError(
+                "tensor_cucomp LMCache max_concurrent_streams must be non-negative"
+            )
+        scheduler.max_concurrent_streams = max_streams
 
     gpu_value = kwargs.get("gpu")
     gpu = int(torch.cuda.current_device() if gpu_value is None else gpu_value)
@@ -138,24 +156,8 @@ def _make_options(kwargs: dict[str, object]) -> _TensorCuCompBlobOptions:
         codec=codec,
         scheduler=scheduler,
         gpu=gpu,
-        generate_report=bool(kwargs.get("generate_report", False)),
+        generate_report=_binary_flag(kwargs, "generate_report", False),
     )
-
-
-def _entries_from_tensors(
-    tensors: Sequence[torch.Tensor], *, prefix: str
-) -> list[TensorEntry]:
-    if not tensors:
-        raise ValueError("tensor_cucomp blob codec requires at least one tensor")
-    return [
-        TensorEntry(
-            name=f"{prefix}.{index}",
-            tensor=tensor,
-            layer_name=prefix,
-            tensor_index=index,
-        )
-        for index, tensor in enumerate(tensors)
-    ]
 
 
 def _scheduler_with_external_stream(scheduler: Any, external_stream: int) -> Any:
@@ -223,9 +225,15 @@ def _write_blob_parts_to_flat_tensor(
         # (see TensorCuCompBlobCodec.synchronize_external_stream) before
         # publishing the blob.
         if payload_flat.is_cuda and external_stream is not None:
+            payload_gpu = int(payload_flat.get_device())
+            if gpu is not None and payload_gpu != int(gpu):
+                raise ValueError(
+                    "tensor_cucomp blob payload device does not match the "
+                    f"configured GPU: cuda:{payload_gpu} vs cuda:{int(gpu)}"
+                )
             device = torch.device(
                 "cuda",
-                payload_flat.get_device() if gpu is None else int(gpu),
+                payload_gpu,
             )
             ext_stream = torch.cuda.ExternalStream(int(external_stream), device=device)
             with torch.cuda.device(device), torch.cuda.stream(ext_stream):
@@ -233,7 +241,10 @@ def _write_blob_parts_to_flat_tensor(
         else:
             flat[offset:end].copy_(
                 payload_flat,
-                non_blocking=bool(payload_flat.is_cuda),
+                # Without an explicit stream handle there is no completion
+                # contract for an asynchronous D2H. Keep this fallback
+                # blocking so the payload can be released safely on return.
+                non_blocking=False,
             )
         offset = end
     return int(offset)
@@ -250,7 +261,7 @@ def _declared_blob_size(src_tensor: torch.Tensor) -> int:
     if version != _BLOB_VERSION:
         raise ValueError(f"unsupported tensor_cucomp blob version: {version}")
     total = _BLOB_HEADER.size + meta_len + exp_len + sm_len
-    if total > flat.numel():
+    if total != flat.numel():
         raise ValueError(
             f"tensor_cucomp blob declares {total} bytes, "
             f"but source has {flat.numel()} bytes"
@@ -276,7 +287,7 @@ def _parse_blob_views(
         raise ValueError(f"unsupported tensor_cucomp blob version: {version}")
 
     total = _BLOB_HEADER.size + meta_len + exp_len + sm_len
-    if total > flat.numel():
+    if total != flat.numel():
         raise ValueError(
             f"tensor_cucomp blob declares {total} bytes, "
             f"but source has {flat.numel()} bytes"
@@ -297,15 +308,6 @@ def _parse_blob_views(
     if int(meta.sm_payload_bytes) != int(sm_len):
         raise ValueError("tensor_cucomp blob SM length does not match metadata")
     return meta, exp_payload, sm_payload
-
-
-def _unpack_blob_to_package(src_tensor: torch.Tensor) -> Any:
-    meta, exp_payload, sm_payload = _parse_blob_views(src_tensor)
-    package = _tcc.CompressionPackage()
-    package.exp_payload = exp_payload
-    package.sm_payload = sm_payload
-    package.meta = meta
-    return package
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -441,6 +443,9 @@ def _report_to_stats(report: Any | None) -> dict[str, int | float] | None:
 
 _REPORT_MAX_KEYS = {
     "max_estimated_batch_bytes",
+    "estimated_package_assembly_peak_bytes",
+    "max_estimated_round_global_bytes",
+    "max_estimated_global_memory_bytes",
     "max_actual_scratch_peak_bytes",
     "estimated_global_peak_exceeds_budget",
 }
@@ -614,18 +619,6 @@ class TensorCuCompBlobCodec:
     def __init__(self, options: _TensorCuCompBlobOptions):
         self._options = options
 
-    def compress_tensor_groups_to_parts(
-        self,
-        groups: Sequence[Sequence[torch.Tensor]],
-        *,
-        external_stream: int,
-    ) -> list[TensorCuCompBlobParts]:
-        parts, _ = self.compress_tensor_groups_to_parts_with_report(
-            groups,
-            external_stream=external_stream,
-        )
-        return parts
-
     def compress_tensor_groups_to_parts_with_report(
         self,
         groups: Sequence[Sequence[torch.Tensor]],
@@ -671,7 +664,9 @@ class TensorCuCompBlobCodec:
         scheduler = _scheduler_with_external_stream(
             self._options.scheduler, external_stream
         )
-        with torch.cuda.device(self._options.gpu):
+        device = torch.device("cuda", self._options.gpu)
+        ext_stream = torch.cuda.ExternalStream(int(external_stream), device=device)
+        with torch.cuda.device(device), torch.cuda.stream(ext_stream):
             result = _tcc.tensors_split_compress(
                 entries,
                 codec=self._options.codec,
@@ -708,30 +703,6 @@ class TensorCuCompBlobCodec:
             gpu=self._options.gpu,
         )
 
-    def decompress_to_tensors(
-        self,
-        src: MemoryObj,
-        tensors: Sequence[torch.Tensor],
-        *,
-        external_stream: int,
-    ) -> dict[str, int | float] | None:
-        src_tensor = src.tensor
-        if src_tensor is None:
-            raise ValueError("tensor_cucomp blob source must be tensor-backed")
-        package = _unpack_blob_to_package(src_tensor)
-        outputs = _entries_from_tensors(tensors, prefix="lmcache.gpu_staging")
-        scheduler = _scheduler_with_external_stream(
-            self._options.scheduler, external_stream
-        )
-        with torch.cuda.device(self._options.gpu):
-            result = _tcc.tensors_decompress_merge(
-                package,
-                outputs=outputs,
-                scheduler=scheduler,
-                generate_report=self._options.generate_report,
-            )
-        return _report_to_stats(getattr(result, "report", None))
-
     def decompress_blobs_to_tensor_groups(
         self,
         srcs: Sequence[MemoryObj],
@@ -753,6 +724,8 @@ class TensorCuCompBlobCodec:
             )
         if not srcs:
             return None
+        if external_stream <= 0:
+            raise ValueError("external_stream must be a non-zero CUDA stream handle")
         specs: list[tuple[int, Any, torch.Tensor, torch.Tensor]] = []
         for blob_index, src in enumerate(srcs):
             src_tensor = src.tensor
@@ -871,7 +844,7 @@ class TensorCuCompBlobCodec:
         scheduler = _scheduler_with_external_stream(
             self._options.scheduler, external_stream
         )
-        with torch.cuda.device(self._options.gpu):
+        with torch.cuda.device(device), torch.cuda.stream(ext_stream):
             result = _tcc.tensors_decompress_merge(
                 package,
                 outputs=outputs,

@@ -1,6 +1,8 @@
 #include "tensor_cucomp.h"
 #include "nvcomp_codec/common/batched_internal.h"
 #include "nvcomp_codec/common/batched_options.h"
+#include "nvcomp_codec/common/codec_internal.h"
+#include "nvcomp_codec/high_level/single_buffer.h"
 #include "nvcomp_codec/low_level/batched_state.h"
 #include "common/common_internal.h"
 #include "common/cuda_utils.h"
@@ -9,6 +11,7 @@
 #include "top/tensor_view_internal.h"
 
 #include <chrono>
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -22,6 +25,15 @@ namespace {
 bool package_contains_low_level_packed_exp(const CompressionPackageMeta& meta) {
   for (const auto& desc : meta.tensors) {
     if (desc.exp_codec_backend == BatchedCodecBackend::LOW_LEVEL) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool package_contains_high_level_exp(const CompressionPackageMeta& meta) {
+  for (const auto& desc : meta.tensors) {
+    if (desc.exp_codec_backend == BatchedCodecBackend::HIGH_LEVEL) {
       return true;
     }
   }
@@ -47,6 +59,7 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_serial(
   top::planner::InternalDecompressMergePlan plan =
       make_decompress_into_plan(req, collect_metrics);
   const bool has_low_level_exp = package_contains_low_level_packed_exp(req.package.meta);
+  const bool has_high_level_exp = package_contains_high_level_exp(req.package.meta);
   LibraryRunReport report;
   if (collect_metrics) {
     report = make_empty_decompress_report(req.report_opts, plan);
@@ -90,6 +103,30 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_serial(
   }
   nvcomp_codec::LowLevelBatchedSession* const low_level_session_ptr =
       low_level_session ? &*low_level_session : nullptr;
+  std::unique_ptr<nvcomp::nvcompManagerBase> high_level_manager;
+  if (has_high_level_exp) {
+    high_level_manager = make_manager(exp_codec, stream);
+  }
+  std::vector<nvcomp::DecompressionConfig> high_level_decompression_configs;
+  if (has_high_level_exp) {
+    high_level_decompression_configs.reserve(plan.tasks.size());
+  }
+  // Declared after the config vector so exceptional unwinding drains the
+  // stream before nvCOMP configuration/status storage is destroyed.
+  common::StreamExceptionSyncGuard exception_sync_guard(stream);
+
+  std::size_t serial_exp_workspace_bytes = 0;
+  for (const auto& task : plan.tasks) {
+    serial_exp_workspace_bytes = std::max(
+        serial_exp_workspace_bytes,
+        task.package_desc->exp_logical_bytes);
+  }
+  common::DeviceBufferOwner serial_exp_workspace =
+      common::allocate_split_scratch(
+          serial_exp_workspace_bytes,
+          stream,
+          req.split_merge_opts.gpu,
+          reuse_workspace);
 
   for (std::size_t i = 0; i < plan.tasks.size(); ++i) {
     const auto& desc = *plan.tasks[i].package_desc;
@@ -100,11 +137,6 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_serial(
     const uint8_t* d_sm_src =
         common::add_byte_offset(sm_payload_base, desc.sm_payload_offset);
 
-    common::DeviceBufferOwner d_exp_final =
-        reuse_workspace
-            ? common::DeviceBufferOwner(desc.exp_logical_bytes, req.split_merge_opts.gpu, stream, true)
-            : common::DeviceBufferOwner(desc.exp_logical_bytes, stream, true);
-
     uint8_t* packed_output_base = task.packed_output_base;
 
     if (collect_metrics && desc.exp_logical_bytes != 0) {
@@ -112,13 +144,15 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_serial(
     }
     switch (desc.exp_codec_backend) {
       case BatchedCodecBackend::HIGH_LEVEL:
-        decompress_device_buffer(
-            d_exp_src,
-            desc.exp_stored_bytes,
-            static_cast<uint8_t*>(d_exp_final.ptr),
-            desc.exp_logical_bytes,
-            exp_codec,
-            stream);
+        high_level_decompression_configs.push_back(
+            nvcomp_codec::high_level::launch_decompress_device_buffer_with_manager(
+                *high_level_manager,
+                d_exp_src,
+                desc.exp_stored_bytes,
+                static_cast<uint8_t*>(serial_exp_workspace.ptr),
+                desc.exp_logical_bytes,
+                exp_codec,
+                stream));
         break;
       case BatchedCodecBackend::LOW_LEVEL: {
         nvcomp_codec::BatchedCompressedBuffer one_compressed;
@@ -130,7 +164,7 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_serial(
             desc.exp_low_level_subchunk_compressed_sizes);
         std::vector<nvcomp_codec::BatchedOutputBufferView> one_output;
         one_output.push_back(nvcomp_codec::BatchedOutputBufferView{
-            static_cast<uint8_t*>(d_exp_final.ptr),
+            static_cast<uint8_t*>(serial_exp_workspace.ptr),
             desc.exp_logical_bytes});
         std::vector<std::size_t> one_uncompressed_bytes;
         one_uncompressed_bytes.push_back(desc.exp_logical_bytes);
@@ -159,7 +193,7 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_serial(
     }
     if (task.info.layout.numel() != 0) {
       merge_tensor_cuda(
-          static_cast<const uint8_t*>(d_exp_final.ptr),
+          static_cast<const uint8_t*>(serial_exp_workspace.ptr),
           d_sm_src,
           packed_output_base,
           task.info.precision,
@@ -182,6 +216,14 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_serial(
   }
 
   common::check_cuda(cudaStreamSynchronize(stream), "direct final decompress/merge sync failed");
+  exception_sync_guard.dismiss();
+  for (const auto& config : high_level_decompression_configs) {
+    const nvcompStatus_t* status = config.get_status();
+    if (status != nullptr && *status != nvcompSuccess) {
+      common::throw_runtime(
+          "SEQUENTIAL HIGH_LEVEL decompression reported nvcomp error");
+    }
+  }
 
   DecompressIntoTensorViewsResult result;
   if (collect_metrics) {

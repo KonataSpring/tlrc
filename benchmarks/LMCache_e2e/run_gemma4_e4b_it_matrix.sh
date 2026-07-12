@@ -59,13 +59,21 @@ ENGINES=${ENGINES:-"vllm"}
 # or short aliases (scbench, longbenchv2, sharegpt, ldqa_synthetic, mrc_synthetic).
 STAGES=${STAGES:-}
 SCENARIOS=${SCENARIOS:-"baseline tensor_cucomp"}
-OUTPUT_ROOT=${OUTPUT_ROOT:-"$SCRIPT_DIR/results/gemma4_e4b_it_matrix"}
 RUN_ID_ROOT=${RUN_ID_ROOT:-"$(date +%Y%m%d-%H%M%S)_gemma4_e4b_it"}
+BM_RESULTS_ROOT=${BM_RESULTS_ROOT:-"$PROJECT_ROOT/BM_results"}
+if [[ "$BM_RESULTS_ROOT" != /* ]]; then
+  BM_RESULTS_ROOT="$PROJECT_ROOT/$BM_RESULTS_ROOT"
+fi
+OUTPUT_ROOT=${OUTPUT_ROOT:-"$BM_RESULTS_ROOT/LMCache_e2e/matrices/gemma4_e4b_it/$RUN_ID_ROOT"}
+LOG_ROOT=${LOG_ROOT:-"$OUTPUT_ROOT/logs"}
 CONTINUE_ON_ERROR=${CONTINUE_ON_ERROR:-1}
 DRY_RUN=${DRY_RUN:-0}
 PYTHON_BIN=${PYTHON_BIN:-python}
 if [[ "$OUTPUT_ROOT" != /* ]]; then
   OUTPUT_ROOT="$PROJECT_ROOT/$OUTPUT_ROOT"
+fi
+if [[ "$LOG_ROOT" != /* ]]; then
+  LOG_ROOT="$PROJECT_ROOT/$LOG_ROOT"
 fi
 
 # Gemma 4 E4B is a multimodal model; the benchmark prompts are text-only.
@@ -234,8 +242,8 @@ SG_ROUNDS=${SG_ROUNDS:-4}
 SG_REQUEST_CONCURRENCY=${SG_REQUEST_CONCURRENCY:-2}
 SG_TOKEN_PAIRS=${SG_TOKEN_PAIRS:-"$CHAT_TOKEN_PAIRS"}
 
-mkdir -p "$OUTPUT_ROOT" logs
-FAILURES_FILE="logs/${RUN_ID_ROOT}_failures.txt"
+mkdir -p "$OUTPUT_ROOT" "$LOG_ROOT"
+FAILURES_FILE="$LOG_ROOT/failures.txt"
 : > "$FAILURES_FILE"
 
 print_config() {
@@ -260,6 +268,7 @@ KV estimate (E4B hybrid)   unique_layers=$((GEMMA_NUM_LAYERS - GEMMA_NUM_KV_SHAR
 DATASET_ROOT               $DATASET_ROOT
 SHAREGPT_PATH              $SHAREGPT_PATH
 OUTPUT_ROOT                $OUTPUT_ROOT
+LOG_ROOT                   $LOG_ROOT
 RUN_ID_ROOT                $RUN_ID_ROOT
 PYTHON_BIN                 $PYTHON_BIN
 VLLM_CONDA_ENV             $VLLM_CONDA_ENV
@@ -397,7 +406,7 @@ stage_selected() {
 run_cmd() {
   local label="$1"
   shift
-  local log="logs/${RUN_ID_ROOT}_${label}.log"
+  local log="$LOG_ROOT/${label}.log"
   echo
   echo "=== RUN $label ==="
   printf 'Command: '
@@ -637,3 +646,4 @@ fi
 
 echo
 echo "All selected Gemma-4-E4B-it benchmark runs completed. Results are under: $OUTPUT_ROOT"
+echo "Logs are under: $LOG_ROOT"

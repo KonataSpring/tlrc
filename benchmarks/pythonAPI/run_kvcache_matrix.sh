@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sweep tensor_cucomp KV-cache package readiness for Qwen/Qwen3-4B-Instruct-2507.
+# Sweep raw and TensorCuComp KV-cache restore paths for Qwen/Qwen3-4B-Instruct-2507.
 
 set -Eeuo pipefail
 
@@ -17,15 +17,22 @@ ALGORITHMS=${ALGORITHMS:-"ans bitcomp cascaded gdeflate deflate lz4 snappy zstd"
 CHUNK_SIZES=${CHUNK_SIZES:-"16384 32768 65536"}
 BATCHED_CODEC_BACKENDS=${BATCHED_CODEC_BACKENDS:-"low_level"}
 EXECUTION_MODES=${EXECUTION_MODES:-"sequential single_stream"}
-TIERS=${TIERS:-"l1_gpu l2_cpu l3_remote_cpu l4_ssd"}
-LIMIT_BANDWIDTH_GBS=${LIMIT_BANDWIDTH_GBS:-"3.125 12.5 25 50"}
+TIERS=${TIERS:-"l1_gpu l2_cpu l4_ssd"}
+REPRESENTATIONS=${REPRESENTATIONS:-"raw tensor_cucomp"}
 PACKAGE_LOADER=${PACKAGE_LOADER:-"cpp_mmap"}
 WORKSPACE_REUSE=${WORKSPACE_REUSE:-1}
 GENERATE_REPORT=${GENERATE_REPORT:-0}
 VERIFY=${VERIFY:-0}
 GPU=${GPU:-0}
 RUN_ID_ROOT=${RUN_ID_ROOT:-"$(date +%Y%m%d-%H%M%S)_kvcache"}
-LOG_ROOT=${LOG_ROOT:-"$SCRIPT_DIR/logs/tensor_cucomp_kvcache/$RUN_ID_ROOT"}
+BM_RESULTS_ROOT=${BM_RESULTS_ROOT:-"$PROJECT_ROOT/BM_results"}
+if [[ "$BM_RESULTS_ROOT" != /* ]]; then
+  BM_RESULTS_ROOT="$PROJECT_ROOT/$BM_RESULTS_ROOT"
+fi
+LOG_ROOT=${LOG_ROOT:-"$BM_RESULTS_ROOT/pythonAPI/kvcache/logs/$RUN_ID_ROOT"}
+if [[ "$LOG_ROOT" != /* ]]; then
+  LOG_ROOT="$PROJECT_ROOT/$LOG_ROOT"
+fi
 CONTINUE_ON_ERROR=${CONTINUE_ON_ERROR:-1}
 DRY_RUN=${DRY_RUN:-0}
 
@@ -53,8 +60,7 @@ failures=()
 model_token=$(sanitize_token "$MODEL_NAME")
 
 for chunk_tokens in $CHUNK_TOKENS_LIST; do
-  # Stable per-(model, chunk_tokens) directory: re-running the same matrix cell overwrites it.
-  results_dir="$SCRIPT_DIR/results/tensor_cucomp_kvcache/${MODEL_NAME}/kvchunk${chunk_tokens}"
+  results_dir="$BM_RESULTS_ROOT/pythonAPI/kvcache/results/${MODEL_NAME}/kvchunk${chunk_tokens}"
   log_file="$LOG_ROOT/${model_token}_kvchunk${chunk_tokens}.log"
   cmd=(
     "$PYTHON_BIN" benchmark_kvcache.py
@@ -67,17 +73,18 @@ for chunk_tokens in $CHUNK_TOKENS_LIST; do
     --chunk-size $CHUNK_SIZES
     --batched-codec-backends $BATCHED_CODEC_BACKENDS
     --execution-modes $EXECUTION_MODES
+    --representations $REPRESENTATIONS
     --tiers $TIERS
-    --limit-bandwidth-gbs $LIMIT_BANDWIDTH_GBS
     --package-loader "$PACKAGE_LOADER"
     --workspace-reuse "$WORKSPACE_REUSE"
     --generate-report "$GENERATE_REPORT"
     --verify "$VERIFY"
     --gpu "$GPU"
     --results-dir "$results_dir"
+    --run-id "$RUN_ID_ROOT"
   )
 
-  echo "[kvcache] model=$MODEL_NAME chunk_tokens=$chunk_tokens results_dir=$results_dir"
+  echo "[kvcache] model=$MODEL_NAME chunk_tokens=$chunk_tokens results_dir=$results_dir/runs/$RUN_ID_ROOT"
   if ! run_logged "$log_file" "${cmd[@]}"; then
     failures+=("$MODEL_NAME:chunk_tokens=$chunk_tokens")
     if [[ "$CONTINUE_ON_ERROR" != "1" ]]; then
@@ -93,4 +100,5 @@ if (( ${#failures[@]} > 0 )); then
   exit 1
 fi
 
-echo "Completed KV-cache matrix. Logs: $LOG_ROOT"
+echo "Completed KV-cache matrix. Results: $BM_RESULTS_ROOT/pythonAPI/kvcache/results"
+echo "Logs: $LOG_ROOT"

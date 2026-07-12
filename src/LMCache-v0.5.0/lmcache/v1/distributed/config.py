@@ -84,6 +84,27 @@ _HYBRID_L1_SINGLE_REGION_L2_ADAPTERS = {
     "nixl_store_dynamic",
 }
 
+# ------------------for lmcache+tensor_cucomp------------------
+_TENSOR_CUCOMP_VARIABLE_SIZE_L2_ADAPTERS = {"fs"}
+
+
+def validate_tensor_cucomp_l2_adapter_config(
+    adapter_config: L2AdapterConfigBase,
+) -> None:
+    """Validate one L2 adapter for compressed variable-size objects."""
+    type_name = get_type_name_for_config(adapter_config)
+    if adapter_config.serde_config is not None:
+        raise ValueError(
+            "tensor_cucomp_mode cannot be combined with per-adapter L2 serde"
+        )
+    if type_name not in _TENSOR_CUCOMP_VARIABLE_SIZE_L2_ADAPTERS:
+        supported = ", ".join(sorted(_TENSOR_CUCOMP_VARIABLE_SIZE_L2_ADAPTERS))
+        raise ValueError(
+            "tensor_cucomp_mode requires an L2 adapter with variable-size load "
+            f"support; got {type_name!r}, supported adapters: {supported}"
+        )
+# ------------------for lmcache+tensor_cucomp------------------
+
 
 def _requires_single_l1_memory_region(
     adapter_config: L2AdapterConfigBase,
@@ -358,6 +379,17 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
         and config.l1_manager_config.memory_config.devdax_path
     ):
         raise ValueError("gds-l1-path cannot be used with l1-devdax-path")
+
+    # ------------------for lmcache+tensor_cucomp------------------
+    if config.tensor_cucomp_mode is not None:
+        if config.l1_manager_config.gds_l1_config is not None:
+            raise ValueError(
+                "tensor_cucomp_mode requires tensor-backed CPU L1 memory; "
+                "GDS L1 is not supported for compressed-at-rest objects"
+            )
+        for adapter_config in config.l2_adapter_config.adapters:
+            validate_tensor_cucomp_l2_adapter_config(adapter_config)
+    # ------------------for lmcache+tensor_cucomp------------------
 
     memory_config = config.l1_manager_config.memory_config
     if not (memory_config.devdax_path and memory_config.devdax_size_in_bytes):

@@ -18,8 +18,6 @@ StagedDeviceBuffer stage_input_buffer_to_device(
     int gpu,
     int workspace_reuse,
     cudaStream_t stream,
-    bool collect_io_metrics,
-    double& read_ms_accumulator,
     std::unordered_map<const void*, MemoryLocation>* location_cache = nullptr);
 
 } // namespace tensor_cucomp::top::package

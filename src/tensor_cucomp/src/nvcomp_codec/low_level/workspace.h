@@ -31,15 +31,14 @@ inline void release_low_level_slab_noexcept(
     return;
   }
 
-  if (device >= 0) {
-    const cudaError_t set_device_status = cudaSetDevice(device);
-    if (set_device_status != cudaSuccess) {
-      cudaGetLastError();
-    }
+  common::ScopedDeviceNoThrow scoped_device(device);
+  if (!scoped_device.ready()) {
+    return;
   }
   if (synchronize_before_free) {
-    const cudaError_t sync_status =
-        (stream != nullptr) ? cudaStreamSynchronize(stream) : cudaDeviceSynchronize();
+    // A null cudaStream_t is the default stream. Synchronize that stream
+    // rather than every stream on the device.
+    const cudaError_t sync_status = cudaStreamSynchronize(stream);
     if (sync_status != cudaSuccess) {
       cudaGetLastError();
     }
@@ -184,23 +183,12 @@ class DeviceBufferCleanupGuard {
     if (!active_ || buffer_ == nullptr || buffer_->ptr == nullptr) {
       return;
     }
-    if (reusable_) {
-      try {
-        common::release_workspace_reuse_buffer(*buffer_, device_, stream_);
-      } catch (...) {
-      }
-    } else {
-      const cudaError_t sync_status = cudaStreamSynchronize(stream_);
-      if (sync_status != cudaSuccess) {
-        cudaGetLastError();
-      }
-      const cudaError_t free_status = cudaFree(buffer_->ptr);
-      if (free_status != cudaSuccess) {
-        cudaGetLastError();
-      }
-      buffer_->ptr = nullptr;
-      buffer_->bytes = 0;
-    }
+    release_low_level_slab_noexcept(
+        *buffer_,
+        reusable_,
+        device_,
+        stream_,
+        /*synchronize_before_free=*/true);
   }
 
   DeviceBufferCleanupGuard(const DeviceBufferCleanupGuard&) = delete;

@@ -83,13 +83,13 @@ nvcompDecompressBackend_t to_nvcomp_decompress_backend(const std::string& backen
       ")");
 }
 
-bool should_use_high_level_manager_batched(const BatchedCodecOptions& opts) {
+bool high_level_batched_bitstream_supported(const BatchedCodecOptions& opts) {
   return opts.codec_opts.bitstream_mode == BitstreamKind::NVCOMP_NATIVE;
 }
 
 BatchedCodecBackend resolve_batched_codec_backend_checked(const BatchedCodecOptions& opts) {
   if (opts.backend == BatchedCodecBackend::HIGH_LEVEL &&
-      !should_use_high_level_manager_batched(opts)) {
+      !high_level_batched_bitstream_supported(opts)) {
     throw_invalid("HIGH_LEVEL batched codec backend requires bitstream_mode=NVCOMP_NATIVE");
   }
   return opts.backend;

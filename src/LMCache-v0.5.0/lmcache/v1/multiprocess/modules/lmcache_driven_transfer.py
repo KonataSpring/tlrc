@@ -945,10 +945,23 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                         list(all_dict.keys()),
                     )
                 if direct_successful_keys and store_succeeded:
-                    self._ctx.storage_manager.publish_unpublished_writes(
-                        direct_successful_keys,
-                        include_reserved=True,
+                    published_keys = (
+                        self._ctx.storage_manager.publish_unpublished_writes(
+                            direct_successful_keys,
+                            include_reserved=True,
+                        )
                     )
+                    expected_publish_count = len(
+                        dict.fromkeys(direct_successful_keys)
+                    )
+                    if len(published_keys) != expected_publish_count:
+                        self._ctx.storage_manager.discard_unpublished_writes(
+                            direct_successful_keys
+                        )
+                        raise RuntimeError(
+                            "tensor_cucomp L1 store could not atomically publish "
+                            "the complete prefix"
+                        )
                 if not stored_count:
                     total_bytes = 0
                 self._ctx.event_bus.publish_on_stream(

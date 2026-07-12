@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -20,11 +22,58 @@ inline void check_cuda(cudaError_t err, const char* msg) {
 constexpr int kBlockSize = 256;
 
 inline std::size_t product_sizes(const TensorLayout& layout) {
+  if (layout.rank <= 0 || layout.rank > TensorLayout::kMaxRank) {
+    throw std::invalid_argument("TensorLayout has an invalid rank");
+  }
+  for (int i = 0; i < layout.rank; ++i) {
+    if (layout.sizes[i] < 0) {
+      throw std::invalid_argument("TensorLayout has a negative size");
+    }
+  }
   std::size_t out = 1;
   for (int i = 0; i < layout.rank; ++i) {
-    out *= static_cast<std::size_t>(layout.sizes[i]);
+    const auto size = static_cast<std::size_t>(layout.sizes[i]);
+    if (size == 0) {
+      return 0;
+    }
+    if (out > std::numeric_limits<std::size_t>::max() / size) {
+      throw std::overflow_error("TensorLayout element count overflows size_t");
+    }
+    out *= size;
+    if (out > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+      throw std::overflow_error("TensorLayout element count exceeds int64 range");
+    }
   }
   return out;
+}
+
+inline int64_t checked_nonnegative_i64_mul(
+    int64_t lhs,
+    int64_t rhs,
+    const char* what) {
+  if (lhs < 0 || rhs < 0) {
+    throw std::invalid_argument(std::string(what) + " requires non-negative operands");
+  }
+  if (lhs != 0 && rhs > std::numeric_limits<int64_t>::max() / lhs) {
+    throw std::overflow_error(std::string(what) + " exceeds int64 range");
+  }
+  return lhs * rhs;
+}
+
+inline dim3 make_1d_grid(int64_t numel, int64_t elements_per_thread) {
+  if (numel <= 0 || elements_per_thread <= 0) {
+    throw std::invalid_argument("CUDA grid dimensions require positive element counts");
+  }
+  const std::uint64_t elements_per_block =
+      static_cast<std::uint64_t>(kBlockSize) *
+      static_cast<std::uint64_t>(elements_per_thread);
+  const std::uint64_t blocks =
+      1u + (static_cast<std::uint64_t>(numel) - 1u) / elements_per_block;
+  if (blocks > static_cast<std::uint64_t>(
+                   std::numeric_limits<unsigned int>::max())) {
+    throw std::overflow_error("CUDA grid.x exceeds dim3 range");
+  }
+  return dim3(static_cast<unsigned int>(blocks));
 }
 
 template <int N>
@@ -218,8 +267,8 @@ void split_dispatch(
     cudaStream_t stream) {
   const auto ix = make_indexer<N>(layout);
   const int64_t numel = static_cast<int64_t>(layout.numel());
-  const dim3 grid(static_cast<unsigned int>((numel + kBlockSize - 1) / kBlockSize));
-  const dim3 grid2(static_cast<unsigned int>(((numel + 1) / 2 + kBlockSize - 1) / kBlockSize));
+  const dim3 grid = make_1d_grid(numel, 1);
+  const dim3 grid2 = make_1d_grid(numel, 2);
 
   switch (precision) {
     case TensorPrecision::BF16:
@@ -252,8 +301,8 @@ void merge_dispatch(
     cudaStream_t stream) {
   const auto ix = make_indexer<N>(layout);
   const int64_t numel = static_cast<int64_t>(layout.numel());
-  const dim3 grid(static_cast<unsigned int>((numel + kBlockSize - 1) / kBlockSize));
-  const dim3 grid2(static_cast<unsigned int>(((numel + 1) / 2 + kBlockSize - 1) / kBlockSize));
+  const dim3 grid = make_1d_grid(numel, 1);
+  const dim3 grid2 = make_1d_grid(numel, 2);
 
   switch (precision) {
     case TensorPrecision::BF16:
@@ -283,12 +332,58 @@ std::size_t TensorLayout::numel() const {
 }
 
 std::size_t TensorLayout::required_storage_elems() const {
-  int64_t max_off = storage_offset;
-  for (int i = 0; i < rank; ++i) {
-    if (sizes[i] <= 0) return 0;
-    max_off += (sizes[i] - 1) * strides[i];
+  if (rank <= 0 || rank > TensorLayout::kMaxRank) {
+    throw std::invalid_argument("TensorLayout has an invalid rank");
   }
-  return static_cast<std::size_t>(max_off + 1);
+  if (storage_offset < 0) {
+    throw std::invalid_argument("TensorLayout has a negative storage_offset");
+  }
+  for (int i = 0; i < rank; ++i) {
+    if (sizes[i] < 0 || strides[i] < 0) {
+      throw std::invalid_argument("TensorLayout has a negative size or stride");
+    }
+    if (sizes[i] == 0) {
+      return 0;
+    }
+  }
+  if (is_contiguous) {
+    int64_t expected_stride = 1;
+    for (int i = rank - 1; i >= 0; --i) {
+      // PyTorch contiguous semantics ignore size-one dimensions because
+      // their stride cannot affect an address. Preserve that contract while
+      // still validating every dimension that contributes to indexing.
+      if (sizes[i] != 1 && strides[i] != expected_stride) {
+        throw std::invalid_argument(
+            "TensorLayout is marked contiguous but has incompatible strides");
+      }
+      expected_stride = checked_nonnegative_i64_mul(
+          expected_stride,
+          sizes[i],
+          "TensorLayout contiguous stride");
+    }
+  }
+  std::size_t max_off = static_cast<std::size_t>(storage_offset);
+  for (int i = 0; i < rank; ++i) {
+    const auto extent = static_cast<std::size_t>(sizes[i] - 1);
+    const auto stride = static_cast<std::size_t>(strides[i]);
+    if (stride != 0 &&
+        extent > std::numeric_limits<std::size_t>::max() / stride) {
+      throw std::overflow_error("TensorLayout storage extent overflows size_t");
+    }
+    const std::size_t axis_offset = extent * stride;
+    if (max_off > std::numeric_limits<std::size_t>::max() - axis_offset) {
+      throw std::overflow_error("TensorLayout storage offset overflows size_t");
+    }
+    max_off += axis_offset;
+    if (max_off >
+        static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+      throw std::overflow_error("TensorLayout storage offset exceeds int64 range");
+    }
+  }
+  if (max_off == std::numeric_limits<std::size_t>::max()) {
+    throw std::overflow_error("TensorLayout storage element count overflows size_t");
+  }
+  return max_off + 1;
 }
 
 SplitEncoding split_encoding_for_precision(TensorPrecision precision) {
@@ -326,6 +421,10 @@ TensorPrecision tensor_precision_from_string(const std::string& s) {
 }
 
 TensorLayout make_contiguous_layout(std::size_t storage_numel) {
+  if (storage_numel >
+      static_cast<std::size_t>(std::numeric_limits<int64_t>::max())) {
+    throw std::overflow_error("contiguous TensorLayout size exceeds int64 range");
+  }
   TensorLayout layout{};
   layout.rank = 1;
   layout.sizes[0] = static_cast<int64_t>(storage_numel);
@@ -348,6 +447,19 @@ TensorLayout make_tensor_layout(
   if (sizes.size() > static_cast<std::size_t>(TensorLayout::kMaxRank)) {
     throw std::runtime_error("rank exceeds kMaxRank");
   }
+  if (storage_offset < 0) {
+    throw std::invalid_argument("storage_offset must be non-negative");
+  }
+  for (const int64_t size : sizes) {
+    if (size < 0) {
+      throw std::invalid_argument("tensor sizes must be non-negative");
+    }
+  }
+  for (const int64_t stride : strides) {
+    if (stride < 0) {
+      throw std::invalid_argument("tensor strides must be non-negative");
+    }
+  }
 
   TensorLayout layout{};
   layout.rank = static_cast<int>(sizes.size());
@@ -359,7 +471,10 @@ TensorLayout make_tensor_layout(
     int64_t running = 1;
     for (int i = static_cast<int>(sizes.size()) - 1; i >= 0; --i) {
       used_strides[static_cast<std::size_t>(i)] = running;
-      running *= sizes[static_cast<std::size_t>(i)];
+      running = checked_nonnegative_i64_mul(
+          running,
+          sizes[static_cast<std::size_t>(i)],
+          "contiguous TensorLayout stride");
     }
   }
 
@@ -369,8 +484,13 @@ TensorLayout make_tensor_layout(
     layout.sizes[i] = sizes[static_cast<std::size_t>(i)];
     layout.strides[i] = used_strides[static_cast<std::size_t>(i)];
     if (layout.strides[i] != expect) layout.is_contiguous = false;
-    expect *= layout.sizes[i];
+    expect = checked_nonnegative_i64_mul(
+        expect,
+        layout.sizes[i],
+        "TensorLayout contiguous check");
   }
+  static_cast<void>(layout.numel());
+  static_cast<void>(layout.required_storage_elems());
   return layout;
 }
 
@@ -381,10 +501,12 @@ void split_tensor_cuda(
     TensorPrecision precision,
     const TensorLayout& layout,
     cudaStream_t stream) {
+  const std::size_t numel = layout.numel();
+  static_cast<void>(layout.required_storage_elems());
+  if (numel == 0) return;
   if (!d_input || !d_exp || !d_sm) {
     throw std::runtime_error("split_tensor_cuda: null pointer");
   }
-  if (layout.numel() == 0) return;
 
   switch (layout.rank) {
     case 1: split_dispatch<1>(d_input, d_exp, d_sm, precision, layout, stream); break;
@@ -407,10 +529,12 @@ void merge_tensor_cuda(
     TensorPrecision precision,
     const TensorLayout& layout,
     cudaStream_t stream) {
+  const std::size_t numel = layout.numel();
+  static_cast<void>(layout.required_storage_elems());
+  if (numel == 0) return;
   if (!d_exp || !d_sm || !d_output) {
     throw std::runtime_error("merge_tensor_cuda: null pointer");
   }
-  if (layout.numel() == 0) return;
 
   switch (layout.rank) {
     case 1: merge_dispatch<1>(d_exp, d_sm, d_output, precision, layout, stream); break;

@@ -18,10 +18,6 @@ inline std::size_t canonical_storage_byte_size(const TensorInfo& info) {
   return (info.layout.numel() == 0) ? 0 : info.storage_byte_size;
 }
 
-inline std::size_t canonical_storage_byte_offset(const TensorInfo& info) {
-  return (info.layout.numel() == 0) ? 0 : info.storage_byte_offset;
-}
-
 inline std::size_t sum_exp_logical_bytes(const std::vector<TensorTask>& tasks) {
   std::size_t out = 0;
   for (const auto& t : tasks) out = common::checked_add(out, t.exp_logical_bytes, "aggregate exp logical bytes");

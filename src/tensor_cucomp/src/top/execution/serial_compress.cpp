@@ -1,6 +1,7 @@
 #include "tensor_cucomp.h"
 #include "nvcomp_codec/common/batched_internal.h"
 #include "nvcomp_codec/common/batched_options.h"
+#include "nvcomp_codec/high_level/single_buffer.h"
 #include "nvcomp_codec/low_level/batched_state.h"
 #include "nvcomp_codec/common/codec_internal.h"
 #include "common/common_internal.h"
@@ -13,6 +14,7 @@
 #include "top/tensor_view_internal.h"
 
 #include <chrono>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -51,9 +53,9 @@ CompressTensorViewsResult execute_compress_tensor_views_serial(
   const auto sm_payload_offsets = top::planner::build_sm_payload_offsets(plan.tasks);
   std::size_t total_exp_payload_bytes = 0;
 
-  // See execute_compress_tensor_views_single_stream: package payload
-  // intermediates may use stream-ordered allocation unless a DEVICE-located
-  // package would escape on a library-owned temporary stream.
+  // See execute_compress_tensor_views_single_stream: use stream-ordered
+  // allocation when its ordering is explicit; public release is independent
+  // of this stream after the terminal sync.
   const bool stream_ordered_package =
       (req.scheduler_opts.external_stream != nullptr) ||
       (req.output_location != MemoryLocation::DEVICE);
@@ -69,6 +71,18 @@ CompressTensorViewsResult execute_compress_tensor_views_serial(
       req.split_merge_opts.gpu,
       stream_ordered_package);
   uint8_t* sm_payload_base = static_cast<uint8_t*>(result.package.sm_payload.ptr);
+
+  std::size_t serial_exp_workspace_bytes = 0;
+  for (const auto& task : plan.tasks) {
+    serial_exp_workspace_bytes =
+        std::max(serial_exp_workspace_bytes, task.exp_logical_bytes);
+  }
+  common::DeviceBufferOwner serial_exp_workspace =
+      common::allocate_split_scratch(
+          serial_exp_workspace_bytes,
+          stream,
+          req.split_merge_opts.gpu,
+          req.scheduler_opts.workspace_reuse != 0);
 
   std::vector<common::ScopedEventPair> split_events;
   std::vector<common::ScopedEventPair> compress_events;
@@ -100,21 +114,14 @@ CompressTensorViewsResult execute_compress_tensor_views_serial(
   }
   nvcomp_codec::LowLevelBatchedSession* const low_level_session_ptr =
       low_level_session ? &*low_level_session : nullptr;
+  std::unique_ptr<nvcomp::nvcompManagerBase> high_level_manager;
+  if (!use_low_level_backend) {
+    high_level_manager = make_manager(exp_codec, stream);
+  }
 
   for (std::size_t i = 0; i < plan.tasks.size(); ++i) {
     auto& task = plan.tasks[i];
     auto& st = states[i];
-
-    st.exp_tmp = common::allocate_split_scratch(
-        task.exp_logical_bytes,
-        stream,
-        req.split_merge_opts.gpu,
-        reuse_workspace);
-    st.sm_tmp = common::allocate_split_scratch(
-        task.sm_logical_bytes,
-        stream,
-        req.split_merge_opts.gpu,
-        reuse_workspace);
 
     if (collect_metrics && task.info.layout.numel() != 0) {
       common::check_cuda(cudaEventRecord(split_events[i].start, stream), "record direct split start failed");
@@ -122,8 +129,8 @@ CompressTensorViewsResult execute_compress_tensor_views_serial(
     if (task.info.layout.numel() != 0) {
       split_tensor_cuda(
           task.packed_input_base,
-          static_cast<uint8_t*>(st.exp_tmp.ptr),
-          static_cast<uint8_t*>(st.sm_tmp.ptr),
+          static_cast<uint8_t*>(serial_exp_workspace.ptr),
+          common::add_byte_offset(sm_payload_base, sm_payload_offsets[i]),
           task.info.precision,
           task.info.layout,
           stream);
@@ -133,21 +140,13 @@ CompressTensorViewsResult execute_compress_tensor_views_serial(
       split_recorded[i] = 1;
     }
 
-    common::copy_device_to_device_async(
-        common::add_byte_offset(sm_payload_base, sm_payload_offsets[i]),
-        st.sm_tmp.ptr,
-        task.sm_logical_bytes,
-        stream,
-        "cudaMemcpyAsync D2D direct sm payload failed");
-    release_stream_ordered_sm_scratch(st.sm_tmp);
-
     if (collect_metrics && task.exp_logical_bytes != 0) {
       common::check_cuda(cudaEventRecord(compress_events[i].start, stream), "record direct compress start failed");
     }
     if (use_low_level_backend) {
       std::vector<nvcomp_codec::BatchedInputBufferView> one_input;
       one_input.push_back(nvcomp_codec::BatchedInputBufferView{
-          static_cast<const uint8_t*>(st.exp_tmp.ptr),
+          static_cast<const uint8_t*>(serial_exp_workspace.ptr),
           task.exp_logical_bytes});
       nvcomp_codec::BatchedCodecRetryStats retry_stats;
       nvcomp_codec::BatchedCodecResult one = nvcomp_codec::compress_device_buffers_batched_with_oom_retry(
@@ -181,13 +180,23 @@ CompressTensorViewsResult execute_compress_tensor_views_serial(
       // buffer alive (peak would be Sigma(max_bound) + Sigma(actual)). Shrink
       // each tensor's compressed output to its actual size immediately so the
       // accumulated peak is bounded by Sigma(actual) instead.
-      CodecResult one = compress_device_buffer_with_workspace_reuse(
-          static_cast<const uint8_t*>(st.exp_tmp.ptr),
-          task.exp_logical_bytes,
-          exp_codec,
-          stream,
-          req.scheduler_opts.workspace_reuse,
-          /*shrink_output=*/true);
+      CodecResult one =
+          high_level_manager
+              ? nvcomp_codec::high_level::compress_device_buffer_with_manager(
+                    *high_level_manager,
+                    static_cast<const uint8_t*>(serial_exp_workspace.ptr),
+                    task.exp_logical_bytes,
+                    exp_codec,
+                    stream,
+                    req.scheduler_opts.workspace_reuse,
+                    /*shrink_output=*/true)
+              : compress_device_buffer_with_workspace_reuse(
+                    static_cast<const uint8_t*>(serial_exp_workspace.ptr),
+                    task.exp_logical_bytes,
+                    exp_codec,
+                    stream,
+                    req.scheduler_opts.workspace_reuse,
+                    /*shrink_output=*/true);
       st.exp_comp = std::move(one.compressed);
     }
     if (collect_metrics && task.exp_logical_bytes != 0) {
@@ -195,12 +204,13 @@ CompressTensorViewsResult execute_compress_tensor_views_serial(
       compress_recorded[i] = 1;
     }
 
-    st.exp_tmp = common::DeviceBufferOwner{};
-    st.sm_tmp = common::DeviceBufferOwner{};
     task.exp_codec_backend = use_low_level_backend
                                  ? BatchedCodecBackend::LOW_LEVEL
                                  : BatchedCodecBackend::HIGH_LEVEL;
-    task.exp_compressed = st.exp_comp;
+    task.exp_compressed.d_buffer = st.exp_comp.d_buffer;
+    task.exp_compressed.compressed_bytes = st.exp_comp.compressed_bytes;
+    task.exp_compressed.low_level_subchunk_compressed_sizes =
+        std::move(st.exp_comp.low_level_subchunk_compressed_sizes);
     total_exp_payload_bytes = common::checked_add(
         total_exp_payload_bytes,
         st.exp_comp.compressed_bytes,
@@ -218,6 +228,10 @@ CompressTensorViewsResult execute_compress_tensor_views_serial(
       }
     }
   }
+
+  // The codec no longer reads split EXP after the serial loop. Release the
+  // one exact workspace before allocating the final package payload.
+  serial_exp_workspace = common::DeviceBufferOwner{};
 
   const auto package_assembly_t0 = collect_metrics
                                        ? std::chrono::steady_clock::now()

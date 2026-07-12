@@ -5,15 +5,28 @@
 namespace tensor_cucomp::nvcomp_codec::batched {
 
 void free_batched_compressed_buffer(BatchedCompressedBuffer& buf, cudaStream_t stream) {
-  for (std::size_t i = 0; i < buf.device_chunks.size(); ++i) {
-    if (buf.device_chunks[i].ptr != nullptr) {
-      if (!common::try_release_workspace_reuse_buffer(buf.device_chunks[i], stream)) {
-        cudaFree(buf.device_chunks[i].ptr);
-        buf.device_chunks[i].ptr = nullptr;
-        buf.device_chunks[i].bytes = 0;
+  auto release = [stream](DeviceBuffer& allocation) {
+    if (allocation.ptr != nullptr) {
+      if (!common::try_release_workspace_reuse_buffer(allocation, stream)) {
+        if (cudaFree(allocation.ptr) != cudaSuccess) {
+          cudaGetLastError();
+        }
+        allocation.ptr = nullptr;
+        allocation.bytes = 0;
       }
     }
+  };
+
+  if (!buf.owned_device_allocations.empty()) {
+    for (auto& allocation : buf.owned_device_allocations) {
+      release(allocation.buffer);
+    }
+  } else {
+    for (auto& chunk : buf.device_chunks) {
+      release(chunk);
+    }
   }
+  buf.owned_device_allocations.clear();
   buf.device_chunks.clear();
   buf.compressed_bytes.clear();
   buf.low_level_subchunk_compressed_sizes.clear();

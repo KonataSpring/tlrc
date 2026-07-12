@@ -18,7 +18,12 @@ from lmcache.v1.distributed.api import (
     PrefetchHandle,
     TrimPolicy,
 )
-from lmcache.v1.distributed.config import EvictionConfig, StorageManagerConfig
+from lmcache.v1.distributed.config import (
+    EvictionConfig,
+    StorageManagerConfig,
+    validate_storage_manager_config,
+    validate_tensor_cucomp_l2_adapter_config,
+)
 from lmcache.v1.distributed.error import L1Error, strerror
 from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2AdapterListener
 from lmcache.v1.distributed.l1_compression import L1CompressionController
@@ -63,20 +68,9 @@ logger = init_logger(__name__)
 
 class StorageManager:
     def __init__(self, config: StorageManagerConfig):
-        if (
-            config.tensor_cucomp_mode is not None
-            and config.l1_manager_config.gds_l1_config is not None
-        ):
-            raise ValueError(
-                "tensor_cucomp_mode requires tensor-backed CPU L1 memory; "
-                "GDS L1 is not supported for compressed-at-rest objects"
-            )
-        if config.tensor_cucomp_mode is not None and any(
-            ac.serde_config is not None for ac in config.l2_adapter_config.adapters
-        ):
-            raise ValueError(
-                "tensor_cucomp_mode cannot be combined with per-adapter L2 serde"
-            )
+        # Revalidate at the runtime boundary in case a mutable config was
+        # modified after its dataclass initialization.
+        validate_storage_manager_config(config)
 
         self._l1_manager = L1Manager(config.l1_manager_config)
         self._event_bus = get_event_bus()
@@ -99,6 +93,13 @@ class StorageManager:
             "completion_elapsed_ms_total": 0.0,
             "completion_max_elapsed_ms": 0.0,
         }
+        # ------------------for lmcache+tensor_cucomp------------------
+        # Count only capacity-driven L1 store admission failures. Existing-key
+        # and lock conflicts are different semantics and remain excluded.
+        self._l1_admission_metrics_lock = threading.Lock()
+        self._l1_store_oom_rejection_event_count = 0
+        self._l1_store_oom_rejected_keys_total = 0
+        # ------------------for lmcache+tensor_cucomp------------------
 
         # L1 eviction controller
         self._eviction_controller = L1EvictionController(
@@ -175,6 +176,7 @@ class StorageManager:
         )
         self._store_controller.start()
 
+        # Prefetch controller
         self._prefetch_controller = PrefetchController(
             l1_manager=self._l1_manager,
             l2_adapters=list(self._l2_adapters.values()),
@@ -196,6 +198,41 @@ class StorageManager:
             ),
             self.get_l2_usages,
         )
+
+    # Internal observability helpers
+    # ------------------for lmcache+tensor_cucomp------------------
+    def _publish_l1_allocation_failed(
+        self,
+        *,
+        during: str,
+        keys: Sequence[ObjectKey],
+    ) -> None:
+        failed_keys = list(keys)
+        if not failed_keys:
+            return
+        if during == "l1_store":
+            with self._l1_admission_metrics_lock:
+                self._l1_store_oom_rejection_event_count += 1
+                self._l1_store_oom_rejected_keys_total += len(failed_keys)
+        self._event_bus.publish(
+            Event(
+                event_type=EventType.L1_ALLOCATION_FAILED,
+                metadata={"during": during, "keys": failed_keys},
+            )
+        )
+
+    def _l1_admission_metrics_snapshot(self) -> dict[str, int]:
+        with self._l1_admission_metrics_lock:
+            return {
+                "store_oom_rejection_event_count": (
+                    self._l1_store_oom_rejection_event_count
+                ),
+                "store_oom_rejected_keys_total": (
+                    self._l1_store_oom_rejected_keys_total
+                ),
+            }
+
+    # ------------------for lmcache+tensor_cucomp------------------
 
     # External APIs for serving engine integration code to call
     @property
@@ -247,11 +284,9 @@ class StorageManager:
             )
         except Exception as exc:
             if isinstance(exc, MemoryError):
-                self._event_bus.publish(
-                    Event(
-                        event_type=EventType.L1_ALLOCATION_FAILED,
-                        metadata={"during": "l1_store", "keys": keys},
-                    )
+                self._publish_l1_allocation_failed(
+                    during="l1_store",
+                    keys=keys,
                 )
             self._event_bus.publish(
                 Event(
@@ -263,31 +298,40 @@ class StorageManager:
 
         succeeded_keys = [key for key, size in results if size is not None]
         failed_keys = [key for key, size in results if size is None]
-        if alloc_failed_keys:
+        try:
+            if alloc_failed_keys:
+                self._publish_l1_allocation_failed(
+                    during="l1_store",
+                    keys=alloc_failed_keys,
+                )
             self._event_bus.publish(
                 Event(
-                    event_type=EventType.L1_ALLOCATION_FAILED,
-                    metadata={"during": "l1_store", "keys": alloc_failed_keys},
+                    event_type=EventType.SM_WRITE_RESERVED,
+                    metadata={
+                        "succeeded_keys": succeeded_keys,
+                        "failed_keys": failed_keys,
+                    },
                 )
             )
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.SM_WRITE_RESERVED,
-                metadata={
-                    "succeeded_keys": succeeded_keys,
-                    "failed_keys": failed_keys,
-                },
+            self._event_bus.publish(
+                Event(
+                    event_type=EventType.SM_WRITE_FINISHED,
+                    metadata={
+                        "succeeded_keys": succeeded_keys,
+                        "failed_keys": failed_keys,
+                    },
+                )
             )
-        )
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.SM_WRITE_FINISHED,
-                metadata={
-                    "succeeded_keys": succeeded_keys,
-                    "failed_keys": failed_keys,
-                },
-            )
-        )
+        except BaseException:
+            # The caller has not received the successful-key list yet, so it
+            # cannot clean these unpublished objects itself.
+            try:
+                self._l1_manager.discard_unpublished_writes(succeeded_keys)
+            except Exception:
+                logger.exception(
+                    "Failed to roll back tensor_cucomp writes after event failure"
+                )
+            raise
         return results
 
     def restore_compressed_gpu_staging_batch(
@@ -305,24 +349,6 @@ class StorageManager:
             memory_objs,
             tensor_groups,
             external_stream=external_stream,
-        )
-
-    def restore_compressed_gpu_staging(
-        self,
-        obj: MemoryObj,
-        tensors: Sequence[Any],
-        *,
-        external_stream: int,
-    ) -> bool:
-        """Restore one compressed L1 blob directly into CUDA views."""
-        controller = self._tensor_cucomp_controller
-        return (
-            controller is not None
-            and controller.restore_gpu_staging(
-                obj,
-                tensors,
-                external_stream=external_stream,
-            )
         )
 
     def publish_unpublished_writes(
@@ -394,11 +420,9 @@ class StorageManager:
             k for k, (e, _) in reserve_result.items() if e == L1Error.OUT_OF_MEMORY
         ]
         if oom_keys:
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.L1_ALLOCATION_FAILED,
-                    metadata={"during": "l1_store", "keys": oom_keys},
-                )
+            self._publish_l1_allocation_failed(
+                during="l1_store",
+                keys=oom_keys,
             )
 
         return result
@@ -1147,6 +1171,9 @@ class StorageManager:
             "store_controller": store,
             "prefetch_controller": prefetch,
             "prefetch_metrics": self._prefetch_metrics_snapshot(),
+            # ------------------for lmcache+tensor_cucomp------------------
+            "l1_admission_metrics": self._l1_admission_metrics_snapshot(),
+            # ------------------for lmcache+tensor_cucomp------------------
             "l1_eviction_controller": l1_eviction,
             "l2_eviction_controller": l2_eviction,
             "tensor_cucomp_controller": tensor_cucomp,
@@ -1258,6 +1285,9 @@ class StorageManager:
             the freshly allocated stable id, ``adapter`` is the new adapter
             instance, and ``descriptor`` is its descriptor carrying that id.
         """
+        if self._tensor_cucomp_controller is not None:
+            validate_tensor_cucomp_l2_adapter_config(config)
+
         adapter_id = self._next_adapter_id
         self._next_adapter_id += 1
         adapter: L2AdapterInterface = create_l2_adapter(config, self._l1_memory_desc)

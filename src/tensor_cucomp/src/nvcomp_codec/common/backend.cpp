@@ -1,4 +1,6 @@
 #include "nvcomp_codec.h"
+#include "common/cuda_utils.h"
+#include "common/device_scalar.h"
 #include "nvcomp_codec/common/codec_internal.h"
 
 #include <algorithm>
@@ -23,39 +25,66 @@ void check_cuda(cudaError_t err, const char* msg) {
 }
 
 DeviceSizeValue::DeviceSizeValue(cudaStream_t stream, std::size_t host_value) {
-  check_cuda(cudaMalloc(&ptr_, sizeof(std::size_t)),
-             "cudaMalloc device size buffer failed");
-  check_cuda(
-      cudaMemcpyAsync(ptr_, &host_value, sizeof(std::size_t), cudaMemcpyHostToDevice, stream),
-      "cudaMemcpyAsync host->device size failed");
-}
-
-DeviceSizeValue::~DeviceSizeValue() {
-  if (ptr_ != nullptr) {
-    cudaFree(ptr_);
+  stream_ = stream;
+  check_cuda(cudaGetDevice(&device_),
+             "cudaGetDevice failed for device size buffer");
+  check_cuda(cudaMallocAsync(&ptr_, sizeof(std::size_t), stream_),
+             "cudaMallocAsync device size buffer failed");
+  try {
+    common::write_device_size_value_async(ptr_, host_value, stream_);
+  } catch (...) {
+    if (cudaFreeAsync(ptr_, stream_) != cudaSuccess) {
+      cudaGetLastError();
+    }
+    ptr_ = nullptr;
+    throw;
   }
 }
 
+DeviceSizeValue::~DeviceSizeValue() {
+  reset();
+}
+
 DeviceSizeValue::DeviceSizeValue(DeviceSizeValue&& other) noexcept
-    : ptr_(other.ptr_) {
+    : ptr_(other.ptr_), stream_(other.stream_), device_(other.device_) {
   other.ptr_ = nullptr;
+  other.stream_ = nullptr;
+  other.device_ = -1;
 }
 
 DeviceSizeValue& DeviceSizeValue::operator=(DeviceSizeValue&& other) noexcept {
   if (this == &other) return *this;
-  if (ptr_ != nullptr) {
-    cudaFree(ptr_);
-  }
+  reset();
   ptr_ = other.ptr_;
+  stream_ = other.stream_;
+  device_ = other.device_;
   other.ptr_ = nullptr;
+  other.stream_ = nullptr;
+  other.device_ = -1;
   return *this;
 }
 
-DeviceSizeValue DeviceSizeValue::allocate_empty() {
+DeviceSizeValue DeviceSizeValue::allocate_empty(cudaStream_t stream) {
   DeviceSizeValue value;
-  check_cuda(cudaMalloc(&value.ptr_, sizeof(std::size_t)),
-             "cudaMalloc device size buffer failed");
+  value.stream_ = stream;
+  check_cuda(cudaGetDevice(&value.device_),
+             "cudaGetDevice failed for device size buffer");
+  check_cuda(cudaMallocAsync(&value.ptr_, sizeof(std::size_t), stream),
+             "cudaMallocAsync device size buffer failed");
   return value;
+}
+
+void DeviceSizeValue::reset() noexcept {
+  if (ptr_ != nullptr) {
+    common::ScopedDeviceNoThrow scoped_device(device_);
+    if (scoped_device.ready() &&
+        cudaFreeAsync(ptr_, stream_) != cudaSuccess) {
+      cudaGetLastError();
+    }
+  }
+  ptr_ = nullptr;
+  stream_ = nullptr;
+  device_ = -1;
 }
 
 size_t* DeviceSizeValue::get() const {

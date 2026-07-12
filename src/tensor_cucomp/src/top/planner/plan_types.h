@@ -45,9 +45,8 @@ struct InternalDecompressMergePlan {
 };
 
 struct SerialSplitState {
-  common::DeviceBufferOwner exp_tmp;
-  common::DeviceBufferOwner sm_tmp;
   CompressedBuffer exp_comp{};
+  bool exp_comp_owned = true;
 };
 
 struct SelectionMatchSummary {

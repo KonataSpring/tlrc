@@ -44,6 +44,9 @@ bool try_release_workspace_reuse_buffer(
     cudaStream_t stream = nullptr) noexcept;
 WorkspaceReusePoolStats get_workspace_reuse_pool_stats(int device = -1);
 void trim_workspace_reuse_pool(int device = -1);
+void trim_workspace_reuse_pool_for_allocation(
+    int device,
+    std::size_t required_free_bytes);
 
 // Explicitly drain and free all cached workspace buffers. Calls into the CUDA
 // driver, so it must run while the CUDA context is still alive. Recommended

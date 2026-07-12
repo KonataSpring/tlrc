@@ -1,8 +1,6 @@
 #pragma once
 
 #include "nvcomp_codec.h"
-#include "common/workspace_pool.h"
-#include "nvcomp_codec/high_level/manager_types.h"
 
 #include <cuda_runtime.h>
 
@@ -38,13 +36,17 @@ class DeviceSizeValue {
   DeviceSizeValue(DeviceSizeValue&& other) noexcept;
   DeviceSizeValue& operator=(DeviceSizeValue&& other) noexcept;
 
-  static DeviceSizeValue allocate_empty();
+  static DeviceSizeValue allocate_empty(cudaStream_t stream);
 
   size_t* get() const;
   std::size_t copy_to_host() const;
 
  private:
+  void reset() noexcept;
+
   size_t* ptr_ = nullptr;
+  cudaStream_t stream_ = nullptr;
+  int device_ = -1;
 };
 
 nvcompType_t to_nvcomp_type(DataType t);

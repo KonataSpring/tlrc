@@ -2,7 +2,7 @@
 
 This directory contains the benchmark suite around TensorCuComp.
 
-- [`pythonAPI/`](./pythonAPI/README.md): integrated TensorCuComp weight and KV-cache package benchmarks.
+- [`pythonAPI/`](./pythonAPI/README.md): paired raw/TensorCuComp weight and KV-cache storage-restore benchmarks.
 - [`helper/`](./helper/README.md): dataset preparation helpers.
 - [`LMCache_e2e/`](./LMCache_e2e/README.md): online vLLM/SGLang + LMCache + TensorCuComp end-to-end serving benchmarks.
 - `cppAPI/`: reserved for C++ benchmark entrypoints.
@@ -14,6 +14,7 @@ Run commands from a workspace with this sibling layout:
 ```text
 <workspace>/
   benchmarks/
+  BM_results/
   src/
     tensor_cucomp/
     LMCache-v0.5.0/
@@ -25,8 +26,14 @@ By default:
 
 - models are loaded from `<workspace>/model`
 - datasets are loaded from `<workspace>/dataset`
-- PythonAPI results are written under `<workspace>/benchmarks/pythonAPI/results/...`
-- E2E results are written under `<workspace>/benchmarks/LMCache_e2e/...`
+- all benchmark results and logs are written under `<workspace>/BM_results/...`
+- PythonAPI outputs use `<workspace>/BM_results/pythonAPI/{weight,kvcache}/...`
+- E2E outputs use `<workspace>/BM_results/LMCache_e2e/...`
+
+Matrix scripts create a separate timestamped run directory. Set
+`BM_RESULTS_ROOT` to relocate the whole matrix output tree. Direct PythonAPI
+entrypoints can override their destination with `--results-dir`; direct E2E
+entrypoints use `--output-dir`.
 
 Unless a path is absolute, command-line path arguments and shell environment path overrides are resolved from `<workspace>/`, not from the current working directory.
 
@@ -40,8 +47,10 @@ If you use the project Docker image, you can skip the manual Python package depl
 
 - `<workspace>/model`
 - `<workspace>/dataset`
+- `<workspace>/BM_results`
 
-Mount them at runtime together with `benchmarks/`.
+Mount them at runtime together with `benchmarks/`. The `BM_results` mount keeps
+results and logs after a `--rm` container exits.
 
 ### Manual Path
 
@@ -164,12 +173,13 @@ Run the integrated TensorCuComp weight benchmark:
 cd <workspace>/benchmarks/pythonAPI
 python benchmark_weight.py \
   --model-name Qwen/Qwen3-1.7B \
+  --representations raw tensor_cucomp \
   --algorithms ans bitcomp zstd \
   --chunk-size 65536 \
   --execution-modes single_stream
 ```
 
-This flow compresses weights, writes a temporary package, restores the requested scope, records results under `benchmarks/pythonAPI/results/tensor_cucomp_weight/<model_name>/`, and deletes the temporary package before moving to the next flow.
+This flow compares raw selected safetensors tensors with a scope-matched temporary TensorCuComp package. Both restore into an identical preallocated GPU layout; offline compression and package writing are separate from `online_restore_total_ms`. Results are written under `BM_results/pythonAPI/weight/results/<model_name>/`, and the temporary package is deleted after each flow.
 
 Run the integrated TensorCuComp KV-cache benchmark:
 
@@ -183,10 +193,11 @@ python benchmark_kvcache.py \
   --algorithms ans bitcomp zstd \
   --chunk-size 65536 \
   --execution-modes single_stream \
-  --tiers l1_gpu l2_cpu l3_remote_cpu l4_ssd
+  --representations raw tensor_cucomp \
+  --tiers l1_gpu l2_cpu l4_ssd
 ```
 
-This flow generates KV cache from LongBench-v2, writes temporary raw KV safetensors, compresses it, restores it from each selected tier, records results under `benchmarks/pythonAPI/results/tensor_cucomp_kvcache/<model_name>/`, and deletes temporary files automatically.
+This flow generates KV cache from LongBench-v2 once, then compares raw tensor restore with TensorCuComp package restore at L0/L1 GPU, L2 local CPU DRAM, and L4 SSD. Both paths use preallocated, layout-equivalent GPU targets; `offline_encode_ms` is separate from `online_restore_total_ms`, and temporary files are removed automatically.
 
 Run online E2E benchmarks:
 

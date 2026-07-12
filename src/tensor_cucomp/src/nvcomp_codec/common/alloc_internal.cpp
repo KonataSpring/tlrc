@@ -11,6 +11,7 @@ CodecDeviceBufferOwner::CodecDeviceBufferOwner(
     bool use_async_alloc)
     : stream(alloc_stream), async_alloc(use_async_alloc) {
   if (bytes > 0) {
+    check_cuda(cudaGetDevice(&device), "cudaGetDevice failed before codec allocation");
     buf.bytes = bytes;
     if (async_alloc) {
       check_cuda(cudaMallocAsync(&buf.ptr, bytes, stream), "cudaMallocAsync failed");
@@ -25,10 +26,11 @@ CodecDeviceBufferOwner::~CodecDeviceBufferOwner() {
 }
 
 CodecDeviceBufferOwner::CodecDeviceBufferOwner(CodecDeviceBufferOwner&& o) noexcept
-    : buf(o.buf), stream(o.stream), async_alloc(o.async_alloc) {
+    : buf(o.buf), stream(o.stream), async_alloc(o.async_alloc), device(o.device) {
   o.buf = {};
   o.stream = nullptr;
   o.async_alloc = false;
+  o.device = -1;
 }
 
 CodecDeviceBufferOwner& CodecDeviceBufferOwner::operator=(
@@ -38,31 +40,35 @@ CodecDeviceBufferOwner& CodecDeviceBufferOwner::operator=(
     buf = o.buf;
     stream = o.stream;
     async_alloc = o.async_alloc;
+    device = o.device;
     o.buf = {};
     o.stream = nullptr;
     o.async_alloc = false;
+    o.device = -1;
   }
   return *this;
 }
 
 void CodecDeviceBufferOwner::reset() noexcept {
-  common::free_raw_device_buffer_noexcept(buf, stream, async_alloc);
+  common::ScopedDeviceNoThrow scoped_device(device);
+  if (scoped_device.ready()) {
+    common::free_raw_device_buffer_noexcept(buf, stream, async_alloc);
+  } else {
+    buf = {};
+  }
   stream = nullptr;
   async_alloc = false;
-}
-
-DeviceBuffer CodecDeviceBufferOwner::release() noexcept {
-  DeviceBuffer out = buf;
-  buf = {};
-  stream = nullptr;
-  async_alloc = false;
-  return out;
+  device = -1;
 }
 
 PinnedSizeBuffer::PinnedSizeBuffer(std::size_t n) : count(n) {
   if (count > 0) {
+    const std::size_t bytes = common::checked_mul(
+        count,
+        sizeof(std::size_t),
+        "pinned size buffer bytes");
     check_cuda(
-        cudaMallocHost(reinterpret_cast<void**>(&ptr), count * sizeof(std::size_t)),
+        cudaMallocHost(reinterpret_cast<void**>(&ptr), bytes),
         "cudaMallocHost failed for pinned size buffer");
   }
 }

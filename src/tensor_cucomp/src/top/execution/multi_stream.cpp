@@ -32,17 +32,18 @@ std::vector<std::vector<top::planner::BatchMemoryBatchEstimate>> schedule_stream
   const std::size_t long_lived_bytes =
       top::planner::estimate_compress_final_sm_payload_bytes(memory_planner);
   std::size_t retained_before_round = 0;
-  std::vector<std::size_t> retained_workspace_by_stream(stream_count, 0);
+  std::vector<top::planner::BatchMemoryRetainedWorkspace>
+      retained_workspace_by_stream(stream_count);
 
   while (count_remaining_stream_batches(raw_batches, next_batch) != 0) {
     std::vector<top::planner::BatchMemoryBatchEstimate> round(stream_count);
     std::vector<int> used_stream(stream_count, 0);
     std::size_t round_variable_cost = 0;
     std::size_t retained_workspace_before_round = 0;
-    for (const std::size_t bytes : retained_workspace_by_stream) {
+    for (const auto& retained : retained_workspace_by_stream) {
       retained_workspace_before_round = common::checked_add(
           retained_workspace_before_round,
-          bytes,
+          top::planner::retained_workspace_total_bytes(retained),
           "multistream retained workspace by stream");
     }
     bool made_progress = false;
@@ -56,7 +57,8 @@ std::vector<std::vector<top::planner::BatchMemoryBatchEstimate>> schedule_stream
         if (used_stream[s]) {
           selected_retained_workspace_before = common::checked_add(
               selected_retained_workspace_before,
-              retained_workspace_by_stream[s],
+              top::planner::retained_workspace_total_bytes(
+                  retained_workspace_by_stream[s]),
               "multistream selected retained workspace bytes");
         }
       }
@@ -71,7 +73,8 @@ std::vector<std::vector<top::planner::BatchMemoryBatchEstimate>> schedule_stream
                 retained_workspace_by_stream[s]);
         const std::size_t selected_plus_candidate_workspace = common::checked_add(
             selected_retained_workspace_before,
-            retained_workspace_by_stream[s],
+            top::planner::retained_workspace_total_bytes(
+                retained_workspace_by_stream[s]),
             "multistream selected+candidate retained workspace bytes");
         if (selected_plus_candidate_workspace > retained_workspace_before_round) {
           common::throw_invalid(
@@ -138,9 +141,10 @@ std::vector<std::vector<top::planner::BatchMemoryBatchEstimate>> schedule_stream
           retained_before_round,
           round[s].breakdown.retained_output_bytes,
           "multistream retained output after round");
-      retained_workspace_by_stream[s] = std::max(
+      retained_workspace_by_stream[s] =
+          top::planner::merge_retained_workspace(
           retained_workspace_by_stream[s],
-          round[s].breakdown.retained_workspace_bytes);
+          round[s].breakdown);
     }
   }
 

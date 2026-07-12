@@ -64,17 +64,11 @@ DeviceBufferOwner allocate_split_scratch(
     int gpu,
     bool reuse_workspace);
 
-// Stream-ordered device buffer for library-owned package payload
-// intermediates whose lifetime is confined to one top-level call (allocated,
-// written, staged out, and freed while `stream` is alive). The returned
-// OwnedBuffer carries a DeviceBufferOwner owner, so free_owned_buffer() releases it
-// through cudaFreeAsync instead of the device-wide synchronizing cudaFree
-// reserved for FFI-escaping buffers. Final package payloads are never inserted
-// into the workspace reuse pool.
-//
-// Do NOT use this for buffers that may outlive the call or the stream (e.g.
-// DEVICE packages returned to Python); those must keep using
-// allocate_device_buffer().
+// Stream-ordered allocation for a library-owned package payload. The owning
+// top-level operation must complete all accesses before returning or freeing
+// the buffer. Release is deliberately stream-independent (cudaFree), so a
+// returned C++ package does not retain the allocation stream. Final package
+// payloads are never inserted into the workspace reuse pool.
 OwnedBuffer allocate_package_device_buffer(
     std::size_t bytes,
     cudaStream_t stream,
@@ -87,7 +81,7 @@ OwnedBuffer allocate_package_payload_buffer(
     MemoryLocation location,
     cudaStream_t stream,
     int gpu,
-    bool stream_ordered_device_buffer);
+    bool stream_ordered_device_allocation);
 
 void free_compressed_buffer_safe(CompressedBuffer& buf);
 

@@ -36,27 +36,13 @@ std::size_t low_level_chunk_count_for_bytes(std::size_t bytes, std::size_t chunk
 }
 
 std::size_t low_level_packed_header_bytes(std::size_t num_subchunks) {
-  return sizeof(std::uint32_t) + num_subchunks * sizeof(std::uint32_t);
-}
-
-std::size_t low_level_intermediate_chunk_bound_bytes(
-    const CodecOptions& opts,
-    std::size_t uncompressed_bytes) {
-  if (uncompressed_bytes == 0) {
-    return 0;
-  }
-  const std::size_t chunk_size = std::max<std::size_t>(1, opts.chunk_size);
-  std::size_t total = 0;
-  std::size_t offset = 0;
-  while (offset < uncompressed_bytes) {
-    const std::size_t chunk_bytes = std::min(chunk_size, uncompressed_bytes - offset);
-    total = checked_size_add(
-        total,
-        low_level_compress_output_bound(opts, chunk_bytes),
-        "LOW_LEVEL intermediate chunk bound bytes");
-    offset += chunk_bytes;
-  }
-  return total;
+  return checked_size_add(
+      sizeof(std::uint32_t),
+      checked_size_mul(
+          num_subchunks,
+          sizeof(std::uint32_t),
+          "LOW_LEVEL packed header size table bytes"),
+      "LOW_LEVEL packed header bytes");
 }
 
 std::size_t low_level_intermediate_chunk_slab_bound_bytes(
@@ -81,10 +67,9 @@ std::size_t low_level_intermediate_chunk_slab_bound_bytes(
   return total;
 }
 
-std::size_t low_level_pack_workspace_bound_bytes(
-    std::size_t tensor_count,
-    std::size_t subchunk_count) {
-  if (tensor_count == 0 || subchunk_count == 0) {
+std::size_t low_level_pack_tensor_workspace_bound_bytes(
+    std::size_t tensor_count) {
+  if (tensor_count == 0) {
     return 0;
   }
   std::size_t total = 0;
@@ -98,13 +83,19 @@ std::size_t low_level_pack_workspace_bound_bytes(
   total = checked_size_add(
       total,
       checked_size_mul(
-          checked_size_add(
-              tensor_count,
-              1,
-              "LOW_LEVEL pack segment count"),
+          tensor_count,
           sizeof(std::size_t),
           "LOW_LEVEL pack segment begin bytes"),
       "LOW_LEVEL pack workspace bytes");
+  return total;
+}
+
+std::size_t low_level_pack_subchunk_workspace_bound_bytes(
+    std::size_t subchunk_count) {
+  if (subchunk_count == 0) {
+    return 0;
+  }
+  std::size_t total = 0;
   total = checked_size_add(
       total,
       checked_size_mul(
@@ -123,6 +114,18 @@ std::size_t low_level_pack_workspace_bound_bytes(
           "LOW_LEVEL pack CUB temp estimate bytes"),
       "LOW_LEVEL pack workspace bytes");
   return total;
+}
+
+std::size_t low_level_pack_workspace_bound_bytes(
+    std::size_t tensor_count,
+    std::size_t subchunk_count) {
+  if (tensor_count == 0 || subchunk_count == 0) {
+    return 0;
+  }
+  return checked_size_add(
+      low_level_pack_tensor_workspace_bound_bytes(tensor_count),
+      low_level_pack_subchunk_workspace_bound_bytes(subchunk_count),
+      "LOW_LEVEL pack workspace bytes");
 }
 
 std::size_t low_level_packed_tensor_bound_bytes(

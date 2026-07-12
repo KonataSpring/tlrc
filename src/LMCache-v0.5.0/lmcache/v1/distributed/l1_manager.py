@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 """
 Managing objects and memory for L1 cache
 """
@@ -223,7 +223,7 @@ class L1Manager:
             register_gauge(
                 "lmcache.l1_manager",
                 "lmcache_mp.l1_usage_ratio",
-                "L1 used/total ratio (0.0â€“1.0)",
+                "L1 used/total ratio (0.0–1.0)",
                 lambda: _l1_usage_ratio_or_zero(L1Manager._gauge_target),
             )
 
@@ -742,7 +742,7 @@ class L1Manager:
             logger.warning(
                 "L1Manager: force-clearing all %d objects "
                 "(including locked ones). This may corrupt in-flight "
-                "store/prefetch operations â€” use with caution.",
+                "store/prefetch operations — use with caution.",
                 len(self._objects),
             )
             all_keys = list(self._objects.keys())
@@ -817,11 +817,6 @@ class L1Manager:
         if key in self._unpublished_writes:
             return False
         return not entry.read_lock.is_locked() and not entry.write_lock.is_locked()
-
-    def get_object_physical_size(self, key: ObjectKey) -> int:
-        """Best-effort physical byte size for byte-aware eviction planning."""
-        entry = self._objects.get(key)
-        return 0 if entry is None else entry.memory_obj.get_physical_size()
 
     def _notify_l1_keys_reserved_write(self, keys: list[ObjectKey]) -> None:
         if not keys:
@@ -900,25 +895,29 @@ class L1Manager:
         request. Publishing unpublished writes one-by-one can make LRU evict
         early prefix chunks first and collapse prefix hits to zero.
         """
-        ready_keys: list[ObjectKey] = []
-        seen: set[ObjectKey] = set()
-        for key in keys:
-            if key in seen:
-                continue
-            seen.add(key)
+        ready_keys = list(dict.fromkeys(keys))
+        if not ready_keys:
+            return []
+
+        # Validate the complete prefix before changing any object state. A
+        # partial publication would make the caller report success for a
+        # prefix whose tail is still invisible and would also distort the LRU
+        # insertion order.
+        ready_entries: list[L1ObjectState] = []
+        for key in ready_keys:
             entry = self._objects.get(key)
             if (
                 key not in self._unpublished_writes
                 or entry is None
+                or not entry.write_lock.is_locked()
                 or entry.read_lock.is_locked()
             ):
-                continue
-            if entry.write_lock.is_locked():
-                entry.write_lock.unlock()
+                return []
+            ready_entries.append(entry)
+
+        for key, entry in zip(ready_keys, ready_entries, strict=True):
+            entry.write_lock.unlock()
             self._unpublished_writes.remove(key)
-            ready_keys.append(key)
-        if not ready_keys:
-            return []
         if include_reserved:
             self._notify_l1_keys_reserved_write(ready_keys)
         self._notify_l1_keys_write_finished(ready_keys)
@@ -946,6 +945,34 @@ class L1Manager:
         return discarded_keys
 
     @l1_mgr_synchronized
+    def discard_new_write_reservations(
+        self, keys: list[ObjectKey]
+    ) -> list[ObjectKey]:
+        """Discard failed ``mode='new'`` writes without publishing them.
+
+        Unlike ``finish_write`` followed by ``delete``, this operation emits
+        no write-finished notification. It is therefore safe for L2 prefetch
+        targets that were never filled or validated.
+        """
+        discarded_keys: list[ObjectKey] = []
+        need_to_free: list[MemoryObj] = []
+        for key in dict.fromkeys(keys):
+            entry = self._objects.get(key)
+            if (
+                entry is None
+                or not entry.write_lock.is_locked()
+                or entry.read_lock.is_locked()
+                or key in self._unpublished_writes
+            ):
+                continue
+            del self._objects[key]
+            need_to_free.append(entry.memory_obj)
+            discarded_keys.append(key)
+        if need_to_free:
+            self._memory_manager.free(need_to_free)
+        return discarded_keys
+
+    @l1_mgr_synchronized
     def replace_write_locked_object(
         self,
         key: ObjectKey,
@@ -962,15 +989,16 @@ class L1Manager:
             or entry.read_lock.is_locked()
         ):
             return False
-        entry.memory_obj = replacement_obj
         if free_expected_storage:
-            try:
-                self._memory_manager.free([expected_storage_obj])
-            except Exception:
-                logger.exception(
-                    "Failed to release capacity-sized L2 prefetch buffer for %s",
+            free_result = self._memory_manager.free([expected_storage_obj])
+            if free_result != L1Error.SUCCESS:
+                logger.error(
+                    "Failed to release capacity-sized L2 prefetch buffer for %s: %s",
                     key,
+                    free_result,
                 )
+                return False
+        entry.memory_obj = replacement_obj
         return True
 
     def get_memory_usage(self) -> tuple[int, int]:
@@ -1020,9 +1048,6 @@ class L1Manager:
             "write_locked_count": write_locked,
             "read_locked_count": read_locked,
             "temporary_count": temporary,
-            "unpublished_write_count": len(
-                self._unpublished_writes
-            ),
             "pending_unpublished_write_count": len(
                 self._unpublished_writes
             ),

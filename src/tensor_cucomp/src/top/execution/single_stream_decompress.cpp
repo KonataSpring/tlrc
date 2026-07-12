@@ -5,11 +5,13 @@
 #include "nvcomp_codec/low_level/batched_state.h"
 #include "common/common_internal.h"
 #include "common/cuda_utils.h"
+#include "top/execution/batch_arena.h"
 #include "top/execution/multi_stream.h"
 #include "top/package/staging_internal.h"
 #include "top/tensor_view_internal.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -145,7 +147,9 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_single_stre
   }
 
   auto run_batch_merge =
-      [&](std::size_t batch_index, std::vector<common::DeviceBufferOwner>& batch_exp_final) {
+      [&](std::size_t batch_index,
+          common::DeviceBufferOwner& batch_exp_arena,
+          const BatchArenaLayout& batch_exp_layout) {
         const auto& batch = batches[batch_index];
         if (collect_metrics) {
           common::check_cuda(
@@ -154,14 +158,14 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_single_stre
         }
         std::vector<MergeTensorDescriptor> merge_batch;
         merge_batch.reserve(batch.end - batch.begin);
-        for (std::size_t local = 0; local < batch_exp_final.size(); ++local) {
+        for (std::size_t local = 0; local < batch_exp_layout.offsets.size(); ++local) {
           const std::size_t i = batch.begin + local;
           const auto& desc = *plan.tasks[i].package_desc;
           auto& task = plan.tasks[i];
           const uint8_t* d_sm_src = common::add_byte_offset(sm_payload_base, desc.sm_payload_offset);
           if (task.info.layout.numel() != 0) {
             merge_batch.push_back(MergeTensorDescriptor{
-                static_cast<const uint8_t*>(batch_exp_final[local].ptr),
+                batch_arena_ptr(batch_exp_arena, batch_exp_layout, local),
                 d_sm_src,
                 task.packed_output_base,
                 task.info.precision,
@@ -212,13 +216,27 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_single_stre
             }
           }
         }
-        batch_exp_final.clear();
+        // Queue one stream-ordered release after every merge that reads this
+        // batch arena. The tensor views above never own their slices.
+        batch_exp_arena = common::DeviceBufferOwner{};
       };
 
   for (std::size_t batch_index = 0; batch_index < batches.size(); ++batch_index) {
     const auto& batch = batches[batch_index];
-    std::vector<common::DeviceBufferOwner> batch_exp_final;
-    batch_exp_final.reserve(batch.end - batch.begin);
+    std::vector<std::size_t> batch_exp_sizes;
+    batch_exp_sizes.reserve(batch.end - batch.begin);
+    for (std::size_t i = batch.begin; i < batch.end; ++i) {
+      batch_exp_sizes.push_back(plan.tasks[i].package_desc->exp_logical_bytes);
+    }
+    const BatchArenaLayout batch_exp_layout = build_batch_arena_layout(
+        batch_exp_sizes,
+        alignof(std::max_align_t),
+        "single-stream restore arena bytes");
+    common::DeviceBufferOwner batch_exp_arena = allocate_batch_arena(
+        batch_exp_layout,
+        req.split_merge_opts.gpu,
+        stream,
+        reuse_workspace);
 
     std::vector<nvcomp_codec::BatchedOutputBufferView> batch_outputs;
     batch_outputs.reserve(batch.end - batch.begin);
@@ -235,18 +253,9 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_single_stre
 
     for (std::size_t i = batch.begin; i < batch.end; ++i) {
       const auto& desc = *plan.tasks[i].package_desc;
-      if (reuse_workspace) {
-        batch_exp_final.emplace_back(
-            desc.exp_logical_bytes,
-            req.split_merge_opts.gpu,
-            stream,
-            true);
-      } else {
-        batch_exp_final.emplace_back(desc.exp_logical_bytes, stream, true);
-      }
-
+      const std::size_t local = i - batch.begin;
       batch_outputs.push_back(nvcomp_codec::BatchedOutputBufferView{
-          static_cast<uint8_t*>(batch_exp_final.back().ptr),
+          batch_arena_ptr(batch_exp_arena, batch_exp_layout, local),
           desc.exp_logical_bytes});
 
       batch_compressed.device_chunks.push_back(DeviceBuffer{
@@ -325,7 +334,7 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_single_stre
       }
     }
 
-    run_batch_merge(batch_index, batch_exp_final);
+    run_batch_merge(batch_index, batch_exp_arena, batch_exp_layout);
   }
 
   common::check_cuda(cudaStreamSynchronize(stream), "direct SINGLE_STREAM final merge sync failed");

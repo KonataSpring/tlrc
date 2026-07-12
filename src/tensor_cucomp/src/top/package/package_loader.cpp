@@ -488,6 +488,28 @@ CompressionPackageMeta read_container_meta(
     double& meta_read_ms,
     std::size_t& meta_bytes,
     bool collect_io_metrics) {
+  if (header.meta_offset != kPackageContainerHeaderBytes) {
+    common::throw_invalid(
+        "package container metadata must begin immediately after the header");
+  }
+  const std::size_t expected_exp_offset = common::checked_add(
+      header.meta_offset,
+      header.meta_bytes,
+      "package container canonical EXP offset");
+  const std::size_t expected_sm_offset = common::checked_add(
+      expected_exp_offset,
+      header.exp_bytes,
+      "package container canonical SM offset");
+  const std::size_t expected_file_bytes = common::checked_add(
+      expected_sm_offset,
+      header.sm_bytes,
+      "package container canonical file bytes");
+  if (header.exp_offset != expected_exp_offset ||
+      header.sm_offset != expected_sm_offset ||
+      file_bytes != expected_file_bytes) {
+    common::throw_invalid(
+        "package container sections must be contiguous, ordered, and cover the file exactly");
+  }
   validate_container_range(
       header.meta_offset,
       header.meta_bytes,

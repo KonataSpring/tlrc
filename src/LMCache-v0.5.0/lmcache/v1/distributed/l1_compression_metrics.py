@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any
 import threading
 
+
 class TensorCuCompMetrics:
     """Thread-safe cumulative counters for LMCache tensor_cucomp mode."""
 
@@ -18,6 +19,7 @@ class TensorCuCompMetrics:
             "store_existing_key_count": 0,
             "store_failure_count": 0,
             "store_raw_bytes_total": 0,
+            "store_success_raw_bytes_total": 0,
             "store_blob_bytes_total": 0,
             "store_total_ms_sum": 0.0,
             "store_split_compress_api_ms_sum": 0.0,
@@ -79,14 +81,21 @@ class TensorCuCompMetrics:
         self._last_retrieve_error_type = ""
         self._last_retrieve_error_message = ""
 
-    def _add(self, updates: dict[str, int | float]) -> None:
+    def _update(
+        self,
+        updates: dict[str, int | float],
+        *,
+        maxima: dict[str, int | float] | None = None,
+        last_error: tuple[str, str] | None = None,
+    ) -> None:
         with self._lock:
             for key, value in updates.items():
                 self._values[key] = self._values.get(key, 0) + value
-
-    def _max(self, key: str, value: float) -> None:
-        with self._lock:
-            self._values[key] = max(float(self._values.get(key, 0.0)), value)
+            for key, value in (maxima or {}).items():
+                self._values[key] = max(self._values.get(key, 0), value)
+            if last_error is not None:
+                self._last_retrieve_error_type = last_error[0]
+                self._last_retrieve_error_message = last_error[1]
 
     def record_store(
         self,
@@ -103,6 +112,7 @@ class TensorCuCompMetrics:
         updates: dict[str, int | float] = {
             "store_attempt_count": 1,
             "store_raw_bytes_total": raw_bytes,
+            "store_success_raw_bytes_total": raw_bytes if success else 0,
             "store_blob_bytes_total": blob_bytes if success else 0,
             "store_total_ms_sum": total_ms,
             "store_split_compress_api_ms_sum": compress_ms,
@@ -115,8 +125,7 @@ class TensorCuCompMetrics:
             updates["store_existing_key_count"] = 1
         else:
             updates["store_failure_count"] = 1
-        self._add(updates)
-        self._max("store_max_total_ms", total_ms)
+        self._update(updates, maxima={"store_max_total_ms": total_ms})
 
     def record_store_gather(
         self,
@@ -127,7 +136,7 @@ class TensorCuCompMetrics:
     ) -> None:
         if batch_size <= 0:
             return
-        self._add(
+        self._update(
             {
                 "store_gather_batch_count": 1,
                 "store_gather_chunk_count": int(batch_size),
@@ -139,7 +148,7 @@ class TensorCuCompMetrics:
     def record_store_report(self, stats: dict[str, int | float] | None) -> None:
         if not stats:
             return
-        self._add(
+        self._update(
             {
                 "store_report_count": 1,
                 "store_report_split_ms_sum": float(stats.get("split_ms", 0.0)),
@@ -166,21 +175,21 @@ class TensorCuCompMetrics:
                 "store_report_total_actual_scratch_allocation_count": int(
                     stats.get("total_actual_scratch_allocation_count", 0)
                 ),
-            }
-        )
-        self._max(
-            "store_report_max_estimated_batch_bytes",
-            float(stats.get("max_estimated_batch_bytes", 0)),
-        )
-        self._max(
-            "store_report_max_actual_scratch_peak_bytes",
-            float(stats.get("max_actual_scratch_peak_bytes", 0)),
+            },
+            maxima={
+                "store_report_max_estimated_batch_bytes": int(
+                    stats.get("max_estimated_batch_bytes", 0)
+                ),
+                "store_report_max_actual_scratch_peak_bytes": int(
+                    stats.get("max_actual_scratch_peak_bytes", 0)
+                ),
+            },
         )
 
     def record_retrieve_report(self, stats: dict[str, int | float] | None) -> None:
         if not stats:
             return
-        self._add(
+        self._update(
             {
                 "retrieve_report_count": 1,
                 "retrieve_report_codec_decompress_ms_sum": float(
@@ -201,19 +210,19 @@ class TensorCuCompMetrics:
                 "retrieve_report_total_actual_scratch_allocation_count": int(
                     stats.get("total_actual_scratch_allocation_count", 0)
                 ),
-            }
-        )
-        self._max(
-            "retrieve_report_max_estimated_batch_bytes",
-            float(stats.get("max_estimated_batch_bytes", 0)),
-        )
-        self._max(
-            "retrieve_report_max_actual_scratch_peak_bytes",
-            float(stats.get("max_actual_scratch_peak_bytes", 0)),
+            },
+            maxima={
+                "retrieve_report_max_estimated_batch_bytes": int(
+                    stats.get("max_estimated_batch_bytes", 0)
+                ),
+                "retrieve_report_max_actual_scratch_peak_bytes": int(
+                    stats.get("max_actual_scratch_peak_bytes", 0)
+                ),
+            },
         )
 
     def record_retrieve_raw_fallback(self, *, raw_bytes: int) -> None:
-        self._add(
+        self._update(
             {
                 "retrieve_raw_fallback_count": 1,
                 "retrieve_raw_fallback_bytes_total": raw_bytes,
@@ -239,14 +248,19 @@ class TensorCuCompMetrics:
             "retrieve_compressed_total_ms_sum": total_ms,
             "retrieve_decompress_merge_api_ms_sum": decompress_ms,
         }
+        last_error: tuple[str, str] | None = None
         if not success:
             reason = _classify_retrieve_error(error)
             updates[f"retrieve_error_{reason}_count"] = 1
-            with self._lock:
-                self._last_retrieve_error_type = type(error).__name__ if error else ""
-                self._last_retrieve_error_message = _short_error_message(error)
-        self._add(updates)
-        self._max("retrieve_compressed_max_total_ms", total_ms)
+            last_error = (
+                type(error).__name__ if error else "",
+                _short_error_message(error),
+            )
+        self._update(
+            updates,
+            maxima={"retrieve_compressed_max_total_ms": total_ms},
+            last_error=last_error,
+        )
 
     def record_prefetch_compact(
         self,
@@ -257,7 +271,7 @@ class TensorCuCompMetrics:
         blob_bytes: int,
         copy_ms: float,
     ) -> None:
-        self._add(
+        self._update(
             {
                 "prefetch_compact_attempt_count": 1,
                 "prefetch_compact_success_count": 1 if success else 0,
@@ -277,7 +291,7 @@ class TensorCuCompMetrics:
         store_blob = int(values.get("store_blob_bytes_total", 0))
         retrieve_blob = int(values.get("retrieve_compressed_blob_bytes_total", 0))
         values["store_compression_ratio"] = (
-            float(values.get("store_raw_bytes_total", 0)) / store_blob
+            float(values.get("store_success_raw_bytes_total", 0)) / store_blob
             if store_blob > 0
             else 0.0
         )

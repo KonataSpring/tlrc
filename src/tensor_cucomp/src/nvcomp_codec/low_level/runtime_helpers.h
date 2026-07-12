@@ -19,8 +19,13 @@ inline double low_level_host_elapsed_ms(
   return std::chrono::duration<double, std::milli>(stop - start).count();
 }
 
-inline void check_low_level_statuses(const std::vector<nvcompStatus_t>& statuses) {
-  for (std::size_t i = 0; i < statuses.size(); ++i) {
+inline void check_low_level_statuses(
+    const nvcompStatus_t* statuses,
+    std::size_t count) {
+  if (count != 0 && statuses == nullptr) {
+    throw_runtime("LOW_LEVEL status buffer is null");
+  }
+  for (std::size_t i = 0; i < count; ++i) {
     if (statuses[i] != nvcompSuccess) {
       throw_runtime(
           "LOW_LEVEL reported nvCOMP status " +

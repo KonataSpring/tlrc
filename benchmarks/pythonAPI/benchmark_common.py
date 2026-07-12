@@ -524,6 +524,9 @@ def batch_planner_batch_report_to_dict(batch: Any) -> dict[str, Any]:
         "estimated_pack_phase_bytes": int(
             getattr(batch, "estimated_pack_phase_bytes", 0)
         ),
+        "estimated_compact_phase_bytes": int(
+            getattr(batch, "estimated_compact_phase_bytes", 0)
+        ),
         "estimated_split_phase_bytes": int(batch.estimated_split_phase_bytes),
         "estimated_codec_phase_bytes": int(batch.estimated_codec_phase_bytes),
         "estimated_bound_source": str(batch.estimated_bound_source),

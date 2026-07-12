@@ -1,4 +1,5 @@
 #include "tensor_split_merge_codec.h"
+#include "common/common_internal.h"
 
 #include <algorithm>
 #include <cctype>
@@ -298,12 +299,13 @@ void append_tiles_for_desc(
     std::uint32_t tensor_index,
     int64_t numel,
     int64_t tile_elements) {
-  for (int64_t start = 0; start < numel; start += tile_elements) {
+  for (int64_t start = 0; start < numel;) {
     DeviceTileDescriptor tile{};
     tile.tensor_index = tensor_index;
     tile.start = start;
     tile.count = std::min(tile_elements, numel - start);
     group.tiles.push_back(tile);
+    start += tile.count;
   }
 }
 
@@ -326,9 +328,12 @@ std::size_t max_desc_bytes(
     const TiledHostGroup<DescT>& b,
     const TiledHostGroup<DescT>& c,
     const TiledHostGroup<DescT>& d) {
-  return std::max(
-      std::max(a.descs.size(), b.descs.size()),
-      std::max(c.descs.size(), d.descs.size())) * sizeof(DescT);
+  return common::checked_mul(
+      std::max(
+          std::max(a.descs.size(), b.descs.size()),
+          std::max(c.descs.size(), d.descs.size())),
+      sizeof(DescT),
+      "batched split/merge descriptor bytes");
 }
 
 template <typename DescT>
@@ -337,9 +342,12 @@ std::size_t max_tile_bytes(
     const TiledHostGroup<DescT>& b,
     const TiledHostGroup<DescT>& c,
     const TiledHostGroup<DescT>& d) {
-  return std::max(
-      std::max(a.tiles.size(), b.tiles.size()),
-      std::max(c.tiles.size(), d.tiles.size())) * sizeof(DeviceTileDescriptor);
+  return common::checked_mul(
+      std::max(
+          std::max(a.tiles.size(), b.tiles.size()),
+          std::max(c.tiles.size(), d.tiles.size())),
+      sizeof(DeviceTileDescriptor),
+      "batched split/merge tile bytes");
 }
 
 template <typename DescT>
@@ -353,8 +361,14 @@ void upload_tiled_group_and_launch(
   if (group.tiles.size() > static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())) {
     throw std::runtime_error("batched split/merge tile count exceeds CUDA grid.x range");
   }
-  const std::size_t desc_bytes = group.descs.size() * sizeof(DescT);
-  const std::size_t tile_bytes = group.tiles.size() * sizeof(DeviceTileDescriptor);
+  const std::size_t desc_bytes = common::checked_mul(
+      group.descs.size(),
+      sizeof(DescT),
+      "batched split/merge descriptor upload bytes");
+  const std::size_t tile_bytes = common::checked_mul(
+      group.tiles.size(),
+      sizeof(DeviceTileDescriptor),
+      "batched split/merge tile upload bytes");
   check_cuda(
       cudaMemcpyAsync(
           d_descs,
@@ -523,11 +537,12 @@ void split_tensors_cuda_batched(
   TiledHostGroup<DeviceSplitTensorDescriptor> bf16;
   TiledHostGroup<DeviceSplitTensorDescriptor> bf16_contig;
   for (const auto& t : tensors) {
+    const int64_t numel = static_cast<int64_t>(t.layout.numel());
+    static_cast<void>(t.layout.required_storage_elems());
+    if (numel == 0) continue;
     if (!t.d_input || !t.d_exp || !t.d_sm) {
       throw std::runtime_error("split_tensors_cuda_batched: null pointer");
     }
-    const int64_t numel = static_cast<int64_t>(t.layout.numel());
-    if (numel == 0) continue;
     DeviceSplitTensorDescriptor d{};
     d.input = t.d_input;
     d.exp = t.d_exp;
@@ -592,11 +607,12 @@ void merge_tensors_cuda_batched(
   TiledHostGroup<DeviceMergeTensorDescriptor> bf16;
   TiledHostGroup<DeviceMergeTensorDescriptor> bf16_contig;
   for (const auto& t : tensors) {
+    const int64_t numel = static_cast<int64_t>(t.layout.numel());
+    static_cast<void>(t.layout.required_storage_elems());
+    if (numel == 0) continue;
     if (!t.d_exp || !t.d_sm || !t.d_output) {
       throw std::runtime_error("merge_tensors_cuda_batched: null pointer");
     }
-    const int64_t numel = static_cast<int64_t>(t.layout.numel());
-    if (numel == 0) continue;
     DeviceMergeTensorDescriptor d{};
     d.exp = t.d_exp;
     d.sm = t.d_sm;

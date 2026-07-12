@@ -12,6 +12,7 @@ struct CodecDeviceBufferOwner {
   DeviceBuffer buf{};
   cudaStream_t stream = nullptr;
   bool async_alloc = false;
+  int device = -1;
 
   CodecDeviceBufferOwner() = default;
   CodecDeviceBufferOwner(std::size_t bytes, cudaStream_t alloc_stream, bool use_async_alloc);
@@ -22,7 +23,6 @@ struct CodecDeviceBufferOwner {
   CodecDeviceBufferOwner& operator=(CodecDeviceBufferOwner&& o) noexcept;
 
   void reset() noexcept;
-  DeviceBuffer release() noexcept;
 };
 
 struct PinnedSizeBuffer {

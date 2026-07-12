@@ -58,16 +58,16 @@ std::string codec_runtime_info_to_json(const CodecRuntimeInfo& info) {
 CodecRuntimeInfo make_codec_runtime_info_for_serial(
     const CodecOptions& opts,
     BatchedCodecBackend requested_backend) {
-  const bool uses_low_level_batched_api =
+  const bool uses_low_level_backend =
       requested_backend == BatchedCodecBackend::LOW_LEVEL;
   CodecRuntimeInfo info = make_default_codec_runtime_info(
       opts,
-      uses_low_level_batched_api ? CodecExecutionKind::BATCHED
-                                 : CodecExecutionKind::SINGLE_BUFFER,
+      uses_low_level_backend ? CodecExecutionKind::BATCHED
+                             : CodecExecutionKind::SINGLE_BUFFER,
       requested_backend);
   info.effective_batched_backend = requested_backend;
-  info.used_batched_codec = uses_low_level_batched_api ? 1 : 0;
-  info.note = uses_low_level_batched_api
+  info.used_batched_codec = uses_low_level_backend ? 1 : 0;
+  info.note = uses_low_level_backend
       ? "sequential path uses nvCOMP low-level batched API one tensor at a time"
       : "sequential path uses nvCOMP high-level single-buffer codec primitives";
   return info;

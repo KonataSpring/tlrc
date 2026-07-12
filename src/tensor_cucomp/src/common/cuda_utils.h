@@ -45,6 +45,50 @@ class ScopedDevice {
   bool active_;
 };
 
+// Destructor-safe counterpart used by resource owners. If CUDA can no longer
+// select the allocation device, ready() is false and callers must skip the
+// device operation rather than freeing through an unrelated current context.
+class ScopedDeviceNoThrow {
+ public:
+  explicit ScopedDeviceNoThrow(int target_device) noexcept {
+    if (target_device < 0) {
+      ready_ = true;
+      return;
+    }
+    if (cudaGetDevice(&restore_device_) != cudaSuccess) {
+      cudaGetLastError();
+      return;
+    }
+    if (restore_device_ == target_device) {
+      ready_ = true;
+      return;
+    }
+    if (cudaSetDevice(target_device) == cudaSuccess) {
+      ready_ = true;
+      restore_on_exit_ = true;
+    } else {
+      cudaGetLastError();
+    }
+  }
+
+  ~ScopedDeviceNoThrow() {
+    if (restore_on_exit_ &&
+        cudaSetDevice(restore_device_) != cudaSuccess) {
+      cudaGetLastError();
+    }
+  }
+
+  ScopedDeviceNoThrow(const ScopedDeviceNoThrow&) = delete;
+  ScopedDeviceNoThrow& operator=(const ScopedDeviceNoThrow&) = delete;
+
+  bool ready() const noexcept { return ready_; }
+
+ private:
+  int restore_device_ = -1;
+  bool ready_ = false;
+  bool restore_on_exit_ = false;
+};
+
 struct ScopedEventPair {
   cudaEvent_t start{};
   cudaEvent_t stop{};
@@ -155,6 +199,29 @@ struct DeviceBufferOwner {
   DeviceBufferOwner(std::size_t nbytes, int alloc_device, bool use_workspace_pool)
       : DeviceBufferOwner(nbytes, alloc_device, nullptr, use_workspace_pool) {}
 
+  // Allocate in stream order while retaining a stream-independent release
+  // contract. The caller must complete all uses before this owner is
+  // destroyed; top-level package paths satisfy that with their terminal
+  // synchronization. CUDA explicitly permits cudaFree for cudaMallocAsync
+  // allocations once all accesses have completed.
+  static DeviceBufferOwner make_long_lived_stream_allocation(
+      std::size_t nbytes,
+      cudaStream_t alloc_stream) {
+    DeviceBufferOwner out;
+    out.bytes = nbytes;
+    if (nbytes > 0) {
+      check_cuda(
+          cudaGetDevice(&out.device),
+          "cudaGetDevice failed before long-lived device allocation");
+      check_cuda(
+          cudaMallocAsync(&out.ptr, nbytes, alloc_stream),
+          "cudaMallocAsync failed for long-lived device allocation");
+    }
+    // Keep async_alloc=false: reset() uses cudaFree and therefore does not
+    // retain alloc_stream past the public package return boundary.
+    return out;
+  }
+
   ~DeviceBufferOwner() {
     reset();
   }
@@ -202,28 +269,14 @@ struct DeviceBufferOwner {
 
   void reset() noexcept {
     if (ptr) {
-      int restore_device = -1;
-      bool switched = false;
-      if (device >= 0 && cudaGetDevice(&restore_device) == cudaSuccess) {
-        if (restore_device != device && cudaSetDevice(device) == cudaSuccess) {
-          switched = true;
-        } else if (restore_device != device) {
-          cudaGetLastError();
-          restore_device = -1;
-        }
-      } else if (device >= 0) {
-        cudaGetLastError();
-      }
       if (pooled_alloc) {
         DeviceBuffer buf{ptr, bytes};
         release_workspace_reuse_buffer(buf, device, stream);
       } else {
-        DeviceBuffer buf{ptr, bytes};
-        free_raw_device_buffer_noexcept(buf, stream, async_alloc);
-      }
-      if (switched) {
-        if (cudaSetDevice(restore_device) != cudaSuccess) {
-          cudaGetLastError();
+        ScopedDeviceNoThrow scoped_device(device);
+        if (scoped_device.ready()) {
+          DeviceBuffer buf{ptr, bytes};
+          free_raw_device_buffer_noexcept(buf, stream, async_alloc);
         }
       }
     }
@@ -363,6 +416,30 @@ class WorkerStreamExceptionSyncGuard {
 
  private:
   WorkerStreams& workers_;
+  bool active_ = true;
+};
+
+// Keeps host-side objects referenced by asynchronous work alive during
+// exception unwinding. Normal paths dismiss the guard after their explicit
+// terminal synchronization; exceptional paths drain the stream before later
+// locals (for example nvCOMP configuration objects) are destroyed.
+class StreamExceptionSyncGuard {
+ public:
+  explicit StreamExceptionSyncGuard(cudaStream_t stream) : stream_(stream) {}
+
+  ~StreamExceptionSyncGuard() {
+    if (active_ && cudaStreamSynchronize(stream_) != cudaSuccess) {
+      cudaGetLastError();
+    }
+  }
+
+  StreamExceptionSyncGuard(const StreamExceptionSyncGuard&) = delete;
+  StreamExceptionSyncGuard& operator=(const StreamExceptionSyncGuard&) = delete;
+
+  void dismiss() { active_ = false; }
+
+ private:
+  cudaStream_t stream_ = nullptr;
   bool active_ = true;
 };
 

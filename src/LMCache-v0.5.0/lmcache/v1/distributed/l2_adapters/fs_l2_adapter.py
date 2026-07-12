@@ -669,71 +669,95 @@ class FSL2Adapter(L2AdapterInterface):
         task_id: L2TaskId,
     ) -> None:
         bitmap = Bitmap(len(keys))
-        for i, key in enumerate(keys):
+        if len(keys) != len(objects):
+            logger.error(
+                "FSL2Adapter load task %s has %d keys but %d objects",
+                task_id,
+                len(keys),
+                len(objects),
+            )
+            with self._lock:
+                self._completed_load_tasks[task_id] = bitmap
+            self._load_efd.notify()
+            return
+
+        for i, (key, obj) in enumerate(zip(keys, objects, strict=True)):
             file_path = self._key_to_path(key)
             try:
-                dst_buf = objects[i].byte_array
-                expected = len(dst_buf)
-                num_read: Optional[int] = None
+                dst_buf = obj.byte_array
+                capacity = len(dst_buf)
+                variable_size = obj.variable_size_load_allowed
+                if variable_size:
+                    # Only compressed-at-rest objects need an exact file-size
+                    # probe. Fixed-size objects retain the original LMCache
+                    # read path and its single I/O operation.
+                    file_size = int((await aiofiles.os.stat(file_path)).st_size)
+                    if file_size <= 0 or file_size > capacity:
+                        logger.warning(
+                            "Invalid object size for %s: file has %d bytes, "
+                            "destination capacity is %d",
+                            file_path.name,
+                            file_size,
+                            capacity,
+                        )
+                        continue
+                    if not isinstance(dst_buf, memoryview):
+                        dst_buf = memoryview(dst_buf)
+                    dst_buf = dst_buf[:file_size]
+                    expected = file_size
+                else:
+                    expected = capacity
+                num_read: Optional[int]
+                read_mode = "standard"
 
                 # O_DIRECT path (sync, via executor)
                 if self._use_odirect:
+                    read_mode = "O_DIRECT"
                     num_read = await self._loop.run_in_executor(
                         None,
                         self._read_with_odirect,
                         file_path,
                         dst_buf,
                     )
-                    if num_read != expected:
-                        logger.warning(
-                            "Incomplete O_DIRECT read for %s: expected %d, got %d",
-                            file_path.name,
-                            expected,
-                            num_read or 0,
-                        )
-                    else:
-                        bitmap.set(i)
-                        logger.debug(
-                            "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
-                            file_path.name,
-                            num_read,
-                        )
+                else:
+                    # Standard async path with optional read-ahead.
+                    async with aiofiles.open(file_path, "rb") as f:
+                        if self._read_ahead_size is None:
+                            num_read = await _async_readinto_full(f, dst_buf)
+                        else:
+                            # Trigger readahead with a small initial read.
+                            ra = min(self._read_ahead_size, expected)
+                            n_head = await _async_readinto_full(f, dst_buf[:ra])
+                            if n_head == ra and ra < expected:
+                                n_tail = await _async_readinto_full(f, dst_buf[ra:])
+                                num_read = n_head + n_tail
+                            else:
+                                num_read = n_head
+
+                if num_read != expected:
+                    logger.warning(
+                        "Incomplete %s read for %s: expected %d, got %d",
+                        read_mode,
+                        file_path.name,
+                        expected,
+                        num_read or 0,
+                    )
                     continue
 
-                # Standard async path with optional
-                # read-ahead
-                expected = len(dst_buf)
-                async with aiofiles.open(file_path, "rb") as f:
-                    if self._read_ahead_size is None:
-                        num_read = await _async_readinto_full(f, dst_buf)
-                    else:
-                        if not isinstance(dst_buf, memoryview):
-                            dst_buf = memoryview(dst_buf)
-                        # Trigger readahead with a
-                        # small initial read
-                        ra = self._read_ahead_size
-                        n_head = await _async_readinto_full(f, dst_buf[:ra])
-                        if n_head == ra:
-                            n_tail = await _async_readinto_full(f, dst_buf[ra:])
-                            num_read = n_head + n_tail
-                        else:
-                            num_read = n_head
-
-                    if num_read != expected:
-                        logger.warning(
-                            "Incomplete read for %s: expected %d, got %d",
-                            file_path.name,
-                            expected,
-                            num_read,
+                if variable_size:
+                    obj.set_used_size(num_read)
+                    if obj.get_size() != num_read:
+                        raise RuntimeError(
+                            "variable-size destination did not retain its "
+                            f"loaded size: expected {num_read}, got {obj.get_size()}"
                         )
-                        continue
-
-                    bitmap.set(i)
-                    logger.debug(
-                        "FSL2Adapter loaded key %s (%d bytes)",
-                        file_path.name,
-                        num_read,
-                    )
+                bitmap.set(i)
+                logger.debug(
+                    "FSL2Adapter loaded key %s (%d bytes, %s)",
+                    file_path.name,
+                    num_read,
+                    read_mode,
+                )
             except FileNotFoundError:
                 continue
             except Exception:

@@ -1,9 +1,11 @@
 #include "common/workspace_pool.h"
+#include "common/common_internal.h"
 #include "nvcomp_codec/common/batched_cleanup.h"
 #include "nvcomp_codec/common/batched_error.h"
 #include "nvcomp_codec/common/batched_options.h"
 #include "nvcomp_codec/common/batched_validation.h"
 #include "nvcomp_codec/batched/pending_internal.h"
+#include "nvcomp_codec/high_level/batch_output_compaction.h"
 #include "nvcomp_codec/high_level/session.h"
 #include "nvcomp_codec/low_level/batched_state.h"
 
@@ -208,6 +210,7 @@ PendingBatchedCompression launch_compress_device_buffers_batched_high_level(
       cudaGetDevice(&impl->device),
       "cudaGetDevice failed for batched compression");
   impl->manager = high_level_session->manager();
+  impl->high_level_session = high_level_session;
   impl->release_manager_scratch_on_finalize = false;
   if (const auto& tracker = high_level_session->scratch_tracker()) {
     tracker->reset_interval();
@@ -216,6 +219,8 @@ PendingBatchedCompression launch_compress_device_buffers_batched_high_level(
   }
   impl->nonzero_indices.reserve(inputs.size());
   impl->reusable_outputs = (opts.workspace_reuse != 0);
+  impl->high_level_aggregate_outputs =
+      (opts.aggregate_compressed_outputs != 0);
 
   std::vector<std::size_t> input_sizes;
   input_sizes.reserve(inputs.size());
@@ -242,14 +247,15 @@ PendingBatchedCompression launch_compress_device_buffers_batched_high_level(
   std::vector<uint8_t*>* host_comp_ptrs = &impl->host_comp_ptrs;
   if (high_level_session->reuse_staging()) {
     high_level_session->begin_staging();
-    impl->high_level_session = high_level_session;
     impl->high_level_session_staging_active = true;
     host_uncomp_ptrs = &high_level_session->host_input_ptrs();
     host_comp_ptrs = &high_level_session->host_output_ptrs();
   }
   host_uncomp_ptrs->reserve(impl->nonzero_indices.size());
   host_comp_ptrs->reserve(impl->nonzero_indices.size());
-  impl->owned_outputs.reserve(impl->nonzero_indices.size());
+  if (!impl->high_level_aggregate_outputs) {
+    impl->owned_outputs.reserve(impl->nonzero_indices.size());
+  }
 
   impl->high_level_configs = impl->manager->configure_compression(input_sizes);
   if (impl->high_level_configs.size() != impl->nonzero_indices.size()) {
@@ -257,36 +263,71 @@ PendingBatchedCompression launch_compress_device_buffers_batched_high_level(
         "HIGH_LEVEL configure_compression returned unexpected batch size");
   }
 
-  for (std::size_t local = 0; local < impl->nonzero_indices.size(); ++local) {
-    const std::size_t i = impl->nonzero_indices[local];
-    host_uncomp_ptrs->push_back(inputs[i].ptr);
-    DeviceBuffer out_buf;
-    if (opts.workspace_reuse) {
-      out_buf = common::acquire_workspace_reuse_buffer(
-          impl->device,
-          impl->high_level_configs[local].max_compressed_buffer_size,
-          stream);
-    } else {
-      out_buf.bytes = impl->high_level_configs[local].max_compressed_buffer_size;
-      nvcomp_codec::check_cuda(
-          cudaMalloc(&out_buf.ptr, out_buf.bytes),
-          "cudaMalloc failed for HIGH_LEVEL batched output");
+  if (impl->high_level_aggregate_outputs) {
+    std::vector<std::size_t> bound_sizes(inputs.size(), 0);
+    for (std::size_t local = 0; local < impl->nonzero_indices.size(); ++local) {
+      bound_sizes[impl->nonzero_indices[local]] =
+          impl->high_level_configs[local].max_compressed_buffer_size;
     }
-    host_comp_ptrs->push_back(static_cast<uint8_t*>(out_buf.ptr));
-    impl->owned_outputs.push_back(out_buf);
+    const auto bound_layout =
+        nvcomp_codec::high_level::build_high_level_batch_output_layout(
+            bound_sizes);
+    impl->high_level_bound_output_offsets = bound_layout.offsets;
+    if (opts.workspace_reuse) {
+      auto& arena =
+          high_level_session->ensure_bound_output_arena(bound_layout.bytes);
+      impl->high_level_bound_output_arena_view = arena.buffer();
+      impl->high_level_bound_output_arena_session_owned = true;
+    } else {
+      impl->high_level_bound_output_arena =
+          common::DeviceBufferOwner(bound_layout.bytes, stream, true);
+      impl->high_level_bound_output_arena_view =
+          impl->high_level_bound_output_arena.buffer();
+    }
+    auto* bound_base = static_cast<std::uint8_t*>(
+        impl->high_level_bound_output_arena_view.ptr);
+    for (std::size_t local = 0; local < impl->nonzero_indices.size(); ++local) {
+      const std::size_t i = impl->nonzero_indices[local];
+      host_uncomp_ptrs->push_back(inputs[i].ptr);
+      host_comp_ptrs->push_back(
+          bound_base + impl->high_level_bound_output_offsets[i]);
+    }
+  } else {
+    for (std::size_t local = 0; local < impl->nonzero_indices.size(); ++local) {
+      const std::size_t i = impl->nonzero_indices[local];
+      host_uncomp_ptrs->push_back(inputs[i].ptr);
+      DeviceBuffer out_buf;
+      if (opts.workspace_reuse) {
+        out_buf = common::acquire_workspace_reuse_buffer(
+            impl->device,
+            impl->high_level_configs[local].max_compressed_buffer_size,
+            stream);
+      } else {
+        out_buf.bytes = impl->high_level_configs[local].max_compressed_buffer_size;
+        nvcomp_codec::check_cuda(
+            cudaMalloc(&out_buf.ptr, out_buf.bytes),
+            "cudaMalloc failed for HIGH_LEVEL batched output");
+      }
+      host_comp_ptrs->push_back(static_cast<uint8_t*>(out_buf.ptr));
+      impl->owned_outputs.push_back(out_buf);
+    }
   }
 
   std::size_t* d_comp_sizes_ptr = nullptr;
+  const std::size_t comp_size_table_bytes = common::checked_mul(
+      impl->nonzero_indices.size(),
+      sizeof(std::size_t),
+      "HIGH_LEVEL compressed-size table bytes");
   if (high_level_session->reuse_staging()) {
     auto& d_comp_sizes = high_level_session->ensure_device_size_buffer(
-        impl->nonzero_indices.size() * sizeof(std::size_t));
+        comp_size_table_bytes);
     auto& h_comp_sizes =
         high_level_session->ensure_pinned_size_buffer(impl->nonzero_indices.size());
     d_comp_sizes_ptr = static_cast<std::size_t*>(d_comp_sizes.buf.ptr);
     impl->high_level_h_comp_sizes_ptr = h_comp_sizes.ptr;
   } else {
     impl->d_comp_sizes = nvcomp_codec::CodecDeviceBufferOwner(
-        impl->nonzero_indices.size() * sizeof(std::size_t),
+        comp_size_table_bytes,
         stream,
         true);
     impl->h_comp_sizes =
@@ -300,13 +341,14 @@ PendingBatchedCompression launch_compress_device_buffers_batched_high_level(
       host_comp_ptrs->data(),
       impl->high_level_configs,
       d_comp_sizes_ptr);
+  high_level_session->note_stream_work_queued();
 
   if (!impl->nonzero_indices.empty()) {
     nvcomp_codec::check_cuda(
         cudaMemcpyAsync(
             impl->high_level_h_comp_sizes_ptr,
             d_comp_sizes_ptr,
-            impl->nonzero_indices.size() * sizeof(std::size_t),
+            comp_size_table_bytes,
             cudaMemcpyDeviceToHost,
             stream),
         "cudaMemcpyAsync failed for HIGH_LEVEL compressed sizes");
@@ -357,6 +399,7 @@ BatchedCodecResult merge_compress_retry_results(
     cudaStream_t stream) {
   const std::size_t merged_count =
       left.compressed.device_chunks.size() + right.compressed.device_chunks.size();
+  const std::size_t left_count = left.compressed.device_chunks.size();
   if (merged_count != expected_count ||
       left.compressed.device_chunks.size() != left.compressed.compressed_bytes.size() ||
       right.compressed.device_chunks.size() != right.compressed.compressed_bytes.size() ||
@@ -380,6 +423,15 @@ BatchedCodecResult merge_compress_retry_results(
   if (has_low_level_metadata) {
     out.compressed.low_level_subchunk_compressed_sizes.reserve(expected_count);
   }
+  out.compressed.owned_device_allocations.reserve(
+      left.compressed.owned_device_allocations.size() +
+      right.compressed.owned_device_allocations.size());
+
+  for (auto& allocation : left.compressed.owned_device_allocations) {
+    out.compressed.owned_device_allocations.push_back(allocation);
+    allocation.buffer = DeviceBuffer{};
+  }
+  left.compressed.owned_device_allocations.clear();
 
   for (auto& chunk : left.compressed.device_chunks) {
     out.compressed.device_chunks.push_back(chunk);
@@ -402,6 +454,15 @@ BatchedCodecResult merge_compress_retry_results(
   left.compressed.device_chunks.clear();
   left.compressed.compressed_bytes.clear();
   left.compressed.low_level_subchunk_compressed_sizes.clear();
+
+  for (auto& allocation : right.compressed.owned_device_allocations) {
+    BatchedOwnedDeviceAllocation shifted = allocation;
+    shifted.tensor_begin += left_count;
+    shifted.tensor_end += left_count;
+    out.compressed.owned_device_allocations.push_back(shifted);
+    allocation.buffer = DeviceBuffer{};
+  }
+  right.compressed.owned_device_allocations.clear();
 
   for (auto& chunk : right.compressed.device_chunks) {
     out.compressed.device_chunks.push_back(chunk);
@@ -427,6 +488,9 @@ BatchedCodecResult merge_compress_retry_results(
   out.scratch = combine_scratch_stats(left.scratch, right.scratch);
   out.finalize_sync_ms = left.finalize_sync_ms + right.finalize_sync_ms;
 
+  nvcomp_codec::validate_batched_compression_result(
+      out.compressed,
+      expected_count);
   cleanup.dismiss();
   return out;
 }
@@ -448,6 +512,10 @@ BatchedCodecResult compress_device_buffers_batched_retry_impl(
         stream,
         high_level_session,
         low_level_session);
+    BatchedCompressedBufferCleanupGuard cleanup(result.compressed, stream);
+    nvcomp_codec::validate_batched_compression_result(
+        result.compressed,
+        inputs.size());
     record_retry_leaf(
         retry_stats,
         base,
@@ -455,6 +523,7 @@ BatchedCodecResult compress_device_buffers_batched_retry_impl(
         depth,
         from_oom_retry,
         result.scratch);
+    cleanup.dismiss();
     return result;
   } catch (const std::exception& e) {
     if (!nvcomp_codec::is_probable_cuda_oom_exception(e) ||
@@ -563,6 +632,9 @@ BatchedCodecResult finalize_compress_device_buffers_batched(
   pending.impl.reset();
 
   if (impl->completed_sync) {
+    nvcomp_codec::validate_batched_compression_result(
+        impl->completed_result.compressed,
+        impl->result_count);
     impl->finalized = true;
     return std::move(impl->completed_result);
   }
@@ -581,6 +653,9 @@ BatchedCodecResult finalize_compress_device_buffers_batched(
         cudaStreamSynchronize(stream),
         "HIGH_LEVEL batched compression sync failed");
     finalize_sync_ms += host_elapsed_ms(sync_start, std::chrono::steady_clock::now());
+  }
+  if (impl->high_level_session != nullptr) {
+    impl->high_level_session->note_stream_synchronized();
   }
   nvcomp_codec::check_high_level_compress_statuses(impl->high_level_configs);
   ScratchStats scratch{};
@@ -602,6 +677,130 @@ BatchedCodecResult finalize_compress_device_buffers_batched(
   out.compressed.device_chunks.resize(impl->result_count);
   out.compressed.compressed_bytes.assign(impl->result_count, 0);
   BatchedCompressedBufferCleanupGuard out_cleanup(out.compressed, stream);
+
+  if (impl->high_level_aggregate_outputs) {
+    out.compressed.owned_device_allocations.reserve(1);
+    if (impl->high_level_bound_output_offsets.size() != impl->result_count ||
+        impl->high_level_bound_output_arena_view.ptr == nullptr) {
+      nvcomp_codec::throw_runtime(
+          "internal error: HIGH_LEVEL aggregate output arena is incomplete");
+    }
+
+    std::vector<const std::uint8_t*> sources(impl->result_count, nullptr);
+    auto* bound_base = static_cast<const std::uint8_t*>(
+        impl->high_level_bound_output_arena_view.ptr);
+    for (std::size_t local = 0; local < impl->nonzero_indices.size(); ++local) {
+      const std::size_t idx = impl->nonzero_indices[local];
+      const std::size_t actual_bytes =
+          impl->high_level_h_comp_sizes_ptr[local];
+      if (actual_bytes >
+          impl->high_level_configs[local].max_compressed_buffer_size) {
+        nvcomp_codec::throw_runtime(
+            "HIGH_LEVEL compressed output exceeds configured bound");
+      }
+      out.compressed.compressed_bytes[idx] = actual_bytes;
+      if (actual_bytes != 0) {
+        sources[idx] =
+            bound_base + impl->high_level_bound_output_offsets[idx];
+      }
+    }
+
+    const auto compact_layout =
+        nvcomp_codec::high_level::build_high_level_batch_output_layout(
+            out.compressed.compressed_bytes);
+    DeviceBuffer compact_slab;
+    if (impl->reusable_outputs) {
+      compact_slab = common::acquire_workspace_reuse_buffer(
+          impl->device,
+          compact_layout.bytes,
+          stream);
+    } else if (compact_layout.bytes != 0) {
+      compact_slab.bytes = compact_layout.bytes;
+      nvcomp_codec::check_cuda(
+          cudaMalloc(&compact_slab.ptr, compact_slab.bytes),
+          "cudaMalloc failed for exact HIGH_LEVEL compact batch output");
+    }
+    DeviceBufferCleanupGuard compact_cleanup(
+        compact_slab,
+        impl->reusable_outputs,
+        impl->device,
+        stream);
+    if (impl->reusable_outputs && compact_slab.ptr != nullptr) {
+      common::register_workspace_reuse_buffer(compact_slab, impl->device);
+    }
+    if (compact_layout.has_holes && compact_slab.ptr != nullptr) {
+      nvcomp_codec::check_cuda(
+          cudaMemsetAsync(
+              compact_slab.ptr,
+              0,
+              compact_layout.bytes,
+              stream),
+          "cudaMemsetAsync failed for HIGH_LEVEL compact batch output");
+    }
+
+    nvcomp_codec::high_level::HighLevelBatchCompactionWorkspace*
+        reusable_compaction_workspace = nullptr;
+    if (impl->reusable_outputs && impl->high_level_session != nullptr) {
+      reusable_compaction_workspace =
+          &impl->high_level_session->batch_compaction_workspace();
+    }
+    const auto compaction_start = std::chrono::steady_clock::now();
+    nvcomp_codec::high_level::compact_high_level_batch_outputs_async(
+        sources,
+        out.compressed.compressed_bytes,
+        compact_layout,
+        static_cast<std::uint8_t*>(compact_slab.ptr),
+        reusable_compaction_workspace,
+        stream);
+    if (impl->high_level_session != nullptr &&
+        reusable_compaction_workspace != nullptr) {
+      impl->high_level_session->note_stream_work_queued();
+    }
+    if (reusable_compaction_workspace == nullptr) {
+      out.finalize_sync_ms += host_elapsed_ms(
+          compaction_start,
+          std::chrono::steady_clock::now());
+    }
+
+    auto* compact_base = static_cast<std::uint8_t*>(compact_slab.ptr);
+    if (compact_slab.ptr != nullptr) {
+      out.compressed.owned_device_allocations.push_back(
+          BatchedOwnedDeviceAllocation{
+              compact_slab,
+              0,
+              impl->result_count});
+      compact_slab = DeviceBuffer{};
+      compact_cleanup.dismiss();
+    }
+    for (std::size_t i = 0; i < impl->result_count; ++i) {
+      if (out.compressed.compressed_bytes[i] == 0) {
+        continue;
+      }
+      out.compressed.device_chunks[i] = DeviceBuffer{
+          compact_base + compact_layout.offsets[i],
+          out.compressed.compressed_bytes[i]};
+    }
+
+    // The compaction kernel is ordered after compression and before this
+    // stream-ordered release. Only the exact compact slab escapes.
+    if (!impl->high_level_bound_output_arena_session_owned) {
+      impl->high_level_bound_output_arena = common::DeviceBufferOwner{};
+    }
+    impl->high_level_bound_output_arena_view = DeviceBuffer{};
+    impl->high_level_bound_output_offsets.clear();
+    nvcomp_codec::validate_batched_compression_result(
+        out.compressed,
+        impl->result_count);
+    impl->finalized = true;
+    if (impl->high_level_session_staging_active &&
+        impl->high_level_session != nullptr) {
+      impl->high_level_session->end_staging();
+      impl->high_level_session_staging_active = false;
+    }
+    out_cleanup.dismiss();
+    return out;
+  }
+
   std::vector<std::size_t> pending_shrink_sources;
   for (std::size_t local = 0; local < impl->nonzero_indices.size(); ++local) {
     const std::size_t idx = impl->nonzero_indices[local];
@@ -682,6 +881,9 @@ BatchedCodecResult finalize_compress_device_buffers_batched(
     }
   }
 
+  nvcomp_codec::validate_batched_compression_result(
+      out.compressed,
+      impl->result_count);
   impl->finalized = true;
   if (impl->high_level_session_staging_active && impl->high_level_session != nullptr) {
     impl->high_level_session->end_staging();
@@ -689,17 +891,6 @@ BatchedCodecResult finalize_compress_device_buffers_batched(
   }
   out_cleanup.dismiss();
   return out;
-}
-
-BatchedCodecResult compress_device_buffers_batched(
-    const std::vector<BatchedInputBufferView>& inputs,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream) {
-  return compress_device_buffers_batched_with_oom_retry(
-      inputs,
-      opts,
-      stream,
-      nullptr);
 }
 
 BatchedCodecResult compress_device_buffers_batched_with_oom_retry(
@@ -766,16 +957,6 @@ BatchedCodecResult finalize_compress_device_buffers_batched(
       pending,
       stream,
       stream_already_synchronized);
-}
-
-BatchedCodecResult compress_device_buffers_batched(
-    const std::vector<BatchedInputBufferView>& inputs,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream) {
-  return batched::compress_device_buffers_batched(
-      inputs,
-      opts,
-      stream);
 }
 
 BatchedCodecResult compress_device_buffers_batched_with_oom_retry(

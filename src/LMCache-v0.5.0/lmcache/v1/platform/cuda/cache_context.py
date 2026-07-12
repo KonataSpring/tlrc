@@ -438,6 +438,13 @@ class GPUCacheContext(BaseCacheContext):
         """
         Deregister this context's GDS staging buffer (reverse of __init__).
         """
+        if self._store_compress_staging_buffer is not None:
+            # The dedicated buffer is consumed only on this context stream.
+            # Drain it at the teardown boundary before returning the backing
+            # PyTorch allocation to the caching allocator.
+            self.cuda_stream_.synchronize()
+            self._store_compress_staging_buffer = None
+            self._store_compress_staging_chunks = 0
         with torch_dev.stream(self.cuda_stream_):
             get_gds_context().deregister_gpu_buffer(self._temp_buffer.buffer)
 

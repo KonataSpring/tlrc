@@ -6,8 +6,7 @@ import csv
 import gc
 import json
 import math
-import multiprocessing as mp
-import socket
+import mmap
 import statistics
 import struct
 import sys
@@ -83,10 +82,24 @@ CONFIG_DTYPE_TO_NAME = {
     "bf16": "bf16",
 }
 
-TIER_CHOICES = ("l1_gpu", "l2_cpu", "l3_remote_cpu", "l4_ssd")
+TIER_CHOICES = ("l1_gpu", "l2_cpu", "l4_ssd")
 PACKAGE_LOADER_CHOICES = ("cpp_device", "cpp_device_pageable", "cpp_mmap")
-REMOTE_MAGIC = b"TCCPREM1"
-REMOTE_HEADER = struct.Struct("!8sQQQ")
+REPRESENTATION_CHOICES = ("raw", "tensor_cucomp")
+RAW_CONTAINER_MAGIC = b"TCCRAW01"
+RAW_CONTAINER_HEADER = struct.Struct("!8sQQ")
+
+RAW_DTYPE_BY_NAME = {
+    "bool": torch.bool,
+    "uint8": torch.uint8,
+    "int8": torch.int8,
+    "int16": torch.int16,
+    "int32": torch.int32,
+    "int64": torch.int64,
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+    "float32": torch.float32,
+    "float64": torch.float64,
+}
 
 
 @dataclass
@@ -112,6 +125,28 @@ class GeneratedKvcacheSample:
     dtype: str
 
 
+@dataclass(frozen=True)
+class RawTensorDescriptor:
+    name: str
+    dtype_name: str
+    shape: tuple[int, ...]
+    offset: int
+    nbytes: int
+
+
+@dataclass(frozen=True)
+class RawContainerLayout:
+    metadata: bytes
+    descriptors: tuple[RawTensorDescriptor, ...]
+    payload_bytes: int
+
+
+@dataclass
+class RawRestoredEntry:
+    name: str
+    tensor: torch.Tensor
+
+
 @dataclass
 class KvcacheFlowRun:
     dataset_source: str
@@ -119,6 +154,8 @@ class KvcacheFlowRun:
     dataset_config: str
     dataset_split: str
     model_name: str
+    representation: str
+    logical_level: str
     tier: str
     package_loader: str
     algorithm: str
@@ -139,13 +176,17 @@ class KvcacheFlowRun:
     tensor_count: int
     dtype: str
     raw_bytes: int
+    stored_payload_bytes: int
+    target_layout: str
     codec_chunk_size: int
     package_exp_bytes: int
     package_sm_bytes: int
     package_total_bytes: int
     compression_ratio_vs_raw: float | None
+    offline_encode_ms: float | None
+    tier_publish_ms: float | None
     store_total_ms: float
-    compress_api_ms: float
+    compress_api_ms: float | None
     # Library attribution timings are reported only when generate_report=1.
     compress_call_ms: float | None
     compress_post_sync_ms: float | None
@@ -155,26 +196,25 @@ class KvcacheFlowRun:
     package_write_exp_ms: float | None
     package_write_sm_ms: float | None
     package_write_meta_ms: float | None
-    remote_payload_build_ms: float | None
-    remote_payload_bytes: int | None
-    remote_recv_ms: float | None
-    remote_rebuild_ms: float | None
+    raw_container_meta_bytes: int | None
+    raw_container_load_ms: float | None
+    raw_restore_copy_ms: float | None
     package_load_wall_ms: float | None
     loader_meta_read_ms: float | None
     loader_payload_read_ms: float | None
     loader_host_to_device_ms: float | None
     loader_total_wall_ms: float | None
-    decompress_merge_api_ms: float
+    decompress_merge_api_ms: float | None
     # Library attribution timings are reported only when generate_report=1.
     decompress_merge_call_ms: float | None
     decompress_merge_post_sync_ms: float | None
     decompress_merge_report_gap_ms: float | None
+    online_restore_total_ms: float
     fetch_ready_ms: float
     library_split_ms: float | None
     library_compress_ms: float | None
-    library_compress_cpu_overhead_ms: float | None
-    library_compress_device_ms: float | None
-    library_compress_pack_ms: float | None
+    library_compress_package_assembly_ms: float | None
+    library_compress_codec_finalize_sync_ms: float | None
     library_compress_total_ms: float | None
     library_compress_validation_ms: float | None
     library_compress_python_marshal_ms: float | None
@@ -193,6 +233,32 @@ class KvcacheFlowRun:
     library_decompress_write_ms: float | None
     library_output_alloc_ms: float | None
     library_plan_ms: float | None
+    compress_planner_resolved_byte_budget: int | None
+    compress_planner_planned_batch_count: int | None
+    compress_planner_executed_batch_count: int | None
+    compress_planner_max_estimated_batch_bytes: int | None
+    compress_planner_max_estimated_split_phase_bytes: int | None
+    compress_planner_max_estimated_codec_phase_bytes: int | None
+    compress_planner_max_actual_scratch_peak_bytes: int | None
+    compress_planner_total_actual_scratch_allocated_bytes: int | None
+    compress_planner_total_actual_scratch_allocation_count: int | None
+    compress_planner_oom_retry_count: int | None
+    compress_planner_oom_retry_split_count: int | None
+    compress_planner_split_merge_oom_retry_count: int | None
+    compress_planner_split_merge_oom_retry_split_count: int | None
+    decompress_planner_resolved_byte_budget: int | None
+    decompress_planner_planned_batch_count: int | None
+    decompress_planner_executed_batch_count: int | None
+    decompress_planner_max_estimated_batch_bytes: int | None
+    decompress_planner_max_estimated_split_phase_bytes: int | None
+    decompress_planner_max_estimated_codec_phase_bytes: int | None
+    decompress_planner_max_actual_scratch_peak_bytes: int | None
+    decompress_planner_total_actual_scratch_allocated_bytes: int | None
+    decompress_planner_total_actual_scratch_allocation_count: int | None
+    decompress_planner_oom_retry_count: int | None
+    decompress_planner_oom_retry_split_count: int | None
+    decompress_planner_split_merge_oom_retry_count: int | None
+    decompress_planner_split_merge_oom_retry_split_count: int | None
     effective_store_gbs: float | None
     effective_fetch_gbs: float | None
     verify_passed: int
@@ -266,6 +332,223 @@ def package_bytes(package: Any) -> tuple[int, int, int]:
     exp_bytes = bytes_for_tensor(package.exp_payload)
     sm_bytes = bytes_for_tensor(package.sm_payload)
     return exp_bytes, sm_bytes, exp_bytes + sm_bytes
+
+
+def logical_level_for_representation(representation: str, tier: str) -> str:
+    if representation == "raw" and tier == "l1_gpu":
+        return "l0_gpu"
+    return tier
+
+
+def raw_dtype_name(dtype: torch.dtype) -> str:
+    name = str(dtype).removeprefix("torch.")
+    if name not in RAW_DTYPE_BY_NAME:
+        raise TypeError(f"Raw container does not support dtype {dtype}")
+    return name
+
+
+def raw_dtype_from_name(name: str) -> torch.dtype:
+    try:
+        return RAW_DTYPE_BY_NAME[str(name)]
+    except KeyError as exc:
+        raise TypeError(f"Raw container has unsupported dtype {name!r}") from exc
+
+
+def raw_tensor_byte_view(tensor: torch.Tensor) -> memoryview:
+    byte_tensor = tensor.detach().cpu().contiguous().view(torch.uint8).reshape(-1)
+    return memoryview(byte_tensor.numpy()).cast("B")
+
+
+def build_raw_container_layout(tensors: Mapping[str, torch.Tensor]) -> RawContainerLayout:
+    descriptors: list[RawTensorDescriptor] = []
+    offset = 0
+    for name, tensor in tensors.items():
+        nbytes = bytes_for_tensor(tensor)
+        descriptors.append(
+            RawTensorDescriptor(
+                name=str(name),
+                dtype_name=raw_dtype_name(tensor.dtype),
+                shape=tuple(int(value) for value in tensor.shape),
+                offset=offset,
+                nbytes=nbytes,
+            )
+        )
+        offset += nbytes
+    metadata = json.dumps(
+        {
+            "version": 1,
+            "tensors": [
+                {
+                    "name": descriptor.name,
+                    "dtype": descriptor.dtype_name,
+                    "shape": list(descriptor.shape),
+                    "offset": descriptor.offset,
+                    "nbytes": descriptor.nbytes,
+                }
+                for descriptor in descriptors
+            ],
+        },
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return RawContainerLayout(
+        metadata=metadata,
+        descriptors=tuple(descriptors),
+        payload_bytes=offset,
+    )
+
+
+def write_raw_container_to_file(
+    tensors: Mapping[str, torch.Tensor],
+    layout: RawContainerLayout,
+    path: Path,
+) -> dict[str, Any]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    with path.open("wb") as handle:
+        handle.write(
+            RAW_CONTAINER_HEADER.pack(
+                RAW_CONTAINER_MAGIC,
+                len(layout.metadata),
+                layout.payload_bytes,
+            )
+        )
+        handle.write(layout.metadata)
+        for descriptor in layout.descriptors:
+            source = raw_tensor_byte_view(tensors[descriptor.name])
+            if len(source) != descriptor.nbytes:
+                raise ValueError(f"Raw tensor byte size changed for {descriptor.name}")
+            handle.write(source)
+    return {
+        "path": path,
+        "total_wall_ms": (time.perf_counter() - t0) * 1000.0,
+        "meta_bytes": len(layout.metadata),
+        "file_bytes": path.stat().st_size,
+    }
+
+
+def parse_raw_container_view(
+    container_view: memoryview,
+) -> tuple[RawContainerLayout, memoryview]:
+    if len(container_view) < RAW_CONTAINER_HEADER.size:
+        raise ValueError("raw container is shorter than its header")
+    magic, meta_len, payload_len = RAW_CONTAINER_HEADER.unpack(
+        container_view[: RAW_CONTAINER_HEADER.size]
+    )
+    if magic != RAW_CONTAINER_MAGIC:
+        raise ValueError("raw container has invalid magic")
+    metadata_start = RAW_CONTAINER_HEADER.size
+    payload_start = metadata_start + int(meta_len)
+    payload_end = payload_start + int(payload_len)
+    if payload_end != len(container_view):
+        raise ValueError("raw container length does not match its header")
+    try:
+        metadata_payload = json.loads(container_view[metadata_start:payload_start].tobytes())
+        metadata_tensors = metadata_payload["tensors"]
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError("raw container metadata is invalid") from exc
+
+    descriptors: list[RawTensorDescriptor] = []
+    seen_names: set[str] = set()
+    next_offset = 0
+    for item in metadata_tensors:
+        try:
+            descriptor = RawTensorDescriptor(
+                name=str(item["name"]),
+                dtype_name=str(item["dtype"]),
+                shape=tuple(int(value) for value in item["shape"]),
+                offset=int(item["offset"]),
+                nbytes=int(item["nbytes"]),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("raw container tensor descriptor is invalid") from exc
+        dtype = raw_dtype_from_name(descriptor.dtype_name)
+        expected_nbytes = math.prod(descriptor.shape) * int(torch.empty((), dtype=dtype).element_size())
+        if (
+            descriptor.offset < 0
+            or descriptor.nbytes < 0
+            or descriptor.offset + descriptor.nbytes > int(payload_len)
+            or descriptor.nbytes != expected_nbytes
+            or descriptor.name in seen_names
+            or descriptor.offset != next_offset
+        ):
+            raise ValueError(f"raw container descriptor is out of bounds for {descriptor.name}")
+        descriptors.append(descriptor)
+        seen_names.add(descriptor.name)
+        next_offset += descriptor.nbytes
+    if next_offset != int(payload_len):
+        raise ValueError("raw container payload has an uncovered or trailing range")
+    layout = RawContainerLayout(
+        metadata=container_view[metadata_start:payload_start].tobytes(),
+        descriptors=tuple(descriptors),
+        payload_bytes=int(payload_len),
+    )
+    return layout, container_view[payload_start:payload_end]
+
+
+def raw_tensors_from_container_view(
+    layout: RawContainerLayout,
+    payload_view: memoryview,
+) -> OrderedDict[str, torch.Tensor]:
+    tensors: OrderedDict[str, torch.Tensor] = OrderedDict()
+    for descriptor in layout.descriptors:
+        dtype = raw_dtype_from_name(descriptor.dtype_name)
+        segment = payload_view[descriptor.offset : descriptor.offset + descriptor.nbytes]
+        tensor = tensor_from_payload_view(segment, dtype)
+        expected_numel = math.prod(descriptor.shape)
+        if int(tensor.numel()) != expected_numel:
+            raise ValueError(f"raw container element count mismatch for {descriptor.name}")
+        tensors[descriptor.name] = tensor.reshape(descriptor.shape)
+    return tensors
+
+
+def restore_raw_tensors_to_gpu(
+    tensors: Mapping[str, torch.Tensor],
+    device: torch.device,
+    outputs: Sequence[Any],
+) -> tuple[list[RawRestoredEntry], float]:
+    targets = {str(entry.name): entry.tensor for entry in outputs}
+    t0 = time.perf_counter()
+    entries: list[RawRestoredEntry] = []
+    for name, source in tensors.items():
+        target = targets.get(str(name))
+        if target is None:
+            raise KeyError(f"Raw restore output missing tensor: {name}")
+        target.copy_(source, non_blocking=True)
+        entries.append(RawRestoredEntry(name=str(name), tensor=target))
+    missing = sorted(set(targets) - {entry.name for entry in entries})
+    if missing:
+        raise AssertionError(f"Raw restore omitted preallocated outputs: {', '.join(missing)}")
+    torch.cuda.synchronize(device)
+    return entries, (time.perf_counter() - t0) * 1000.0
+
+
+def restore_raw_container_from_mmap(
+    path: Path,
+    device: torch.device,
+    outputs: Sequence[Any],
+) -> tuple[list[RawRestoredEntry], RawContainerLayout, float, float]:
+    load_t0 = time.perf_counter()
+    with path.open("rb") as handle:
+        # Private copy-on-write mapping gives torch.frombuffer a writable view without
+        # changing the on-disk raw artifact or introducing a user-visible copy.
+        mapped = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_COPY)
+        container_view = memoryview(mapped)
+        payload_view: memoryview | None = None
+        source_tensors: OrderedDict[str, torch.Tensor] | None = None
+        try:
+            layout, payload_view = parse_raw_container_view(container_view)
+            source_tensors = raw_tensors_from_container_view(layout, payload_view)
+            load_ms = (time.perf_counter() - load_t0) * 1000.0
+            entries, copy_ms = restore_raw_tensors_to_gpu(source_tensors, device, outputs)
+        finally:
+            source_tensors = None
+            if payload_view is not None:
+                payload_view.release()
+            container_view.release()
+            gc.collect()
+            mapped.close()
+    return entries, layout, load_ms, copy_ms
 
 
 def bytes_per_second_to_gbs(num_bytes: int, elapsed_ms: float | None) -> float | None:
@@ -663,9 +946,8 @@ def clean_cuda(device: torch.device | None = None) -> None:
             torch.cuda.synchronize(device)
 
 
-def result_dir_for_model(model_name: str, chunk_tokens: int, run_id: str | None) -> Path:
-    base = layout.kvcache_result_dir(SCRIPT_DIR, model_name) / f"kvchunk{int(chunk_tokens)}"
-    return layout.apply_run_id(base, run_id)
+def result_dir_for_model(model_name: str, chunk_tokens: int) -> Path:
+    return layout.kvcache_result_dir(SCRIPT_DIR, model_name) / f"kvchunk{int(chunk_tokens)}"
 
 
 def move_tensors_to_gpu(
@@ -674,6 +956,18 @@ def move_tensors_to_gpu(
 ) -> OrderedDict[str, torch.Tensor]:
     return OrderedDict(
         (name, tensor.to(device=device, non_blocking=True)) for name, tensor in tensors.items()
+    )
+
+
+def make_preallocated_kv_outputs(
+    tensors: Mapping[str, torch.Tensor],
+    device: torch.device,
+) -> list[Any]:
+    """Allocate one fresh, source-layout-equivalent KV target per tensor outside timing."""
+    return ready.make_preallocated_outputs(
+        tensors,
+        layer_names_for_kvcache(tensors),
+        device,
     )
 
 
@@ -687,138 +981,16 @@ def verify_entries(
         name = str(entry.name)
         expected = refs[name]
         got = entry.tensor.detach().cpu()
-        if got.dtype != expected.dtype or tuple(got.shape) != tuple(expected.shape):
+        if (
+            got.dtype != expected.dtype
+            or tuple(got.shape) != tuple(expected.shape)
+            or tuple(got.stride()) != tuple(expected.stride())
+            or int(got.storage_offset()) != int(expected.storage_offset())
+        ):
             raise AssertionError(f"metadata mismatch for restored tensor {name}")
         if not torch.equal(got, expected):
             raise AssertionError(f"value mismatch for restored tensor {name}")
     return 1
-
-
-def package_to_remote_bytes(package: Any) -> tuple[bytes, int, int, int]:
-    exp = memoryview(package.exp_payload.detach().cpu().contiguous().numpy()).cast("B").tobytes()
-    sm = memoryview(package.sm_payload.detach().cpu().contiguous().numpy()).cast("B").tobytes()
-    meta = tensor_cucomp.serialize_compression_package_meta_binary(package.meta)
-    payload = REMOTE_HEADER.pack(REMOTE_MAGIC, len(meta), len(exp), len(sm)) + meta + exp + sm
-    return payload, len(exp), len(sm), len(meta)
-
-
-def tensor_from_payload_view(payload_view: memoryview, dtype: torch.dtype) -> torch.Tensor:
-    if len(payload_view) == 0:
-        return torch.empty((0,), dtype=dtype)
-    try:
-        return torch.frombuffer(payload_view, dtype=dtype)
-    except (RuntimeError, TypeError):
-        byte_tensor = torch.frombuffer(payload_view, dtype=torch.uint8)
-        return byte_tensor.view(dtype)
-
-
-def rebuild_package_from_remote_payload(payload: bytes | bytearray) -> tuple[Any, int, int, int, float]:
-    t0 = time.perf_counter()
-    if len(payload) < REMOTE_HEADER.size:
-        raise ValueError("remote compressed payload is shorter than package header")
-    payload_view = memoryview(payload)
-    magic, meta_len, exp_len, sm_len = REMOTE_HEADER.unpack(payload_view[: REMOTE_HEADER.size])
-    if magic != REMOTE_MAGIC:
-        raise ValueError("remote compressed payload has invalid magic")
-    start = REMOTE_HEADER.size
-    meta_end = start + int(meta_len)
-    exp_end = meta_end + int(exp_len)
-    sm_end = exp_end + int(sm_len)
-    if sm_end != len(payload):
-        raise ValueError("remote compressed payload length does not match header")
-    meta = tensor_cucomp.deserialize_compression_package_meta_binary(
-        payload_view[start:meta_end].tobytes()
-    )
-    exp = tensor_from_payload_view(payload_view[meta_end:exp_end], torch.uint8)
-    sm = tensor_from_payload_view(payload_view[exp_end:sm_end], torch.uint8)
-    package = tensor_cucomp.CompressionPackage()
-    package.exp_payload = exp
-    package.sm_payload = sm
-    package.meta = meta
-    return package, int(exp_len), int(sm_len), int(meta_len), (time.perf_counter() - t0) * 1000.0
-
-
-def recv_exact(sock: socket.socket, num_bytes: int, chunk_bytes: int) -> bytearray:
-    payload = bytearray(int(num_bytes))
-    view = memoryview(payload)
-    offset = 0
-    while offset < num_bytes:
-        got = sock.recv_into(view[offset : offset + min(int(chunk_bytes), int(num_bytes) - offset)])
-        if got == 0:
-            raise ConnectionError(f"socket closed with {int(num_bytes) - offset} bytes remaining")
-        offset += int(got)
-    return payload
-
-
-def recv_payload(host: str, port: int, *, recv_chunk_bytes: int) -> tuple[bytearray, float]:
-    t0 = time.perf_counter()
-    with socket.create_connection((host, int(port))) as sock:
-        header = recv_exact(sock, 8, recv_chunk_bytes)
-        total = struct.unpack("!Q", header)[0]
-        payload = recv_exact(sock, total, recv_chunk_bytes)
-    return payload, (time.perf_counter() - t0) * 1000.0
-
-
-def send_all(
-    sock: socket.socket,
-    payload: bytes,
-    chunk_bytes: int,
-    limit_bandwidth_gbs: float | None,
-) -> None:
-    sock.sendall(struct.pack("!Q", len(payload)))
-    view = memoryview(payload)
-    start = time.perf_counter()
-    sent = 0
-    bytes_per_second = None
-    if limit_bandwidth_gbs is not None and limit_bandwidth_gbs > 0.0:
-        bytes_per_second = float(limit_bandwidth_gbs) * 1.0e9
-    for offset in range(0, len(payload), int(chunk_bytes)):
-        end = min(offset + int(chunk_bytes), len(payload))
-        sock.sendall(view[offset:end])
-        sent += end - offset
-        if bytes_per_second is None:
-            continue
-        target_elapsed = sent / bytes_per_second
-        sleep_seconds = target_elapsed - (time.perf_counter() - start)
-        if sleep_seconds > 0.0:
-            time.sleep(sleep_seconds)
-
-
-def remote_server_main(
-    host: str,
-    port: int,
-    payload: bytes,
-    send_chunk_bytes: int,
-    limit_bandwidth_gbs: float | None,
-    ready_queue: Any,
-) -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((host, int(port)))
-        srv.listen(1)
-        ready_queue.put(srv.getsockname()[1])
-        conn, _addr = srv.accept()
-        with conn:
-            send_all(conn, payload, int(send_chunk_bytes), limit_bandwidth_gbs)
-
-
-def start_remote_server(
-    *,
-    host: str,
-    port: int,
-    payload: bytes,
-    send_chunk_bytes: int,
-    limit_bandwidth_gbs: float | None,
-) -> tuple[mp.Process, int]:
-    ctx = mp.get_context("spawn")
-    ready_queue: Any = ctx.Queue()
-    proc = ctx.Process(
-        target=remote_server_main,
-        args=(host, int(port), payload, int(send_chunk_bytes), limit_bandwidth_gbs, ready_queue),
-    )
-    proc.start()
-    bound_port = int(ready_queue.get(timeout=30.0))
-    return proc, bound_port
 
 
 def write_package_to_file(
@@ -1022,6 +1194,7 @@ def decompress_package(
     backend: str,
     execution_mode: str,
     device: torch.device,
+    outputs: Sequence[Any],
 ) -> tuple[Any, float, float, float]:
     scheduler = ready.make_decompress_scheduler(
         execution_mode=execution_mode,
@@ -1032,6 +1205,7 @@ def decompress_package(
     call_t0 = time.perf_counter()
     decompression = tensor_cucomp.tensors_decompress_merge(
         package,
+        outputs=outputs,
         scheduler=scheduler,
         generate_report=bool(args.generate_report),
     )
@@ -1047,7 +1221,7 @@ def decompress_package(
     )
 
 
-def run_one_flow(
+def run_one_compressed_flow(
     *,
     args: argparse.Namespace,
     sample: GeneratedKvcacheSample,
@@ -1057,7 +1231,6 @@ def run_one_flow(
     backend: str,
     tier: str,
     package_loader: str,
-    limit_bandwidth_gbs: float | None,
     iteration: int,
     device: torch.device,
     temp_root: Path,
@@ -1089,7 +1262,6 @@ def run_one_flow(
         device=device,
     )
     del gpu_tensors
-    del cpu_tensors
     clean_cuda(device)
 
     exp_bytes, sm_bytes, total_bytes = package_bytes(package)
@@ -1097,10 +1269,6 @@ def run_one_flow(
     package_write_exp_ms = None
     package_write_sm_ms = None
     package_write_meta_ms = None
-    remote_payload_build_ms = None
-    remote_payload_bytes = None
-    remote_recv_ms = None
-    remote_rebuild_ms = None
     package_load_wall_ms = None
     loader_meta_read_ms = None
     loader_payload_read_ms = None
@@ -1108,36 +1276,10 @@ def run_one_flow(
     loader_total_wall_ms = None
     package_for_fetch = package
     temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
-    remote_proc: mp.Process | None = None
+    output_entries: list[Any] | None = None
 
     try:
-        if tier == "l3_remote_cpu":
-            payload_t0 = time.perf_counter()
-            payload, payload_exp, payload_sm, payload_meta = package_to_remote_bytes(package)
-            remote_payload_build_ms = (time.perf_counter() - payload_t0) * 1000.0
-            remote_payload_bytes = len(payload)
-            exp_bytes = payload_exp
-            sm_bytes = payload_sm
-            total_bytes = payload_exp + payload_sm
-            remote_proc, remote_port = start_remote_server(
-                host=str(args.host),
-                port=int(args.port),
-                payload=payload,
-                send_chunk_bytes=int(args.send_chunk_bytes),
-                limit_bandwidth_gbs=limit_bandwidth_gbs,
-            )
-            del package
-            package = None
-            store_total_ms = (time.perf_counter() - store_t0) * 1000.0
-            fetch_t0 = time.perf_counter()
-            received, remote_recv_ms = recv_payload(
-                str(args.host),
-                int(remote_port),
-                recv_chunk_bytes=int(args.recv_chunk_bytes),
-            )
-            package_for_fetch, _exp, _sm, _meta, remote_rebuild_ms = rebuild_package_from_remote_payload(received)
-            del received
-        elif tier == "l4_ssd":
+        if tier == "l4_ssd":
             temp_dir_obj = tempfile.TemporaryDirectory(
                 prefix="kvcache-package-",
                 dir=str(temp_root),
@@ -1156,6 +1298,10 @@ def run_one_flow(
             package = None
             clean_cuda(device)
             store_total_ms = (time.perf_counter() - store_t0) * 1000.0
+            output_entries = make_preallocated_kv_outputs(cpu_tensors, device)
+            torch.cuda.synchronize(device)
+            del cpu_tensors
+            cpu_tensors = None
             fetch_t0 = time.perf_counter()
             loader_target = "host_mmap" if package_loader == "cpp_mmap" else "device_staged"
             staging_memory = "pageable" if package_loader == "cpp_device_pageable" else "pinned"
@@ -1176,7 +1322,13 @@ def run_one_flow(
             loader_total_wall_ms = float(load_result.total_wall_ms)
         else:
             store_total_ms = (time.perf_counter() - store_t0) * 1000.0
+            output_entries = make_preallocated_kv_outputs(cpu_tensors, device)
+            torch.cuda.synchronize(device)
+            del cpu_tensors
+            cpu_tensors = None
             fetch_t0 = time.perf_counter()
+        if output_entries is None:
+            raise AssertionError("Compressed restore requires preallocated GPU outputs")
         (
             decompression,
             decompress_api_ms,
@@ -1188,29 +1340,28 @@ def run_one_flow(
             backend=backend,
             execution_mode=execution_mode,
             device=device,
+            outputs=output_entries,
         )
+        ready.assert_entries_use_preallocated_outputs(decompression.entries, output_entries)
         fetch_ready_ms = (time.perf_counter() - fetch_t0) * 1000.0
         verify_passed = verify_entries(refs, decompression.entries)
         decompress_report = decompression.report
         codec_chunk_size = int(package_for_fetch.meta.codec_opts.chunk_size)
     finally:
-        if remote_proc is not None:
-            remote_proc.join(timeout=10.0)
-            if remote_proc.is_alive():
-                remote_proc.terminate()
-                remote_proc.join(timeout=5.0)
         if temp_dir_obj is not None:
             temp_dir_obj.cleanup()
 
     ratio = None if total_bytes == 0 else float(sample.original_kv_bytes) / float(total_bytes)
+    tier_publish_ms = max(0.0, store_total_ms - compress_api_ms)
     notes = {
-        "l1_gpu": "compressed package resident in GPU memory; fetch path is GPU decompress+merge",
-        "l2_cpu": "compressed package resident in local CPU memory; fetch path stages package through tensors_decompress_merge",
-        "l3_remote_cpu": "compressed package served by localhost TCP as remote CPU memory stand-in",
-        "l4_ssd": "compressed package written to temporary files, loaded by tensor_cucomp package loader, then restored",
+        "l1_gpu": "compressed package resident in GPU memory; fetch path is GPU decompress+merge into a preallocated target",
+        "l2_cpu": "compressed package resident in local CPU memory; fetch path stages package through tensors_decompress_merge into a preallocated target",
+        "l4_ssd": "compressed package written to temporary files, loaded by tensor_cucomp package loader, then restored into a preallocated target",
     }[tier]
 
     del decompression
+    output_entries = None
+    cpu_tensors = None
     if package_for_fetch is not None:
         del package_for_fetch
         package_for_fetch = None
@@ -1225,6 +1376,8 @@ def run_one_flow(
         dataset_config=sample.dataset_config,
         dataset_split=sample.dataset_split,
         model_name=str(args.model_name),
+        representation="tensor_cucomp",
+        logical_level=logical_level_for_representation("tensor_cucomp", tier),
         tier=tier,
         package_loader=package_loader if tier == "l4_ssd" else "native",
         algorithm=algorithm_name,
@@ -1245,11 +1398,15 @@ def run_one_flow(
         tensor_count=sample.tensor_count,
         dtype=sample.dtype,
         raw_bytes=sample.original_kv_bytes,
+        stored_payload_bytes=total_bytes,
+        target_layout="preallocated_from_source_layout",
         codec_chunk_size=codec_chunk_size,
         package_exp_bytes=exp_bytes,
         package_sm_bytes=sm_bytes,
         package_total_bytes=total_bytes,
         compression_ratio_vs_raw=ratio,
+        offline_encode_ms=compress_api_ms,
+        tier_publish_ms=tier_publish_ms,
         store_total_ms=store_total_ms,
         compress_api_ms=compress_api_ms,
         compress_call_ms=compress_call_ms,
@@ -1262,10 +1419,9 @@ def run_one_flow(
         package_write_exp_ms=package_write_exp_ms,
         package_write_sm_ms=package_write_sm_ms,
         package_write_meta_ms=package_write_meta_ms,
-        remote_payload_build_ms=remote_payload_build_ms,
-        remote_payload_bytes=remote_payload_bytes,
-        remote_recv_ms=remote_recv_ms,
-        remote_rebuild_ms=remote_rebuild_ms,
+        raw_container_meta_bytes=None,
+        raw_container_load_ms=None,
+        raw_restore_copy_ms=None,
         package_load_wall_ms=package_load_wall_ms,
         loader_meta_read_ms=loader_meta_read_ms,
         loader_payload_read_ms=loader_payload_read_ms,
@@ -1277,12 +1433,16 @@ def run_one_flow(
         decompress_merge_report_gap_ms=None
         if decompress_report is None
         else decompress_api_ms - float(decompress_report.summary.total_ms),
+        online_restore_total_ms=fetch_ready_ms,
         fetch_ready_ms=fetch_ready_ms,
         library_split_ms=summary_value(compress_report, "split_ms"),
         library_compress_ms=summary_value(compress_report, "compress_ms"),
-        library_compress_cpu_overhead_ms=summary_value(compress_report, "compress_cpu_overhead_ms"),
-        library_compress_device_ms=summary_value(compress_report, "compress_device_ms"),
-        library_compress_pack_ms=summary_value(compress_report, "compress_pack_ms"),
+        library_compress_package_assembly_ms=summary_value(
+            compress_report, "package_assembly_ms"
+        ),
+        library_compress_codec_finalize_sync_ms=summary_value(
+            compress_report, "codec_finalize_sync_ms"
+        ),
         library_compress_total_ms=summary_value(compress_report, "total_ms"),
         library_compress_validation_ms=summary_value(compress_report, "validation_ms"),
         library_compress_python_marshal_ms=summary_value(compress_report, "python_marshal_ms"),
@@ -1311,6 +1471,8 @@ def run_one_flow(
         library_decompress_write_ms=summary_value(decompress_report, "write_ms"),
         library_output_alloc_ms=summary_value(decompress_report, "output_alloc_ms"),
         library_plan_ms=summary_value(decompress_report, "plan_ms"),
+        **ready.planner_summary_from_report(compress_report, "compress_planner_"),
+        **ready.planner_summary_from_report(decompress_report, "decompress_planner_"),
         effective_store_gbs=bytes_per_second_to_gbs(sample.original_kv_bytes, store_total_ms),
         effective_fetch_gbs=bytes_per_second_to_gbs(sample.original_kv_bytes, fetch_ready_ms),
         verify_passed=verify_passed,
@@ -1318,17 +1480,218 @@ def run_one_flow(
     )
 
 
+def run_one_raw_flow(
+    *,
+    args: argparse.Namespace,
+    sample: GeneratedKvcacheSample,
+    tier: str,
+    iteration: int,
+    device: torch.device,
+    temp_root: Path,
+) -> KvcacheFlowRun:
+    cpu_tensors: OrderedDict[str, torch.Tensor] | None = load_raw_kv_tensors_from_file(
+        sample.raw_kv_path
+    )
+    refs = (
+        {name: tensor.detach().cpu().clone() for name, tensor in cpu_tensors.items()}
+        if args.verify
+        else None
+    )
+    raw_layout = build_raw_container_layout(cpu_tensors) if tier == "l4_ssd" else None
+    gpu_source: OrderedDict[str, torch.Tensor] | None = None
+    restored_entries: list[RawRestoredEntry] = []
+    temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
+    raw_container_load_ms: float | None = None
+    raw_restore_copy_ms: float | None = None
+    store_total_ms = 0.0
+    output_entries: list[Any] | None = None
+
+    try:
+        store_t0 = time.perf_counter()
+        if tier == "l1_gpu":
+            gpu_source = move_tensors_to_gpu(cpu_tensors, device)
+            torch.cuda.synchronize(device)
+            store_total_ms = (time.perf_counter() - store_t0) * 1000.0
+            output_entries = make_preallocated_kv_outputs(cpu_tensors, device)
+            torch.cuda.synchronize(device)
+            cpu_tensors = None
+
+            fetch_t0 = time.perf_counter()
+            restored_entries, raw_restore_copy_ms = restore_raw_tensors_to_gpu(
+                gpu_source,
+                device,
+                output_entries,
+            )
+        elif tier == "l2_cpu":
+            store_total_ms = (time.perf_counter() - store_t0) * 1000.0
+            output_entries = make_preallocated_kv_outputs(cpu_tensors, device)
+            torch.cuda.synchronize(device)
+
+            fetch_t0 = time.perf_counter()
+            restored_entries, raw_restore_copy_ms = restore_raw_tensors_to_gpu(
+                cpu_tensors,
+                device,
+                output_entries,
+            )
+        elif tier == "l4_ssd":
+            if raw_layout is None:
+                raise AssertionError("L4 raw flow requires a raw container layout")
+            temp_dir_obj = tempfile.TemporaryDirectory(prefix="kvcache-raw-", dir=str(temp_root))
+            raw_path = Path(temp_dir_obj.name) / "raw.tccraw"
+            write_raw_container_to_file(cpu_tensors, raw_layout, raw_path)
+            store_total_ms = (time.perf_counter() - store_t0) * 1000.0
+            output_entries = make_preallocated_kv_outputs(cpu_tensors, device)
+            torch.cuda.synchronize(device)
+            cpu_tensors = None
+
+            fetch_t0 = time.perf_counter()
+            (
+                restored_entries,
+                loaded_layout,
+                raw_container_load_ms,
+                raw_restore_copy_ms,
+            ) = restore_raw_container_from_mmap(raw_path, device, output_entries)
+            if loaded_layout.descriptors != raw_layout.descriptors:
+                raise AssertionError("raw container descriptors changed during the L4 round trip")
+        else:
+            raise ValueError(f"Unsupported raw tier {tier!r}")
+
+        fetch_ready_ms = (time.perf_counter() - fetch_t0) * 1000.0
+        verify_passed = verify_entries(refs, restored_entries)
+        notes = {
+            "l1_gpu": "raw KV resident in GPU memory; fetch path is a fresh copy into a preallocated GPU layout",
+            "l2_cpu": "raw KV resident in local CPU memory; fetch path is direct H2D into a preallocated GPU layout",
+            "l4_ssd": "raw KV stored in a matched single-file raw container and restored through mmap into a preallocated GPU layout",
+        }[tier]
+        result = KvcacheFlowRun(
+            dataset_source=sample.dataset_source,
+            dataset_repo=sample.dataset_repo,
+            dataset_config=sample.dataset_config,
+            dataset_split=sample.dataset_split,
+            model_name=str(args.model_name),
+            representation="raw",
+            logical_level=logical_level_for_representation("raw", tier),
+            tier=tier,
+            package_loader="raw_mmap" if tier == "l4_ssd" else "native",
+            algorithm="raw",
+            batched_codec_backend="raw_copy",
+            execution_mode="raw_copy",
+            iteration=iteration,
+            kv_sample_id=sample.sample_id,
+            dataset_row_index=sample.dataset_row_index,
+            context_tokens=sample.context_tokens,
+            prompt_tokens=sample.prompt_tokens,
+            materialize_forward_ms=sample.forward_ms,
+            layers=sample.layers,
+            batch_size=sample.batch_size,
+            kv_heads=sample.kv_heads,
+            head_dim=sample.head_dim,
+            kv_chunk_tokens=sample.kv_chunk_tokens,
+            full_chunk_count=sample.full_chunk_count,
+            tensor_count=sample.tensor_count,
+            dtype=sample.dtype,
+            raw_bytes=sample.original_kv_bytes,
+            stored_payload_bytes=sample.original_kv_bytes,
+            target_layout="preallocated_from_source_layout",
+            codec_chunk_size=0,
+            package_exp_bytes=0,
+            package_sm_bytes=0,
+            package_total_bytes=sample.original_kv_bytes,
+            compression_ratio_vs_raw=1.0,
+            offline_encode_ms=0.0,
+            tier_publish_ms=store_total_ms,
+            store_total_ms=store_total_ms,
+            compress_api_ms=None,
+            compress_call_ms=None,
+            compress_post_sync_ms=None,
+            compress_report_gap_ms=None,
+            package_h2d_ms=None,
+            package_write_ms=None,
+            package_write_exp_ms=None,
+            package_write_sm_ms=None,
+            package_write_meta_ms=None,
+            raw_container_meta_bytes=None if raw_layout is None else len(raw_layout.metadata),
+            raw_container_load_ms=raw_container_load_ms,
+            raw_restore_copy_ms=raw_restore_copy_ms,
+            package_load_wall_ms=None,
+            loader_meta_read_ms=None,
+            loader_payload_read_ms=None,
+            loader_host_to_device_ms=None,
+            loader_total_wall_ms=None,
+            decompress_merge_api_ms=None,
+            decompress_merge_call_ms=None,
+            decompress_merge_post_sync_ms=None,
+            decompress_merge_report_gap_ms=None,
+            online_restore_total_ms=fetch_ready_ms,
+            fetch_ready_ms=fetch_ready_ms,
+            library_split_ms=None,
+            library_compress_ms=None,
+            library_compress_package_assembly_ms=None,
+            library_compress_codec_finalize_sync_ms=None,
+            library_compress_total_ms=None,
+            library_compress_validation_ms=None,
+            library_compress_python_marshal_ms=None,
+            library_compress_host_to_device_stage_ms=None,
+            library_compress_device_to_host_stage_ms=None,
+            library_compress_read_ms=None,
+            library_compress_write_ms=None,
+            library_decompress_ms=None,
+            library_merge_ms=None,
+            library_decompress_total_ms=None,
+            library_decompress_validation_ms=None,
+            library_decompress_python_marshal_ms=None,
+            library_decompress_host_to_device_stage_ms=None,
+            library_decompress_device_to_host_stage_ms=None,
+            library_decompress_read_ms=None,
+            library_decompress_write_ms=None,
+            library_output_alloc_ms=None,
+            library_plan_ms=None,
+            **ready.empty_planner_summary("compress_planner_"),
+            **ready.empty_planner_summary("decompress_planner_"),
+            effective_store_gbs=(
+                None
+                if tier == "l2_cpu"
+                else bytes_per_second_to_gbs(sample.original_kv_bytes, store_total_ms)
+            ),
+            effective_fetch_gbs=bytes_per_second_to_gbs(sample.original_kv_bytes, fetch_ready_ms),
+            verify_passed=verify_passed,
+            notes=notes,
+        )
+    finally:
+        if temp_dir_obj is not None:
+            temp_dir_obj.cleanup()
+        restored_entries.clear()
+        output_entries = None
+        gpu_source = None
+        cpu_tensors = None
+        refs = None
+        clean_cuda(device)
+    return result
+
+
 def summarize_runs(runs: Sequence[KvcacheFlowRun]) -> dict[str, Any]:
+    raw_online_ms_by_sample_iteration_tier = {
+        (run.kv_sample_id, int(run.iteration), run.tier): float(run.online_restore_total_ms)
+        for run in runs
+        if (
+            run.representation == "raw"
+            and run.online_restore_total_ms is not None
+            and run.online_restore_total_ms > 0.0
+        )
+    }
     grouped: dict[tuple[Any, ...], list[KvcacheFlowRun]] = {}
     for run in runs:
         key = (
             run.dataset_source,
+            run.representation,
+            run.logical_level,
             run.tier,
             run.package_loader,
             run.algorithm,
             run.batched_codec_backend,
             run.execution_mode,
             run.codec_chunk_size,
+            run.kv_chunk_tokens,
             run.context_tokens,
         )
         grouped.setdefault(key, []).append(run)
@@ -1337,41 +1700,55 @@ def summarize_runs(runs: Sequence[KvcacheFlowRun]) -> dict[str, Any]:
     for key, items in grouped.items():
         (
             dataset_source,
+            representation,
+            logical_level,
             tier,
             package_loader,
             algorithm,
             backend,
             execution_mode,
             codec_chunk_size,
+            kv_chunk_tokens,
             context_tokens,
         ) = key
         summary_key = ":".join(
             [
                 str(dataset_source),
+                str(representation),
+                str(logical_level),
                 str(tier),
                 str(package_loader),
                 str(algorithm),
                 str(backend),
                 str(execution_mode),
                 f"chunk{codec_chunk_size}",
+                f"kvchunk{kv_chunk_tokens}",
                 f"context{context_tokens}",
             ]
         )
         summary[summary_key] = {
             "dataset_source": dataset_source,
+            "representation": representation,
+            "logical_level": logical_level,
             "tier": tier,
             "package_loader": package_loader,
             "algorithm": algorithm,
             "batched_codec_backend": backend,
             "execution_mode": execution_mode,
             "codec_chunk_size": codec_chunk_size,
+            "kv_chunk_tokens": kv_chunk_tokens,
             "context_tokens": context_tokens,
             "count": len(items),
             "mean_raw_bytes": mean_optional(float(item.raw_bytes) for item in items),
+            "mean_stored_payload_bytes": mean_optional(
+                float(item.stored_payload_bytes) for item in items
+            ),
             "mean_package_total_bytes": mean_optional(float(item.package_total_bytes) for item in items),
             "mean_compression_ratio_vs_raw": mean_optional(
                 item.compression_ratio_vs_raw for item in items
             ),
+            "mean_offline_encode_ms": mean_optional(item.offline_encode_ms for item in items),
+            "mean_tier_publish_ms": mean_optional(item.tier_publish_ms for item in items),
             "mean_store_total_ms": mean_optional(item.store_total_ms for item in items),
             "mean_compress_api_ms": mean_optional(item.compress_api_ms for item in items),
             "mean_compress_call_ms": mean_optional(item.compress_call_ms for item in items),
@@ -1390,8 +1767,17 @@ def summarize_runs(runs: Sequence[KvcacheFlowRun]) -> dict[str, Any]:
             "mean_library_compress_write_ms": mean_optional(
                 item.library_compress_write_ms for item in items
             ),
+            "mean_library_compress_package_assembly_ms": mean_optional(
+                item.library_compress_package_assembly_ms for item in items
+            ),
+            "mean_library_compress_codec_finalize_sync_ms": mean_optional(
+                item.library_compress_codec_finalize_sync_ms for item in items
+            ),
             "mean_library_compress_total_ms": mean_optional(
                 item.library_compress_total_ms for item in items
+            ),
+            "mean_online_restore_total_ms": mean_optional(
+                item.online_restore_total_ms for item in items
             ),
             "mean_fetch_ready_ms": mean_optional(item.fetch_ready_ms for item in items),
             "mean_decompress_merge_api_ms": mean_optional(
@@ -1411,9 +1797,46 @@ def summarize_runs(runs: Sequence[KvcacheFlowRun]) -> dict[str, Any]:
             ),
             "mean_effective_store_gbs": mean_optional(item.effective_store_gbs for item in items),
             "mean_effective_fetch_gbs": mean_optional(item.effective_fetch_gbs for item in items),
-            "mean_remote_recv_ms": mean_optional(item.remote_recv_ms for item in items),
+            "mean_raw_restore_copy_ms": mean_optional(
+                item.raw_restore_copy_ms for item in items
+            ),
+            "mean_raw_container_load_ms": mean_optional(
+                item.raw_container_load_ms for item in items
+            ),
+            "mean_raw_container_meta_bytes": mean_optional(
+                None
+                if item.raw_container_meta_bytes is None
+                else float(item.raw_container_meta_bytes)
+                for item in items
+            ),
             "mean_package_load_wall_ms": mean_optional(item.package_load_wall_ms for item in items),
         }
+        for prefix in ("compress_planner_", "decompress_planner_"):
+            for field in ready.PLANNER_SUMMARY_FIELDS:
+                metric_name = f"{prefix}{field}"
+                summary[summary_key][f"mean_{metric_name}"] = mean_optional(
+                    getattr(item, metric_name) for item in items
+                )
+        if representation == "tensor_cucomp":
+            paired_speedups = [
+                raw_online_ms_by_sample_iteration_tier[
+                    (item.kv_sample_id, int(item.iteration), item.tier)
+                ]
+                / float(item.online_restore_total_ms)
+                for item in items
+                if (
+                    item.online_restore_total_ms > 0.0
+                    and (item.kv_sample_id, int(item.iteration), item.tier)
+                    in raw_online_ms_by_sample_iteration_tier
+                )
+            ]
+            summary[summary_key]["paired_online_speedup_count"] = len(paired_speedups)
+            summary[summary_key]["mean_paired_raw_over_tensor_cucomp_online_speedup"] = (
+                statistics.mean(paired_speedups) if paired_speedups else None
+            )
+            summary[summary_key]["median_paired_raw_over_tensor_cucomp_online_speedup"] = (
+                statistics.median(paired_speedups) if paired_speedups else None
+            )
     return summary
 
 
@@ -1430,9 +1853,9 @@ def write_rows_csv(path: Path, rows: Sequence[KvcacheFlowRun]) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Integrated tensor_cucomp KV-cache benchmark: materialize a real KV cache "
-            "from a local model and LongBench-v2, compress it, place the package in L1/L2/L3/L4 "
-            "stand-ins, then fetch and decompress it."
+            "Paired raw/TensorCuComp KV-cache benchmark: materialize a real KV cache from "
+            "a local model and LongBench-v2, place the selected representation in L0/L1/L2/L4 "
+            "stand-ins, then restore a fresh GPU target layout."
         )
     )
     parser.add_argument("--model-name", required=True, help="Model path relative to <workspace>/model.")
@@ -1461,6 +1884,17 @@ def parse_args() -> argparse.Namespace:
         default=list(TIER_CHOICES),
     )
     parser.add_argument(
+        "--representations",
+        type=lower_token,
+        nargs="+",
+        choices=REPRESENTATION_CHOICES,
+        default=list(REPRESENTATION_CHOICES),
+        help=(
+            "Storage representations to measure. raw uses a matched raw tensor container; "
+            "tensor_cucomp uses the compressed package path."
+        ),
+    )
+    parser.add_argument(
         "--package-loader",
         type=lower_token,
         nargs="+",
@@ -1468,17 +1902,6 @@ def parse_args() -> argparse.Namespace:
         default=["cpp_mmap"],
         help="Only used by the L4 SSD tier.",
     )
-    parser.add_argument(
-        "--limit-bandwidth-gbs",
-        type=positive_float,
-        nargs="+",
-        default=[None],
-        help="Optional localhost TCP bandwidth caps for L3, in GB/s.",
-    )
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=non_negative_int, default=0)
-    parser.add_argument("--send-chunk-bytes", type=positive_int, default=4 * 1024 * 1024)
-    parser.add_argument("--recv-chunk-bytes", type=positive_int, default=4 * 1024 * 1024)
     parser.add_argument(
         "--algorithms",
         type=lower_token,
@@ -1546,11 +1969,12 @@ def main() -> int:
         split=str(args.split),
     )
 
-    results_dir = (
+    base_results_dir = (
         resolve_workspace_path(str(args.results_dir))
         if args.results_dir is not None
-        else result_dir_for_model(model_name, int(args.chunk_tokens), args.run_id)
+        else result_dir_for_model(model_name, int(args.chunk_tokens))
     )
+    results_dir = layout.apply_run_id(base_results_dir, args.run_id)
     results_dir.mkdir(parents=True, exist_ok=True)
     temp_root = results_dir / "_tmp"
     temp_root.mkdir(parents=True, exist_ok=True)
@@ -1584,42 +2008,57 @@ def main() -> int:
 
         for sample in samples:
             for iteration in range(1, int(args.iters) + 1):
-                for algorithm in args.algorithms:
-                    for chunk_size in args.chunk_size:
-                        for backend in args.batched_codec_backends:
-                            for execution_mode in args.execution_modes:
-                                for tier in args.tiers:
-                                    loaders = args.package_loader if tier == "l4_ssd" else ["native"]
-                                    bandwidths = (
-                                        args.limit_bandwidth_gbs
-                                        if tier == "l3_remote_cpu"
-                                        else [None]
-                                    )
-                                    for package_loader in loaders:
-                                        for limit_bandwidth_gbs in bandwidths:
+                if "raw" in args.representations:
+                    for tier in args.tiers:
+                        eprint(
+                            "[run] "
+                            f"sample={sample.sample_id} iter={iteration} "
+                            f"representation=raw tier={tier}"
+                        )
+                        runs.append(
+                            run_one_raw_flow(
+                                args=args,
+                                sample=sample,
+                                tier=str(tier),
+                                iteration=iteration,
+                                device=device,
+                                temp_root=temp_root,
+                            )
+                        )
+
+                if "tensor_cucomp" in args.representations:
+                    for algorithm in args.algorithms:
+                        for chunk_size in args.chunk_size:
+                            for backend in args.batched_codec_backends:
+                                for execution_mode in args.execution_modes:
+                                    for tier in args.tiers:
+                                        loaders = (
+                                            args.package_loader if tier == "l4_ssd" else ["native"]
+                                        )
+                                        for package_loader in loaders:
                                             eprint(
                                                 "[run] "
                                                 f"sample={sample.sample_id} iter={iteration} "
-                                                f"tier={tier} algo={algorithm} chunk={chunk_size} "
+                                                f"representation=tensor_cucomp tier={tier} "
+                                                f"algo={algorithm} chunk={chunk_size} "
                                                 f"backend={backend} mode={execution_mode} "
-                                                f"loader={package_loader} "
-                                                f"bw={limit_bandwidth_gbs}"
+                                                f"loader={package_loader}"
                                             )
-                                            run = run_one_flow(
-                                                args=args,
-                                                sample=sample,
-                                                algorithm_name=str(algorithm),
-                                                chunk_size=int(chunk_size),
-                                                execution_mode=str(execution_mode),
-                                                backend=str(backend),
-                                                tier=str(tier),
-                                                package_loader=str(package_loader),
-                                                limit_bandwidth_gbs=limit_bandwidth_gbs,
-                                                iteration=iteration,
-                                                device=device,
-                                                temp_root=temp_root,
+                                            runs.append(
+                                                run_one_compressed_flow(
+                                                    args=args,
+                                                    sample=sample,
+                                                    algorithm_name=str(algorithm),
+                                                    chunk_size=int(chunk_size),
+                                                    execution_mode=str(execution_mode),
+                                                    backend=str(backend),
+                                                    tier=str(tier),
+                                                    package_loader=str(package_loader),
+                                                    iteration=iteration,
+                                                    device=device,
+                                                    temp_root=temp_root,
+                                                )
                                             )
-                                            runs.append(run)
 
     csv_path = results_dir / "tensor_cucomp_kvcache_runs.csv"
     summary_path = results_dir / "tensor_cucomp_kvcache_summary.json"
@@ -1627,6 +2066,7 @@ def main() -> int:
     write_rows_csv(csv_path, runs)
     summary_path.write_text(json.dumps(summarize_runs(runs), indent=2), encoding="utf-8")
     meta = {
+        "result_schema_version": 5,
         "script": path_for_record(SCRIPT_PATH),
         "model_name": model_name,
         "model_dir": path_for_record(model_dir),
@@ -1640,11 +2080,17 @@ def main() -> int:
         "sample_limit": int(args.sample_limit),
         "iters": int(args.iters),
         "max_position_embeddings": max_position_embeddings,
+        "representations": list(args.representations),
         "tiers": list(args.tiers),
         "package_loader": list(args.package_loader),
-        "limit_bandwidth_gbs": args.limit_bandwidth_gbs,
         "generate_report": int(args.generate_report),
         "verify": int(args.verify),
+        "online_timing_semantics": (
+            "offline_encode_ms is recorded separately; online_restore_total_ms starts after the "
+            "raw or compressed artifact is resident in its requested tier and excludes fresh GPU "
+            "target allocation, which is performed identically for both representations"
+        ),
+        "raw_container_format": "TCCRAW01 matched tensor descriptor + raw payload",
         "run_count": len(runs),
         "results": {
             "runs_csv": path_for_record(csv_path),

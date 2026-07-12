@@ -13,61 +13,11 @@
 namespace tensor_cucomp::common {
 namespace {
 
-int current_device_or_negative() {
-  int device = -1;
-  if (cudaGetDevice(&device) != cudaSuccess) {
-    cudaGetLastError();
-    return -1;
-  }
-  return device;
-}
-
-} // namespace
-
-class ScopedDeviceNoThrow {
- public:
-  explicit ScopedDeviceNoThrow(int target_device) {
-    if (target_device < 0) {
-      return;
-    }
-    if (cudaGetDevice(&restore_device_) != cudaSuccess) {
-      cudaGetLastError();
-      restore_device_ = -1;
-      return;
-    }
-    if (restore_device_ == target_device) {
-      return;
-    }
-    if (cudaSetDevice(target_device) == cudaSuccess) {
-      active_ = true;
-    } else {
-      cudaGetLastError();
-      restore_device_ = -1;
-    }
-  }
-
-  ~ScopedDeviceNoThrow() {
-    if (active_) {
-      if (cudaSetDevice(restore_device_) != cudaSuccess) {
-        cudaGetLastError();
-      }
-    }
-  }
-
-  ScopedDeviceNoThrow(const ScopedDeviceNoThrow&) = delete;
-  ScopedDeviceNoThrow& operator=(const ScopedDeviceNoThrow&) = delete;
-
- private:
-  int restore_device_ = -1;
-  bool active_ = false;
-};
-
-namespace {
-
 void validate_external_package_buffer(
     const OwnedBuffer& buf,
     std::size_t bytes,
-    MemoryLocation location) {
+    MemoryLocation location,
+    int expected_gpu) {
   if (buf.bytes != bytes) {
     throw_invalid("external package buffer allocator returned an unexpected byte size");
   }
@@ -76,6 +26,22 @@ void validate_external_package_buffer(
   }
   if (bytes != 0 && buf.ptr == nullptr) {
     throw_invalid("external package buffer allocator returned a null pointer");
+  }
+  if (bytes != 0) {
+    const MemoryLocation actual_location = detect_memory_location(
+        buf.ptr,
+        bytes,
+        "external package buffer",
+        location == MemoryLocation::DEVICE ? expected_gpu : -1);
+    if (actual_location != location) {
+      throw_invalid(
+          "external package buffer allocator returned a pointer in the wrong memory location");
+    }
+  }
+  if (location == MemoryLocation::DEVICE &&
+      buf.device >= 0 && buf.device != expected_gpu) {
+    throw_invalid(
+        "external package buffer allocator returned an unexpected device ordinal");
   }
 }
 
@@ -89,7 +55,7 @@ void shutdown_workspace_pool() {
   common::shutdown_workspace_reuse_pool();
 }
 
-void free_owned_buffer(OwnedBuffer& buf) {
+void free_owned_buffer(OwnedBuffer& buf) noexcept {
   // OwnedBuffer is the public-API container for buffers that may outlive any
   // particular stream (e.g., compression results returned to Python). For
   // that reason we deliberately use cudaFree (synchronous) rather than
@@ -108,10 +74,16 @@ void free_owned_buffer(OwnedBuffer& buf) {
     buf.owner.reset();
   } else if (buf.ownership == BufferOwnership::LIBRARY && buf.ptr != nullptr) {
     if (buf.location == MemoryLocation::DEVICE) {
-      cudaFree(buf.ptr);
+      if (scoped_device.ready()) {
+        if (cudaFree(buf.ptr) != cudaSuccess) {
+          cudaGetLastError();
+        }
+      }
     } else if (buf.location == MemoryLocation::HOST) {
       if (buf.host_pinned != 0) {
-        cudaFreeHost(buf.ptr);
+        if (cudaFreeHost(buf.ptr) != cudaSuccess) {
+          cudaGetLastError();
+        }
       } else {
         std::free(buf.ptr);
       }
@@ -126,7 +98,7 @@ void free_owned_buffer(OwnedBuffer& buf) {
   buf.owner.reset();
 }
 
-void free_compression_package(CompressionPackage& pkg) {
+void free_compression_package(CompressionPackage& pkg) noexcept {
   free_owned_buffer(pkg.exp_payload);
   free_owned_buffer(pkg.sm_payload);
   pkg.meta = CompressionPackageMeta{};
@@ -241,7 +213,9 @@ OwnedBuffer allocate_device_buffer(std::size_t bytes) {
   out.bytes = bytes;
   out.location = MemoryLocation::DEVICE;
   out.ownership = BufferOwnership::LIBRARY;
-  out.device = current_device_or_negative();
+  check_cuda(
+      cudaGetDevice(&out.device),
+      "cudaGetDevice failed while allocating library-owned device buffer");
 
   if (bytes != 0) {
     check_cuda(
@@ -401,10 +375,12 @@ OwnedBuffer allocate_package_device_buffer(
 
   if (bytes != 0) {
     ScopedDevice scoped(gpu);
-    auto holder = std::make_shared<DeviceBufferOwner>(bytes, stream, true);
+    auto holder = std::make_shared<DeviceBufferOwner>(
+        DeviceBufferOwner::make_long_lived_stream_allocation(bytes, stream));
     out.ptr = holder->ptr;
-    // free_owned_buffer() resets `owner` first, which releases the buffer
-    // through DeviceBufferOwner's stream-ordered deallocation path.
+    // free_owned_buffer() resets `owner` first. This owner releases with
+    // cudaFree after the top-level terminal sync and therefore never depends
+    // on the caller keeping `stream` alive for the package lifetime.
     out.owner = std::move(holder);
   }
   return out;
@@ -417,10 +393,10 @@ OwnedBuffer allocate_package_payload_buffer(
     MemoryLocation location,
     cudaStream_t stream,
     int gpu,
-    bool stream_ordered_device_buffer) {
+    bool stream_ordered_device_allocation) {
   if (allocator) {
     OwnedBuffer out = allocator(kind, bytes, location);
-    validate_external_package_buffer(out, bytes, location);
+    validate_external_package_buffer(out, bytes, location, gpu);
     if (out.location == MemoryLocation::DEVICE && out.device < 0) {
       out.device = gpu;
     }
@@ -428,7 +404,7 @@ OwnedBuffer allocate_package_payload_buffer(
   }
 
   if (location == MemoryLocation::DEVICE) {
-    return stream_ordered_device_buffer
+    return stream_ordered_device_allocation
                ? allocate_package_device_buffer(bytes, stream, gpu)
                : allocate_device_buffer(bytes);
   }

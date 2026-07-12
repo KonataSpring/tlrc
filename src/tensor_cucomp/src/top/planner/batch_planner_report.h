@@ -248,12 +248,34 @@ inline void mark_batched_codec_retry_after_outer_oom(nvcomp_codec::BatchedCodecR
   }
 }
 
-inline std::pair<std::size_t, std::size_t> batch_planner_retained_workspace_context(
+inline BatchMemoryRetainedWorkspace batch_report_retained_workspace(
+    const BatchPlannerBatchReport& batch) {
+  BatchMemoryRetainedWorkspace retained;
+  retained.codec_bytes = batch.estimated_retained_codec_workspace_bytes;
+  retained.aux_bytes = batch.estimated_retained_aux_workspace_bytes;
+  retained.intermediate_bytes =
+      batch.estimated_retained_intermediate_workspace_bytes;
+  retained.pack_tensor_bytes =
+      batch.estimated_retained_pack_tensor_workspace_bytes;
+  retained.pack_subchunk_bytes =
+      batch.estimated_retained_pack_subchunk_workspace_bytes;
+  retained.compaction_bytes =
+      batch.estimated_retained_compaction_workspace_bytes;
+  retained.bound_output_bytes =
+      batch.estimated_retained_bound_output_workspace_bytes;
+  return retained;
+}
+
+struct BatchPlannerRetainedWorkspaceContext {
+  BatchMemoryRetainedWorkspace this_stream;
+  std::size_t other_streams_bytes = 0;
+};
+
+inline BatchPlannerRetainedWorkspaceContext batch_planner_retained_workspace_context(
     const BatchPlannerReport& report,
     const BatchPlannerBatchReport& batch) {
-  std::vector<std::size_t> retained_by_stream(
-      std::max(report.stream_count, batch.stream_index + 1),
-      0);
+  std::vector<BatchMemoryRetainedWorkspace> retained_by_stream(
+      std::max(report.stream_count, batch.stream_index + 1));
   auto accumulate_prior = [&](const BatchPlannerBatchReport& prior) {
     const bool prior_round =
         prior.round_index < batch.round_index;
@@ -265,11 +287,11 @@ inline std::pair<std::size_t, std::size_t> batch_planner_retained_workspace_cont
       return;
     }
     if (prior.stream_index >= retained_by_stream.size()) {
-      retained_by_stream.resize(prior.stream_index + 1, 0);
+      retained_by_stream.resize(prior.stream_index + 1);
     }
-    retained_by_stream[prior.stream_index] = std::max(
+    retained_by_stream[prior.stream_index] = merge_retained_workspace(
         retained_by_stream[prior.stream_index],
-        prior.estimated_retained_workspace_bytes);
+        batch_report_retained_workspace(prior));
   };
   for (const auto& planned : report.planned_batches) {
     accumulate_prior(planned);
@@ -282,31 +304,35 @@ inline std::pair<std::size_t, std::size_t> batch_planner_retained_workspace_cont
   }
 
   std::size_t retained_total = 0;
-  for (const std::size_t bytes : retained_by_stream) {
+  for (const auto& retained : retained_by_stream) {
     retained_total = common::checked_add(
         retained_total,
-        bytes,
+        retained_workspace_total_bytes(retained),
         "batch planner retained workspace context bytes");
   }
-  const std::size_t retained_this_stream =
-      (batch.stream_index < retained_by_stream.size())
-          ? retained_by_stream[batch.stream_index]
-          : 0;
-  return {retained_this_stream, retained_total - retained_this_stream};
+  BatchPlannerRetainedWorkspaceContext context;
+  if (batch.stream_index < retained_by_stream.size()) {
+    context.this_stream = retained_by_stream[batch.stream_index];
+  }
+  context.other_streams_bytes =
+      retained_total - retained_workspace_total_bytes(context.this_stream);
+  return context;
 }
 
 inline std::size_t batch_planner_decision_variable_bytes(
     const BatchPlannerBatchReport& batch,
-    std::size_t retained_workspace_before_this_stream) {
-  if (batch.estimated_retained_workspace_bytes == 0) {
+    const BatchMemoryRetainedWorkspace& retained_workspace_before_this_stream) {
+  if (batch.estimated_retained_workspace_bytes == 0 &&
+      retained_workspace_total_bytes(
+          retained_workspace_before_this_stream) == 0) {
     return batch.estimated_variable_bytes;
   }
-  const std::size_t workspace_bytes = std::max(
+  const BatchMemoryRetainedWorkspace active_workspace = merge_retained_workspace(
       retained_workspace_before_this_stream,
-      batch.estimated_retained_workspace_bytes);
+      batch_report_retained_workspace(batch));
   return common::checked_add(
       batch.estimated_non_workspace_variable_bytes,
-      workspace_bytes,
+      retained_workspace_total_bytes(active_workspace),
       "batch planner decision variable workspace bytes");
 }
 
@@ -342,14 +368,14 @@ inline std::size_t batch_planner_estimated_decision_total_bytes(
       batch_planner_retained_workspace_context(report, batch);
   const std::size_t decision_variable = batch_planner_decision_variable_bytes(
       batch,
-      workspace_context.first);
+      workspace_context.this_stream);
   const std::size_t fixed_plus_context = common::checked_add(
       report.fixed_cost_bytes,
       batch_planner_decision_context_bytes(
           report,
           planner,
           batch,
-          workspace_context.second),
+          workspace_context.other_streams_bytes),
       "batch planner fixed+decision context bytes");
   return common::checked_add(
       fixed_plus_context,
@@ -399,7 +425,26 @@ inline void populate_batch_planner_batch_report(
   batch.estimated_aux_bytes = breakdown.aux_bytes;
   batch.estimated_retained_output_bytes = breakdown.retained_output_bytes;
   batch.estimated_retained_workspace_bytes = breakdown.retained_workspace_bytes;
+  batch.estimated_retained_codec_workspace_bytes =
+      breakdown.retained_workspace.codec_bytes;
+  batch.estimated_retained_aux_workspace_bytes =
+      breakdown.retained_workspace.aux_bytes;
+  batch.estimated_retained_intermediate_workspace_bytes =
+      breakdown.retained_workspace.intermediate_bytes;
+  batch.estimated_retained_pack_tensor_workspace_bytes =
+      breakdown.retained_workspace.pack_tensor_bytes;
+  batch.estimated_retained_pack_subchunk_workspace_bytes =
+      breakdown.retained_workspace.pack_subchunk_bytes;
+  batch.estimated_retained_pack_workspace_bytes = common::checked_add(
+      batch.estimated_retained_pack_tensor_workspace_bytes,
+      batch.estimated_retained_pack_subchunk_workspace_bytes,
+      "batch report retained pack workspace bytes");
+  batch.estimated_retained_compaction_workspace_bytes =
+      breakdown.retained_workspace.compaction_bytes;
+  batch.estimated_retained_bound_output_workspace_bytes =
+      breakdown.retained_workspace.bound_output_bytes;
   batch.estimated_pack_phase_bytes = breakdown.pack_phase_bytes;
+  batch.estimated_compact_phase_bytes = breakdown.compact_phase_bytes;
   batch.estimated_split_phase_bytes = breakdown.split_phase_bytes;
   batch.estimated_codec_phase_bytes = breakdown.codec_phase_bytes;
   batch.estimated_bound_source = breakdown.bound_source;
@@ -581,14 +626,15 @@ inline void finalize_batch_planner_global_estimates(
   }
 
   std::size_t retained_before = 0;
-  std::vector<std::size_t> retained_workspace_by_stream(report.stream_count, 0);
+  std::vector<BatchMemoryRetainedWorkspace> retained_workspace_by_stream(
+      report.stream_count);
   report.max_estimated_round_global_bytes = 0;
   for (std::size_t round = 0; round < report.max_rounds; ++round) {
     std::size_t retained_workspace_before = 0;
-    for (const std::size_t bytes : retained_workspace_by_stream) {
+    for (const auto& retained : retained_workspace_by_stream) {
       retained_workspace_before = common::checked_add(
           retained_workspace_before,
-          bytes,
+          retained_workspace_total_bytes(retained),
           "batch planner retained workspace before round");
     }
     report.round_planned_retained_output_before_bytes[round] = retained_before;
@@ -607,7 +653,7 @@ inline void finalize_batch_planner_global_estimates(
         continue;
       }
       if (batch.stream_index >= retained_workspace_by_stream.size()) {
-        retained_workspace_by_stream.resize(batch.stream_index + 1, 0);
+        retained_workspace_by_stream.resize(batch.stream_index + 1);
       }
       round_decision_variable_bytes = common::checked_add(
           round_decision_variable_bytes,
@@ -617,11 +663,12 @@ inline void finalize_batch_planner_global_estimates(
           "batch planner round decision variable bytes");
       round_active_retained_workspace_before = common::checked_add(
           round_active_retained_workspace_before,
-          retained_workspace_by_stream[batch.stream_index],
+          retained_workspace_total_bytes(
+              retained_workspace_by_stream[batch.stream_index]),
           "batch planner round active retained workspace before bytes");
-      retained_workspace_by_stream[batch.stream_index] = std::max(
+      retained_workspace_by_stream[batch.stream_index] = merge_retained_workspace(
           retained_workspace_by_stream[batch.stream_index],
-          batch.estimated_retained_workspace_bytes);
+          batch_report_retained_workspace(batch));
     }
     if (round_active_retained_workspace_before > retained_workspace_before) {
       common::throw_invalid("batch planner retained workspace accounting invariant failed");
@@ -629,10 +676,10 @@ inline void finalize_batch_planner_global_estimates(
     const std::size_t round_inactive_retained_workspace =
         retained_workspace_before - round_active_retained_workspace_before;
     std::size_t retained_workspace_after = 0;
-    for (const std::size_t bytes : retained_workspace_by_stream) {
+    for (const auto& retained : retained_workspace_by_stream) {
       retained_workspace_after = common::checked_add(
           retained_workspace_after,
-          bytes,
+          retained_workspace_total_bytes(retained),
           "batch planner retained workspace after round");
     }
     report.round_planned_retained_workspace_after_bytes[round] =
@@ -661,10 +708,10 @@ inline void finalize_batch_planner_global_estimates(
   }
 
   std::size_t final_retained_workspace = 0;
-  for (const std::size_t bytes : retained_workspace_by_stream) {
+  for (const auto& retained : retained_workspace_by_stream) {
     final_retained_workspace = common::checked_add(
         final_retained_workspace,
-        bytes,
+        retained_workspace_total_bytes(retained),
         "batch planner final retained workspace bytes");
   }
   const std::size_t assembly_without_exp = common::checked_add(

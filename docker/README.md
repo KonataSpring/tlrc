@@ -186,12 +186,18 @@ automatically retries transient network failures twice.
 ## Run
 
 ```bash
+mkdir -p BM_results
+
 docker run --rm -it --gpus all --ipc=host \
   -v "$PWD/model":/workspace/model \
   -v "$PWD/dataset":/workspace/dataset \
   -v "$PWD/benchmarks":/workspace/benchmarks \
+  -v "$PWD/BM_results":/workspace/BM_results \
   tensor_cucomp_e2e:local
 ```
+
+The `BM_results` bind mount persists all benchmark result files and logs after
+the disposable container exits.
 
 Inside the container, choose the serving stack:
 

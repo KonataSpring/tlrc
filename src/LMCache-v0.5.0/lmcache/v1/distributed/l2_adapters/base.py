@@ -32,14 +32,6 @@ _EMPTY_BY_CACHE_SALT: Mapping[str, int] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
-class L2LoadResult:
-    """Load completion plus optional per-object bytes read."""
-
-    bitmap: "Bitmap"
-    bytes_read: list[int] = field(default_factory=list)
-
-
-@dataclass(frozen=True)
 class AdapterUsage:
     """Unified usage report for an L2 adapter.
 
@@ -353,19 +345,6 @@ class L2AdapterInterface(ABC):
             None is returned when the load task is not completed.
         """
         pass
-
-    def query_load_result_with_bytes(self, task_id: L2TaskId) -> L2LoadResult | None:
-        """Return load completion plus optional per-object byte counts.
-
-        Most adapters only expose the bitmap. tensor_cucomp can still validate
-        compact blobs from their in-buffer header, so the default wraps the bitmap
-        and leaves ``bytes_read`` empty. Adapters that can cheaply report exact
-        bytes read may override this method.
-        """
-        bitmap = self.query_load_result(task_id)
-        if bitmap is None:
-            return None
-        return L2LoadResult(bitmap=bitmap)
 
     #####################
     # Listener Interface

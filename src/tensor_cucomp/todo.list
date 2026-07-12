@@ -1,118 +1,84 @@
-tensor_cucomp optimization backlog
-=================================
+TensorCuComp roadmap
+====================
 
-E2E serving bottlenecks and optimization
-----------------------------------------
-[ ] 1. Reduce synchronous store-side compression cost in the serving E2E path.
-    - Current SCBench/L1-48GB report runs show the store critical path is
-      dominated by the nvCOMP HIGH_LEVEL compression completion wait, not by split,
-      batch planning, or final package assembly.
-    - Representative single-stream ANS run:
-      `split_compress` report total is about 46 s across the measured store
-      workload, with split around 0.3 s, package assembly around 0.3 s, and
-      the HIGH_LEVEL/nvCOMP completion wait around 45 s.
-    - Treat this as the first store-side optimization target. Avoid spending
-      more engineering effort on split or package assembly unless new reports
-      show those phases becoming material.
-    - Validate chunk-size choices carefully. `codec_chunk_size=131072` reduces
-      estimated batch bytes and scratch slightly and may improve compression
-      enqueue time, but the current E2E data does not show a decisive wall-time
-      win over 65536.
-    - Candidate follow-ups:
-      * Compare ANS/Bitcomp/ZSTD/DEFLATE/GDEFLATE store phase reports under the
-        same LMCache workload.
-      * Sweep 64 KiB / 128 KiB / 256 KiB codec chunks with report enabled.
-      * Keep compression ratio, scratch peak, OOM retry count, and store
-        latency in the same comparison.
+Current baseline
+----------------
+- The C++ and Python core APIs are synchronous. A returned compression package
+  or restored tensor set is ready for immediate use.
+- The default core path is LOW_LEVEL + SINGLE_STREAM with bounded-memory batch
+  planning and workspace reuse.
+- LMCache compressed-at-rest integration is complete. vLLM and SGLang can use
+  TensorCuComp through LMCache MP without changing their raw GPU attention
+  layouts.
 
-[ ] 2. Add serving-layer async store compression to hide store cost from the
-       user-visible response path.
-    - tensor_cucomp core APIs should stay synchronous: returned packages are
-      ready, and restored tensors are ready.
-    - The async behavior belongs in the LMCache/serving integration layer:
-      gather KV -> mark cache object pending -> run `tensors_split_compress`
-      on a background CUDA stream/worker -> publish ready compressed object.
-    - Retrieve policy for pending objects must be explicit:
-      pending hit is either treated as a miss/recompute, waits up to a bounded
-      timeout, or uses a stale ready generation if one exists.
-    - Eviction must understand pending objects:
-      cancel or drop pending work safely, protect ready objects with normal
-      refcounts, and avoid publishing compressed blobs for evicted keys.
-    - Goal: hide the measured store compression wait behind model execution
-      and reduce TTFT/latency impact while preserving exact KV contents.
+Remaining work
+--------------
+[ ] 1. Evaluate and, if justified, add serving-layer asynchronous store
+       compression.
+    Goal:
+    - Overlap LMCache KV compression with subsequent model execution instead
+      of extending the user-visible store critical path.
 
-[ ] 3. Tune MULTI_STREAM compression for throughput instead of only memory
-       safety.
-    - Current E2E data shows MULTI_STREAM can be truly concurrent but may
-      over-fragment work: more tensor_cucomp batches, smaller nvCOMP batches,
-      higher package assembly time, and worse store/retrieve latency than
-      SINGLE_STREAM for the tested ANS/HIGH_LEVEL workload.
-    - Do not make MULTI_STREAM the default for store-side serving until the
-      planner can avoid this batch-count blow-up.
-    - Candidate fixes:
-      * Add a throughput-oriented stream-count cap based on task count and
-        estimated batch size.
-      * Preserve larger per-stream nvCOMP batches when memory budget allows.
-      * Coalesce final assembly copies more aggressively for multistream.
-      * Compare stream_count=2/4/8 under identical store workloads.
-    - Recommended current default: SINGLE_STREAM unless memory pressure
-      requires multi-stream scheduling.
+    Boundary:
+    - Keep TensorCuComp core APIs synchronous.
+    - Implement scheduling, publication, cancellation, and backpressure in the
+      LMCache/serving integration layer.
 
-[ ] 4. Validate nvCOMP batched parallelism and chunk-size behavior with focused
-       microbenchmarks.
-    - The code uses nvCOMP batched managers correctly, and each tensor_cucomp
-      batch is submitted as a vector/batch to nvCOMP rather than as per-tensor
-      serial calls.
-    - Official batched APIs imply batched processing and internal chunked GPU
-      work, but they do not promise that every buffer and every chunk is always
-      fully concurrent on all algorithms, sizes, and GPUs.
-    - Add a small benchmark that holds total bytes fixed while varying:
-      tensor count, per-tensor size, codec chunk size, algorithm, and stream
-      count.
-    - Use it to decide whether larger codec chunks or fewer/larger external
-      batches improve throughput without harming memory control.
+    Required lifecycle:
+    - Represent each store as queued -> compressing -> ready, failed, or
+      cancelled.
+    - Publish a compressed cache object only after its CUDA work and package
+      writes have completed successfully.
+    - Define pending-hit behavior explicitly: recompute, bounded wait, or use a
+      previous ready generation.
+    - Prevent stale completion from publishing an object after replacement or
+      eviction, for example with per-key generations or cancellation tokens.
+    - Bound worker queues and GPU staging ownership; fall back to synchronous
+      backpressure rather than allowing unbounded memory growth.
 
-Serving framework integration
------------------------------
-[ ] 5. Add native SGLang HiCache compressed-at-rest integration.
-    - LMCache compressed L1 is the completed mainline integration path:
-      vLLM/SGLang can hand KV blocks to LMCache, LMCache stores compact
-      tensor_cucomp objects, and hits restore back into the framework's native
-      raw GPU KV layout.
-    - Remaining framework work is the direct SGLang/HiCache route, for cases
-      where we want HiCache itself to own compressed KV objects without going
-      through LMCache.
-    - Keep SGLang's raw GPU attention path unchanged. Compression starts only
-      after KV blocks leave the framework-owned raw GPU KV cache; restore
-      finishes before the blocks are published back to attention.
-    - Required HiCache changes:
-      * Add compressed host/storage handles to HiCache node or component
-        metadata. The compressed object must carry payload bytes plus logical
-        KV metadata such as shape, dtype, layout, token count, original bytes,
-        and compressed bytes.
-      * Change `write_backup` / `HiCacheController.write` from raw GPU KV ->
-        raw host page indices to raw GPU KV -> tensor_cucomp compression ->
-        compressed object handle.
-      * Change `load_back` / `HiCacheController.load` to restore compressed
-        objects into newly allocated raw GPU KV indices, then publish those
-        indices back to the radix tree.
-      * Update host/cache capacity accounting, eviction, and quota decisions to
-        use compressed object bytes where appropriate instead of raw page/token
-        counts.
-      * Update prefetch and write-back logic so compressed objects have clear
-        pending/ready/error lifetimes.
-      * Add metrics for compressed bytes, original bytes, compression ratio,
-        store latency, restore latency, hit/miss behavior, and eviction causes.
-    - Safer incremental route: first implement tensor_cucomp as a HiCache
-      storage-tier backend or wrapper. This validates compressed storage-tier
-      behavior but does not reduce raw HiCache host-pool residency.
-    - Full route: make compressed host objects first-class HiCache residents,
-      so local CPU, remote CPU, and storage tiers can all hold compact
-      tensor_cucomp objects without changing raw GPU attention semantics.
+    Acceptance criteria:
+    - Preserve bit-exact KV restoration and existing eviction/quota semantics.
+    - Show lower request latency or TTFT under continuous serving without
+      reducing hit rate or introducing leaked/pending objects at shutdown.
+    - Compare against the current synchronous LOW_LEVEL + SINGLE_STREAM path
+      under identical LMCache workloads.
 
-Design notes
-------------
-- Public APIs should remain synchronous: returned packages and output tensors
-  are ready to use.
-- SM-payload compression is intentionally not tracked for now because expected
-  benefit is low relative to format and metadata complexity.
+[ ] 2. Add native SGLang HiCache compressed-at-rest integration.
+    Goal:
+    - Let HiCache own compact TensorCuComp objects directly, without routing
+      those objects through LMCache.
+    - Keep SGLang's raw GPU attention cache unchanged; compression begins only
+      after a KV block leaves that cache, and restoration finishes before a
+      block is published back to attention.
+
+    Incremental path:
+    - First implement TensorCuComp as a HiCache storage-tier backend or wrapper.
+      This validates compressed write-back and load-back while retaining the
+      existing raw host-pool residency model.
+
+    Full path:
+    - Make compressed host objects first-class HiCache residents so local CPU,
+      remote CPU, and storage tiers account for physical compressed bytes.
+
+    Required changes:
+    - Add compressed object handles and logical KV metadata to HiCache nodes or
+      components.
+    - Route write-back through split-compress and load-back through
+      decompress-merge into newly allocated raw GPU KV indices.
+    - Make capacity, eviction, quota, prefetch, and write-back decisions aware
+      of compressed object sizes and pending/ready/error lifetimes.
+    - Record original bytes, compressed bytes, compression ratio, store and
+      restore latency, hit/miss behavior, and eviction causes.
+
+    Acceptance criteria:
+    - Preserve SGLang output correctness and radix-cache publication ordering.
+    - Demonstrate increased effective host/storage cache capacity at a fixed
+      physical budget without regressing lifecycle safety.
+
+Scope decisions
+---------------
+- Compressing the SM payload is not planned; its expected capacity benefit does
+  not currently justify the additional format and metadata complexity.
+- MULTI_STREAM and focused nvCOMP microbenchmarks are not active roadmap items.
+  They remain available as implementation and diagnostic capabilities rather
+  than paper-matrix requirements.

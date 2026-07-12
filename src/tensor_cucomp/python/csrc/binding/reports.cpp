@@ -129,6 +129,9 @@ void bind_reports(py::module_& m) {
           "estimated_pack_phase_bytes",
           &BatchPlannerBatchReport::estimated_pack_phase_bytes)
       .def_readwrite(
+          "estimated_compact_phase_bytes",
+          &BatchPlannerBatchReport::estimated_compact_phase_bytes)
+      .def_readwrite(
           "estimated_split_phase_bytes",
           &BatchPlannerBatchReport::estimated_split_phase_bytes)
       .def_readwrite(

@@ -26,7 +26,12 @@ struct BatchedCodecOptions {
 
   int workspace_reuse = 0;
   int collect_scratch_metrics = 0;
-  int force_high_level_single_buffer_decompress = 0;
+
+  // Internal execution hint. A backend may place all exact-size tensor
+  // outputs for one codec batch in a single owning allocation while exposing
+  // non-owning per-tensor views through device_chunks. SINGLE_STREAM enables
+  // this; MULTI_STREAM and SEQUENTIAL keep their native ownership models.
+  int aggregate_compressed_outputs = 0;
 };
 
 struct BatchedInputBufferView {
@@ -48,10 +53,23 @@ struct ScratchStats {
   std::size_t max_single_allocation_bytes = 0;
 };
 
+struct BatchedOwnedDeviceAllocation {
+  DeviceBuffer buffer{};
+  std::size_t tensor_begin = 0;
+  std::size_t tensor_end = 0;
+};
+
 struct BatchedCompressedBuffer {
+  // Non-owning tensor views consumed by the batched decompressor.
   std::vector<DeviceBuffer> device_chunks;
   std::vector<std::size_t> compressed_bytes;
   std::vector<std::vector<std::uint32_t>> low_level_subchunk_compressed_sizes;
+
+  // When non-empty, these allocations own the storage referenced by
+  // device_chunks. An OOM-retry result can contain more than one allocation.
+  // When empty, each non-null device_chunks entry owns its allocation for
+  // HIGH_LEVEL and non-aggregate LOW_LEVEL paths.
+  std::vector<BatchedOwnedDeviceAllocation> owned_device_allocations;
 };
 
 struct BatchedCodecResult {
@@ -95,11 +113,6 @@ BatchedCodecResult finalize_compress_device_buffers_batched(
     cudaStream_t stream,
     bool stream_already_synchronized = false);
 
-BatchedCodecResult compress_device_buffers_batched(
-    const std::vector<BatchedInputBufferView>& inputs,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream);
-
 BatchedCodecResult compress_device_buffers_batched_with_oom_retry(
     const std::vector<BatchedInputBufferView>& inputs,
     const BatchedCodecOptions& opts,
@@ -121,13 +134,6 @@ ScratchStats finalize_decompress_device_buffers_batched(
     PendingBatchedDecompression& pending,
     cudaStream_t stream,
     bool stream_already_synchronized = false);
-
-void decompress_device_buffers_batched(
-    const BatchedCompressedBuffer& compressed,
-    const std::vector<BatchedOutputBufferView>& outputs,
-    const std::vector<std::size_t>& uncompressed_bytes,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream);
 
 void decompress_device_buffers_batched_with_oom_retry(
     const BatchedCompressedBuffer& compressed,

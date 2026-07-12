@@ -153,7 +153,15 @@ TensorLayout layout_for_tensor(const torch::Tensor& tensor) {
 std::size_t byte_size_for_tensor_layout(
     TensorPrecision precision,
     const TensorLayout& layout) {
-  return tensor_cucomp::storage_element_size(precision) * layout.required_storage_elems();
+  const std::size_t element_bytes =
+      tensor_cucomp::storage_element_size(precision);
+  const std::size_t storage_elements = layout.required_storage_elems();
+  if (storage_elements != 0 &&
+      element_bytes >
+          std::numeric_limits<std::size_t>::max() / storage_elements) {
+    throw std::overflow_error("Tensor storage byte size overflows size_t.");
+  }
+  return element_bytes * storage_elements;
 }
 
 std::uint8_t* byte_ptr(torch::Tensor& tensor) {
@@ -165,7 +173,14 @@ const std::uint8_t* byte_ptr(const torch::Tensor& tensor) {
 }
 
 torch::Tensor owned_buffer_to_tensor(OwnedBuffer& buffer, int gpu) {
-  if (buffer.bytes == 0 || buffer.ptr == nullptr) {
+  if (buffer.bytes >
+      static_cast<std::size_t>(std::numeric_limits<int64_t>::max())) {
+    throw std::runtime_error(
+        "Package payload is too large to expose as a torch tensor.");
+  }
+  if (buffer.bytes == 0) {
+    const MemoryLocation location = buffer.location;
+    const int host_pinned = buffer.host_pinned;
     if (buffer.ptr != nullptr || buffer.bytes != 0 || buffer.owner) {
       free_owned_buffer_for_tensor_noexcept(buffer, gpu);
       buffer.ptr = nullptr;
@@ -177,10 +192,13 @@ torch::Tensor owned_buffer_to_tensor(OwnedBuffer& buffer, int gpu) {
         {0},
         torch::TensorOptions()
             .dtype(torch::kUInt8)
-            .device(torch_device_for_location(buffer.location, gpu))
+            .device(torch_device_for_location(location, gpu))
             .pinned_memory(
-                buffer.location == MemoryLocation::HOST &&
-                buffer.host_pinned != 0));
+                location == MemoryLocation::HOST && host_pinned != 0));
+  }
+  if (buffer.ptr == nullptr) {
+    throw std::runtime_error(
+        "Internal error: non-empty OwnedBuffer has a null data pointer.");
   }
 
   if (buffer.location == MemoryLocation::DEVICE &&
@@ -191,11 +209,24 @@ torch::Tensor owned_buffer_to_tensor(OwnedBuffer& buffer, int gpu) {
         "be allocated by the PyTorch package buffer allocator.");
   }
 
+  auto* transferred = new OwnedBuffer(buffer);
+  // Transfer ownership before constructing the shared control block or the
+  // TensorImpl. Both operations may allocate and throw. Once the source is
+  // cleared, every exceptional path has exactly one owner: the shared_ptr
+  // constructor invokes its deleter if control-block allocation fails, and
+  // the shared_ptr itself owns the buffer if torch::from_blob fails.
+  buffer.ptr = nullptr;
+  buffer.bytes = 0;
+  buffer.ownership = BufferOwnership::EXTERNAL;
+  buffer.device = -1;
+  buffer.host_pinned = 0;
+  buffer.owner.reset();
+
   auto owned = std::shared_ptr<OwnedBuffer>(
-      new OwnedBuffer(buffer),
+      transferred,
       [gpu](OwnedBuffer* buf) {
         if (buf != nullptr) {
-          if (buf->ptr != nullptr || buf->bytes != 0) {
+          if (buf->ptr != nullptr || buf->bytes != 0 || buf->owner) {
             free_owned_buffer_for_tensor_noexcept(*buf, gpu);
           }
           delete buf;
@@ -203,7 +234,7 @@ torch::Tensor owned_buffer_to_tensor(OwnedBuffer& buffer, int gpu) {
       });
   auto options = torch::TensorOptions()
                       .dtype(torch::kUInt8)
-                      .device(torch_device_for_location(buffer.location, gpu));
+                      .device(torch_device_for_location(owned->location, gpu));
 
   auto deleter = [owned, gpu](void*) mutable {
     if (owned->ptr != nullptr || owned->bytes != 0) {
@@ -214,16 +245,10 @@ torch::Tensor owned_buffer_to_tensor(OwnedBuffer& buffer, int gpu) {
   };
 
   auto tensor = torch::from_blob(
-      buffer.ptr,
-      {static_cast<int64_t>(buffer.bytes)},
+      owned->ptr,
+      {static_cast<int64_t>(owned->bytes)},
       deleter,
       options);
-
-  buffer.ptr = nullptr;
-  buffer.bytes = 0;
-  buffer.ownership = BufferOwnership::EXTERNAL;
-  buffer.host_pinned = 0;
-  buffer.owner.reset();
   return tensor;
 }
 
@@ -271,12 +296,58 @@ bool has_torch_package_buffers(
   return state && state->exp_payload.defined() && state->sm_payload.defined();
 }
 
+void validate_torch_package_buffer(
+    const OwnedBuffer& buffer,
+    const torch::Tensor& tensor,
+    int gpu,
+    const char* field_name) {
+  if (!tensor.defined() || tensor.scalar_type() != torch::kUInt8 ||
+      !tensor.is_contiguous()) {
+    throw std::runtime_error(
+        std::string("Internal error: ") + field_name +
+        " must be a contiguous torch.uint8 tensor.");
+  }
+  if (!tensor.is_cuda() || tensor.get_device() != gpu) {
+    throw std::runtime_error(
+        std::string("Internal error: ") + field_name +
+        " was allocated on the wrong CUDA device.");
+  }
+  if (buffer.location != MemoryLocation::DEVICE ||
+      buffer.ownership != BufferOwnership::EXTERNAL ||
+      buffer.device != gpu) {
+    throw std::runtime_error(
+        std::string("Internal error: core ") + field_name +
+        " does not describe the PyTorch-owned CUDA allocation.");
+  }
+  if (tensor.numel() < 0 ||
+      static_cast<std::size_t>(tensor.numel()) != buffer.bytes) {
+    throw std::runtime_error(
+        std::string("Internal error: ") + field_name +
+        " byte size does not match the core package buffer.");
+  }
+  if (buffer.bytes != 0 && tensor.data_ptr() != buffer.ptr) {
+    throw std::runtime_error(
+        std::string("Internal error: ") + field_name +
+        " pointer does not match the core package buffer.");
+  }
+}
+
 PyCompressionPackage package_from_result_buffers(
     tensor_cucomp::CompressionPackage& package,
     int gpu,
     const std::shared_ptr<PyTorchPackageBufferState>& torch_buffers) {
   PyCompressionPackage out;
   if (has_torch_package_buffers(torch_buffers)) {
+    validate_torch_package_buffer(
+        package.exp_payload,
+        torch_buffers->exp_payload,
+        gpu,
+        "EXP payload");
+    validate_torch_package_buffer(
+        package.sm_payload,
+        torch_buffers->sm_payload,
+        gpu,
+        "SM payload");
     out.exp_payload = torch_buffers->exp_payload;
     out.sm_payload = torch_buffers->sm_payload;
   } else {

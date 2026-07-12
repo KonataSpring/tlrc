@@ -33,6 +33,16 @@ struct BatchMemoryPlanner {
   mutable std::unordered_map<std::string, std::size_t> workspace_cache;
 };
 
+struct BatchMemoryRetainedWorkspace {
+  std::size_t codec_bytes = 0;
+  std::size_t aux_bytes = 0;
+  std::size_t intermediate_bytes = 0;
+  std::size_t pack_tensor_bytes = 0;
+  std::size_t pack_subchunk_bytes = 0;
+  std::size_t compaction_bytes = 0;
+  std::size_t bound_output_bytes = 0;
+};
+
 struct BatchMemoryEstimateBreakdown {
   std::size_t exp_tmp_bytes = 0;
   std::size_t sm_tmp_bytes = 0;
@@ -42,8 +52,10 @@ struct BatchMemoryEstimateBreakdown {
   std::size_t aux_bytes = 0;
   std::size_t retained_output_bytes = 0;
   std::size_t retained_workspace_bytes = 0;
+  BatchMemoryRetainedWorkspace retained_workspace;
   std::size_t non_workspace_variable_bytes = 0;
   std::size_t pack_phase_bytes = 0;
+  std::size_t compact_phase_bytes = 0;
   std::size_t split_phase_bytes = 0;
   std::size_t codec_phase_bytes = 0;
   std::size_t variable_bytes = 0;
@@ -79,7 +91,18 @@ BatchMemoryEstimateBreakdown estimate_batch_memory_breakdown(
 
 std::size_t estimate_batch_decision_variable_bytes(
     const BatchMemoryEstimateBreakdown& breakdown,
-    std::size_t retained_workspace_before_this_stream);
+    const BatchMemoryRetainedWorkspace& retained_workspace_before_this_stream);
+
+BatchMemoryRetainedWorkspace merge_retained_workspace(
+    const BatchMemoryRetainedWorkspace& retained,
+    const BatchMemoryEstimateBreakdown& breakdown);
+
+BatchMemoryRetainedWorkspace merge_retained_workspace(
+    const BatchMemoryRetainedWorkspace& retained,
+    const BatchMemoryRetainedWorkspace& required);
+
+std::size_t retained_workspace_total_bytes(
+    const BatchMemoryRetainedWorkspace& retained);
 
 std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
     const BatchMemoryPlanner& planner,

@@ -85,6 +85,8 @@ target_include_directories(
   PUBLIC
     $<BUILD_INTERFACE:${TENSOR_CUCOMP_PUBLIC_INCLUDE_DIR}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    $<BUILD_INTERFACE:${TENSOR_CUCOMP_PRIVATE_INCLUDE_DIR}>
 )
 
 target_link_libraries(
@@ -100,6 +102,7 @@ tensor_cucomp_apply_cuda_target_defaults(tensor_split_merge_codec)
 # ------------------------------------------------------------------------------
 
 set(TENSOR_CUCOMP_CORE_SOURCES
+  src/common/device_scalar.cu
   src/common/memory.cpp
   src/common/runtime_info.cpp
   src/common/workspace_pool.cpp
@@ -113,6 +116,7 @@ set(TENSOR_CUCOMP_CORE_SOURCES
   src/nvcomp_codec/batched/compress.cpp
   src/nvcomp_codec/batched/decompress.cpp
   src/nvcomp_codec/batched/pending.cpp
+  src/nvcomp_codec/high_level/batch_output_compaction.cu
   src/nvcomp_codec/high_level/compress.cpp
   src/nvcomp_codec/high_level/decompress.cpp
   src/nvcomp_codec/high_level/scratch_tracker.cpp

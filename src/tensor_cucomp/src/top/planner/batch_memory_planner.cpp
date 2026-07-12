@@ -1,5 +1,6 @@
 #include "top/planner/batch_memory_planner.h"
 
+#include "nvcomp_codec/high_level/batch_output_compaction.h"
 #include "nvcomp_codec/low_level/batched_state.h"
 #include "common/common_internal.h"
 #include "top/planner/backend_selection.h"
@@ -7,6 +8,7 @@
 #include "top/planner/workspace_queries.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -26,15 +28,31 @@ std::size_t chunk_count_for_bytes(std::size_t bytes, std::size_t chunk_size) {
 struct BatchStats {
   std::size_t active_count = 0;
   std::size_t exp_bytes = 0;
+  std::size_t exp_arena_bytes = 0;
   std::size_t sm_bytes = 0;
   std::size_t stored_bytes = 0;
   std::size_t output_bound_bytes = 0;
+  std::size_t output_bound_arena_bytes = 0;
   std::uint8_t output_bound_source_mask = kBoundSourceNone;
-  std::size_t intermediate_chunk_bound_bytes = 0;
   std::size_t intermediate_chunk_slab_bound_bytes = 0;
   std::size_t chunk_count = 0;
   std::size_t max_chunk_bytes = 0;
 };
+
+std::size_t aligned_append(
+    std::size_t cursor,
+    std::size_t bytes,
+    std::size_t alignment,
+    const char* what) {
+  if (bytes == 0) {
+    return cursor;
+  }
+  const std::size_t remainder = cursor % alignment;
+  if (remainder != 0) {
+    cursor = common::checked_add(cursor, alignment - remainder, what);
+  }
+  return common::checked_add(cursor, bytes, what);
+}
 
 void add_task_to_batch_stats(
     const BatchMemoryPlanner& planner,
@@ -47,6 +65,11 @@ void add_task_to_batch_stats(
   const std::size_t chunk_size = std::max<std::size_t>(1, planner.codec_opts.chunk_size);
   const BatchMemoryTask& task = planner.tasks[task_index];
   stats.exp_bytes = common::checked_add(stats.exp_bytes, task.exp_logical_bytes, "batch exp bytes");
+  stats.exp_arena_bytes = aligned_append(
+      stats.exp_arena_bytes,
+      task.exp_logical_bytes,
+      alignof(std::max_align_t),
+      "batch EXP arena bytes");
   stats.sm_bytes = common::checked_add(stats.sm_bytes, task.sm_logical_bytes, "batch sm bytes");
   stats.stored_bytes = common::checked_add(stats.stored_bytes, task.exp_stored_bytes, "batch stored bytes");
   if (task_index < planner.compress_output_bound_bytes.size()) {
@@ -54,22 +77,22 @@ void add_task_to_batch_stats(
         stats.output_bound_bytes,
         planner.compress_output_bound_bytes[task_index],
         "batch output bound bytes");
+    stats.output_bound_arena_bytes = aligned_append(
+        stats.output_bound_arena_bytes,
+        planner.compress_output_bound_bytes[task_index],
+        8,
+        "batch packed output arena bytes");
   }
   if (task_index < planner.compress_output_bound_sources.size()) {
     const std::uint8_t source_mask = planner.compress_output_bound_sources[task_index];
     stats.output_bound_source_mask |= source_mask;
     if ((source_mask & kBoundSourceLowLevel) != 0) {
-      stats.intermediate_chunk_bound_bytes = common::checked_add(
-          stats.intermediate_chunk_bound_bytes,
-          nvcomp_codec::low_level_intermediate_chunk_bound_bytes(
-              planner.codec_opts,
-              task.exp_logical_bytes),
-          "batch low-level intermediate chunk bound bytes");
-      stats.intermediate_chunk_slab_bound_bytes = common::checked_add(
+      stats.intermediate_chunk_slab_bound_bytes = aligned_append(
           stats.intermediate_chunk_slab_bound_bytes,
           nvcomp_codec::low_level_intermediate_chunk_slab_bound_bytes(
               planner.codec_opts,
               task.exp_logical_bytes),
+          8,
           "batch low-level intermediate chunk slab bound bytes");
     }
   }
@@ -161,10 +184,21 @@ BatchMemoryEstimateBreakdown make_compress_breakdown(
   BatchMemoryEstimateBreakdown out;
   const bool uses_low_level =
       (stats.output_bound_source_mask & kBoundSourceLowLevel) != 0;
-  out.exp_tmp_bytes = stats.exp_bytes;
-  out.sm_tmp_bytes = stats.sm_bytes;
-  out.compressed_output_bound_bytes = stats.output_bound_bytes;
-  out.retained_output_bytes = stats.output_bound_bytes;
+  const bool uses_single_stream_arena =
+      planner.scheduler_opts.execution_mode == ExecutionMode::SINGLE_STREAM;
+  out.exp_tmp_bytes =
+      uses_single_stream_arena ? stats.exp_arena_bytes : stats.exp_bytes;
+  // SERIAL and SINGLE_STREAM write SM directly into their already-accounted
+  // final payload. MULTI_STREAM retains its per-task SM scratch path.
+  out.sm_tmp_bytes =
+      planner.scheduler_opts.execution_mode != ExecutionMode::MULTI_STREAM
+          ? 0
+          : stats.sm_bytes;
+  out.compressed_output_bound_bytes =
+      uses_single_stream_arena
+          ? stats.output_bound_arena_bytes
+          : stats.output_bound_bytes;
+  out.retained_output_bytes = out.compressed_output_bound_bytes;
   out.nvcomp_workspace_bytes = query_planner_compress_temp_bytes_cached(
       planner,
       stats.chunk_count,
@@ -185,19 +219,24 @@ BatchMemoryEstimateBreakdown make_compress_breakdown(
         nvcomp_codec::low_level_pack_workspace_bound_bytes(
             stats.active_count,
             stats.chunk_count);
+    const std::size_t pack_tensor_workspace_bytes =
+        nvcomp_codec::low_level_pack_tensor_workspace_bound_bytes(
+            stats.active_count);
+    const std::size_t pack_subchunk_workspace_bytes =
+        nvcomp_codec::low_level_pack_subchunk_workspace_bound_bytes(
+            stats.chunk_count);
     const std::size_t intermediate_slab_bytes =
         stats.intermediate_chunk_slab_bound_bytes;
     if (planner.scheduler_opts.workspace_reuse != 0) {
-      out.retained_workspace_bytes = common::checked_add(
-          common::checked_add(
-              intermediate_slab_bytes,
-              out.nvcomp_workspace_bytes,
-              "LOW_LEVEL retained workspace intermediate+nvCOMP"),
-          common::checked_add(
-              out.aux_bytes,
-              pack_workspace_bytes,
-              "LOW_LEVEL retained workspace aux+pack"),
-          "LOW_LEVEL retained session workspace bytes");
+      out.retained_workspace.codec_bytes = out.nvcomp_workspace_bytes;
+      out.retained_workspace.aux_bytes = out.aux_bytes;
+      out.retained_workspace.intermediate_bytes = intermediate_slab_bytes;
+      out.retained_workspace.pack_tensor_bytes =
+          pack_tensor_workspace_bytes;
+      out.retained_workspace.pack_subchunk_bytes =
+          pack_subchunk_workspace_bytes;
+      out.retained_workspace_bytes = retained_workspace_total_bytes(
+          out.retained_workspace);
     }
     out.codec_phase_bytes = compress_codec_phase_bytes(
         out.exp_tmp_bytes,
@@ -244,8 +283,94 @@ BatchMemoryEstimateBreakdown make_compress_breakdown(
       out.compressed_output_bound_bytes,
       out.nvcomp_workspace_bytes,
       out.aux_bytes);
-  out.variable_bytes = std::max(out.split_phase_bytes, out.codec_phase_bytes);
-  out.non_workspace_variable_bytes = out.variable_bytes;
+  const bool reuse_high_level_staging =
+      planner.scheduler_opts.workspace_reuse != 0;
+  // nvCOMP managers retain their internal GPU scratch until
+  // deallocate_gpu_mem() or manager destruction, independently of the
+  // tensor_cucomp workspace-reuse policy.
+  out.retained_workspace.codec_bytes = out.nvcomp_workspace_bytes;
+  if (reuse_high_level_staging) {
+    out.retained_workspace.aux_bytes = out.aux_bytes;
+  }
+  if (uses_single_stream_arena) {
+    const std::size_t descriptor_bytes =
+        nvcomp_codec::high_level::high_level_batch_compaction_device_workspace_bytes(
+            stats.active_count);
+    out.compact_phase_bytes = common::checked_add(
+        common::checked_add(
+            common::checked_add(
+                out.exp_tmp_bytes,
+                out.compressed_output_bound_bytes,
+                "HIGH_LEVEL compact phase input+bound arena"),
+            out.compressed_output_bound_bytes,
+            "HIGH_LEVEL compact phase exact output slab bound"),
+        common::checked_add(
+            common::checked_add(
+                out.nvcomp_workspace_bytes,
+                out.aux_bytes,
+                "HIGH_LEVEL compact phase retained codec workspace"),
+            descriptor_bytes,
+            "HIGH_LEVEL compact phase descriptor workspace"),
+        "HIGH_LEVEL compact phase bytes");
+    if (reuse_high_level_staging) {
+      out.retained_workspace.compaction_bytes = descriptor_bytes;
+      out.retained_workspace.bound_output_bytes =
+          out.compressed_output_bound_bytes;
+      const std::size_t codec_non_workspace_bytes = out.exp_tmp_bytes;
+      const std::size_t compact_non_workspace_bytes = common::checked_add(
+          out.exp_tmp_bytes,
+          out.compressed_output_bound_bytes,
+          "HIGH_LEVEL compact non-workspace bytes");
+      out.non_workspace_variable_bytes = std::max(
+          out.split_phase_bytes,
+          std::max(
+              codec_non_workspace_bytes,
+              compact_non_workspace_bytes));
+    } else {
+      const std::size_t codec_non_workspace_bytes = common::checked_add(
+          common::checked_add(
+              out.exp_tmp_bytes,
+              out.compressed_output_bound_bytes,
+              "HIGH_LEVEL codec non-workspace input+output"),
+          out.aux_bytes,
+          "HIGH_LEVEL codec non-workspace aux");
+      const std::size_t compact_non_workspace_bytes = common::checked_add(
+          common::checked_add(
+              common::checked_add(
+                  out.exp_tmp_bytes,
+                  out.compressed_output_bound_bytes,
+                  "HIGH_LEVEL compact non-workspace input+bound"),
+              out.compressed_output_bound_bytes,
+              "HIGH_LEVEL compact non-workspace exact output"),
+          common::checked_add(
+              out.aux_bytes,
+              descriptor_bytes,
+              "HIGH_LEVEL compact non-workspace aux+descriptor"),
+          "HIGH_LEVEL compact non-workspace bytes");
+      out.non_workspace_variable_bytes = std::max(
+          out.split_phase_bytes,
+          std::max(codec_non_workspace_bytes, compact_non_workspace_bytes));
+    }
+  } else {
+    const std::size_t codec_non_workspace_bytes = common::checked_add(
+        common::checked_add(
+            out.exp_tmp_bytes,
+            out.compressed_output_bound_bytes,
+            "HIGH_LEVEL codec non-workspace input+output"),
+        reuse_high_level_staging ? 0 : out.aux_bytes,
+        "HIGH_LEVEL codec non-workspace aux");
+    out.non_workspace_variable_bytes = std::max(
+        out.split_phase_bytes,
+        codec_non_workspace_bytes);
+  }
+  out.retained_workspace_bytes = retained_workspace_total_bytes(
+      out.retained_workspace);
+  out.variable_bytes = std::max(
+      out.split_phase_bytes,
+      std::max(out.codec_phase_bytes, out.compact_phase_bytes));
+  if (out.non_workspace_variable_bytes == 0) {
+    out.non_workspace_variable_bytes = out.variable_bytes;
+  }
   out.bound_source = bound_source_mask_to_string(stats.output_bound_source_mask);
   return out;
 }
@@ -254,7 +379,10 @@ BatchMemoryEstimateBreakdown make_decompress_breakdown(
     const BatchMemoryPlanner& planner,
     const BatchStats& stats) {
   BatchMemoryEstimateBreakdown out;
-  out.exp_tmp_bytes = stats.exp_bytes;
+  out.exp_tmp_bytes =
+      (planner.scheduler_opts.execution_mode == ExecutionMode::SINGLE_STREAM)
+          ? stats.exp_arena_bytes
+          : stats.exp_bytes;
   out.exp_stored_bytes = stats.stored_bytes;
   out.nvcomp_workspace_bytes = query_planner_decompress_temp_bytes_cached(
       planner,
@@ -267,11 +395,16 @@ BatchMemoryEstimateBreakdown make_decompress_breakdown(
       ? low_level_aux_device_bytes(stats.chunk_count)
       : high_level_aux_device_bytes(stats.active_count);
   if (uses_low_level && planner.scheduler_opts.workspace_reuse != 0) {
-    out.retained_workspace_bytes = common::checked_add(
-        out.nvcomp_workspace_bytes,
-        out.aux_bytes,
-        "LOW_LEVEL decompress retained session workspace bytes");
+    out.retained_workspace.codec_bytes = out.nvcomp_workspace_bytes;
+    out.retained_workspace.aux_bytes = out.aux_bytes;
+  } else if (!uses_low_level) {
+    out.retained_workspace.codec_bytes = out.nvcomp_workspace_bytes;
+    if (planner.scheduler_opts.workspace_reuse != 0) {
+      out.retained_workspace.aux_bytes = out.aux_bytes;
+    }
   }
+  out.retained_workspace_bytes = retained_workspace_total_bytes(
+      out.retained_workspace);
   out.codec_phase_bytes = common::checked_add(
       common::checked_add(
           out.exp_tmp_bytes,
@@ -280,8 +413,16 @@ BatchMemoryEstimateBreakdown make_decompress_breakdown(
       out.aux_bytes,
       "decompress breakdown aux");
   out.variable_bytes = out.codec_phase_bytes;
-  out.non_workspace_variable_bytes =
-      (out.retained_workspace_bytes == 0) ? out.variable_bytes : out.exp_tmp_bytes;
+  if (out.retained_workspace_bytes == 0) {
+    out.non_workspace_variable_bytes = out.variable_bytes;
+  } else {
+    out.non_workspace_variable_bytes = common::checked_add(
+        out.exp_tmp_bytes,
+        (!uses_low_level && planner.scheduler_opts.workspace_reuse == 0)
+            ? out.aux_bytes
+            : 0,
+        "decompress non-workspace variable bytes");
+  }
   out.bound_source = "none";
   return out;
 }
@@ -365,9 +506,20 @@ std::size_t estimate_compress_retained_output_bound_bytes(
   if (planner.operation != BatchMemoryOperation::COMPRESS) {
     return 0;
   }
+  const bool aggregate_outputs =
+      planner.scheduler_opts.execution_mode == ExecutionMode::SINGLE_STREAM;
   std::size_t total = 0;
   for (const std::size_t bytes : planner.compress_output_bound_bytes) {
-    total = common::checked_add(total, bytes, "estimated retained EXP output bytes");
+    total = aggregate_outputs
+                ? aligned_append(
+                      total,
+                      bytes,
+                      8,
+                      "estimated retained EXP output bytes")
+                : common::checked_add(
+                      total,
+                      bytes,
+                      "estimated retained EXP output bytes");
   }
   return total;
 }
@@ -418,17 +570,87 @@ BatchMemoryEstimateBreakdown estimate_batch_memory_breakdown(
 
 std::size_t estimate_batch_decision_variable_bytes(
     const BatchMemoryEstimateBreakdown& breakdown,
-    std::size_t retained_workspace_before_this_stream) {
-  if (breakdown.retained_workspace_bytes == 0) {
+    const BatchMemoryRetainedWorkspace& retained_workspace_before_this_stream) {
+  if (breakdown.retained_workspace_bytes == 0 &&
+      retained_workspace_total_bytes(
+          retained_workspace_before_this_stream) == 0) {
     return breakdown.variable_bytes;
   }
-  const std::size_t active_workspace_bytes = std::max(
-      retained_workspace_before_this_stream,
-      breakdown.retained_workspace_bytes);
+  const BatchMemoryRetainedWorkspace active_workspace =
+      merge_retained_workspace(
+          retained_workspace_before_this_stream,
+          breakdown);
   return common::checked_add(
       breakdown.non_workspace_variable_bytes,
-      active_workspace_bytes,
+      retained_workspace_total_bytes(active_workspace),
       "batch memory decision non-workspace+workspace bytes");
+}
+
+BatchMemoryRetainedWorkspace merge_retained_workspace(
+    const BatchMemoryRetainedWorkspace& retained,
+    const BatchMemoryEstimateBreakdown& breakdown) {
+  return merge_retained_workspace(retained, breakdown.retained_workspace);
+}
+
+BatchMemoryRetainedWorkspace merge_retained_workspace(
+    const BatchMemoryRetainedWorkspace& retained,
+    const BatchMemoryRetainedWorkspace& required) {
+  BatchMemoryRetainedWorkspace merged = retained;
+  merged.codec_bytes = std::max(
+      merged.codec_bytes,
+      required.codec_bytes);
+  merged.aux_bytes = std::max(
+      merged.aux_bytes,
+      required.aux_bytes);
+  merged.intermediate_bytes = std::max(
+      merged.intermediate_bytes,
+      required.intermediate_bytes);
+  merged.pack_tensor_bytes = std::max(
+      merged.pack_tensor_bytes,
+      required.pack_tensor_bytes);
+  merged.pack_subchunk_bytes = std::max(
+      merged.pack_subchunk_bytes,
+      required.pack_subchunk_bytes);
+  merged.compaction_bytes = std::max(
+      merged.compaction_bytes,
+      required.compaction_bytes);
+  merged.bound_output_bytes = std::max(
+      merged.bound_output_bytes,
+      required.bound_output_bytes);
+  return merged;
+}
+
+std::size_t retained_workspace_total_bytes(
+    const BatchMemoryRetainedWorkspace& retained) {
+  std::size_t total = 0;
+  total = common::checked_add(
+      total,
+      retained.codec_bytes,
+      "retained codec workspace bytes");
+  total = common::checked_add(
+      total,
+      retained.aux_bytes,
+      "retained aux workspace bytes");
+  total = common::checked_add(
+      total,
+      retained.intermediate_bytes,
+      "retained intermediate workspace bytes");
+  total = common::checked_add(
+      total,
+      retained.pack_tensor_bytes,
+      "retained pack tensor workspace bytes");
+  total = common::checked_add(
+      total,
+      retained.pack_subchunk_bytes,
+      "retained pack subchunk workspace bytes");
+  total = common::checked_add(
+      total,
+      retained.compaction_bytes,
+      "retained compaction workspace bytes");
+  return common::checked_add(
+      total,
+      retained.bound_output_bytes,
+      "retained bound output workspace bytes");
 }
 
 std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
@@ -445,7 +667,7 @@ std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
   const std::size_t long_lived_bytes =
       estimate_compress_final_sm_payload_bytes(planner);
   std::size_t retained_before = 0;
-  std::size_t retained_workspace_before = 0;
+  BatchMemoryRetainedWorkspace retained_workspace_before;
 
   BatchCostAccumulator current;
   BatchMemoryEstimateBreakdown current_breakdown;
@@ -482,9 +704,9 @@ std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
           retained_before,
           current_breakdown.retained_output_bytes,
           "batch memory retained output after batch");
-      retained_workspace_before = std::max(
+      retained_workspace_before = merge_retained_workspace(
           retained_workspace_before,
-          current_breakdown.retained_workspace_bytes);
+          current_breakdown);
       begin = local;
       current.reset();
       current.add_task(planner, task_indices, local);

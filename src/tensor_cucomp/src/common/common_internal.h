@@ -83,31 +83,6 @@ inline void validate_range_within(
   }
 }
 
-inline void validate_external_device_pointer(void* ptr, const char* field_name, int expected_gpu) {
-  if (ptr == nullptr) return;
-  cudaPointerAttributes attr{};
-  cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
-  if (err != cudaSuccess) {
-    cudaGetLastError();
-    throw_invalid(std::string(field_name) + " must be a valid DEVICE pointer");
-  }
-#if CUDART_VERSION >= 10000
-  if (attr.type != cudaMemoryTypeDevice) {
-    throw_invalid(std::string(field_name) + " must be a DEVICE pointer");
-  }
-#else
-  if (attr.memoryType != cudaMemoryTypeDevice) {
-    throw_invalid(std::string(field_name) + " must be a DEVICE pointer");
-  }
-#endif
-  if (expected_gpu >= 0 && attr.device != expected_gpu) {
-    throw_invalid(
-        std::string(field_name) + " must belong to DEVICE ordinal " +
-        std::to_string(expected_gpu) + ", but got ordinal " +
-        std::to_string(attr.device));
-  }
-}
-
 inline bool metrics_enabled(const ReportOptions& opts) {
   return opts.generate_report != 0;
 }

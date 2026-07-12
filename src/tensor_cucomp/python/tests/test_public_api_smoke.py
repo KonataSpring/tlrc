@@ -238,6 +238,7 @@ def test_byte_budget_batch_planner_report_SINGLE_STREAM_smoke() -> None:
             int(batch.estimated_split_phase_bytes),
             int(batch.estimated_codec_phase_bytes),
             int(batch.estimated_pack_phase_bytes),
+            int(batch.estimated_compact_phase_bytes),
         )
         assert batch.estimated_bound_source == "low_level"
         assert int(batch.actual_scratch_peak_bytes) >= 0

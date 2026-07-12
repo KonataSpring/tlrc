@@ -35,34 +35,46 @@ void LowLevelBatchedSession::ensure_workspace(
     const std::vector<std::size_t>* chunk_output_bounds) {
   if (num_chunks > workspace_num_chunks_) {
     workspace_num_chunks_ = num_chunks;
+    const std::size_t pointer_table_bytes = checked_size_mul(
+        workspace_num_chunks_,
+        sizeof(void*),
+        "LOW_LEVEL session pointer table bytes");
+    const std::size_t size_table_bytes = checked_size_mul(
+        workspace_num_chunks_,
+        sizeof(std::size_t),
+        "LOW_LEVEL session size table bytes");
+    const std::size_t status_bytes = checked_size_mul(
+        workspace_num_chunks_,
+        sizeof(nvcompStatus_t),
+        "LOW_LEVEL session status table bytes");
     ensure_device_alloc(
         d_input_ptrs_,
-        workspace_num_chunks_ * sizeof(void*),
+        pointer_table_bytes,
         scratch_stats,
         stream_);
     ensure_device_alloc(
         d_input_sizes_,
-        workspace_num_chunks_ * sizeof(std::size_t),
+        size_table_bytes,
         scratch_stats,
         stream_);
     ensure_device_alloc(
         d_output_ptrs_,
-        workspace_num_chunks_ * sizeof(void*),
+        pointer_table_bytes,
         scratch_stats,
         stream_);
     ensure_device_alloc(
         d_output_sizes_,
-        workspace_num_chunks_ * sizeof(std::size_t),
+        size_table_bytes,
         scratch_stats,
         stream_);
     ensure_device_alloc(
         d_actual_uncomp_sizes_,
-        workspace_num_chunks_ * sizeof(std::size_t),
+        size_table_bytes,
         scratch_stats,
         stream_);
     ensure_device_alloc(
         d_statuses_,
-        workspace_num_chunks_ * sizeof(nvcompStatus_t),
+        status_bytes,
         scratch_stats,
         stream_);
     h_descriptor_slab_ =
@@ -76,8 +88,9 @@ void LowLevelBatchedSession::ensure_workspace(
     if (h_output_sizes_.count < workspace_num_chunks_) {
       h_output_sizes_ = PinnedSizeBuffer(workspace_num_chunks_);
     }
-    if (h_statuses_.size() < workspace_num_chunks_) {
-      h_statuses_.assign(workspace_num_chunks_, nvcompSuccess);
+    if (h_statuses_.bytes < status_bytes) {
+      h_statuses_ = PinnedByteBuffer(status_bytes);
+      h_statuses_ptr_ = static_cast<nvcompStatus_t*>(h_statuses_.ptr);
     }
   }
 
@@ -125,7 +138,7 @@ void LowLevelBatchedSession::ensure_workspace(
           reusable_outputs,
           device_,
           stream_,
-          /*synchronize_before_free=*/true);
+          /*synchronize_before_free=*/false);
     }
     if (chunk_output_bounds != nullptr &&
         chunk_output_bounds->size() == num_chunks) {
@@ -170,27 +183,9 @@ LowLevelBatchedSession::~LowLevelBatchedSession() {
       reusable_outputs,
       device_,
       stream_,
-      /*synchronize_before_free=*/true);
+      /*synchronize_before_free=*/false);
   chunk_bound_outputs_.clear();
   chunk_output_stride_bytes_ = 0;
-}
-
-BatchedCodecResult LowLevelBatchedSession::compress_batched(
-    const std::vector<BatchedInputBufferView>& inputs) {
-  return compress_device_buffers_batched_low_level(inputs, opts_, stream_, this);
-}
-
-void LowLevelBatchedSession::decompress_batched(
-    const BatchedCompressedBuffer& compressed,
-    const std::vector<BatchedOutputBufferView>& outputs,
-    const std::vector<std::size_t>& uncompressed_bytes) {
-  decompress_device_buffers_batched_low_level(
-      compressed,
-      outputs,
-      uncompressed_bytes,
-      opts_,
-      stream_,
-      this);
 }
 
 } // namespace tensor_cucomp::nvcomp_codec::low_level

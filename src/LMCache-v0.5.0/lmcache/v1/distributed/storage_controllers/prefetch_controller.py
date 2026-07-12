@@ -155,8 +155,6 @@ class InFlightPrefetchRequest:
     load_bytes_by_adapter: dict[int, int] = field(default_factory=dict)
     # Load phase: adapter_idx -> bitmap (populated as results arrive)
     load_results: dict[int, Bitmap] = field(default_factory=dict)
-    # Load phase: exact bytes read per ObjectKey, when the L2 adapter can report it.
-    load_bytes_read_by_key: dict[ObjectKey, int] = field(default_factory=dict)
     # Load phase: keys that were write-reserved in L1
     write_reserved_keys: list[ObjectKey] = field(default_factory=list)
     write_reserved_objs: dict[ObjectKey, MemoryObj] = field(default_factory=dict)
@@ -241,6 +239,10 @@ class PrefetchController(StorageControllerInterface):
         # Shadow counters for status reporting (updated in background loop)
         self._status_in_flight_count: int = 0
         self._status_pending_count: int = 0
+        # ------------------for lmcache+tensor_cucomp------------------
+        self._status_in_flight_high_watermark: int = 0
+        self._status_pending_high_watermark: int = 0
+        # ------------------for lmcache+tensor_cucomp------------------
         self._status_lookup_phase_count: int = 0
         self._status_load_phase_count: int = 0
 
@@ -463,6 +465,12 @@ class PrefetchController(StorageControllerInterface):
             "submission_queue_size": submission_queue_size,
             "pending_queue_size": self._status_pending_count,
             "in_flight_request_count": self._status_in_flight_count,
+            # ------------------for lmcache+tensor_cucomp------------------
+            "pending_queue_high_watermark": self._status_pending_high_watermark,
+            "in_flight_request_high_watermark": (
+                self._status_in_flight_high_watermark
+            ),
+            # ------------------for lmcache+tensor_cucomp------------------
             "lookup_phase_count": self._status_lookup_phase_count,
             "load_phase_count": self._status_load_phase_count,
             "completed_results_count": completed_results_count,
@@ -748,6 +756,12 @@ class PrefetchController(StorageControllerInterface):
             self._submission_queue = []
         self._pending_queue.extend(items)
         self._status_pending_count += len(items)
+        # ------------------for lmcache+tensor_cucomp------------------
+        self._status_pending_high_watermark = max(
+            self._status_pending_high_watermark,
+            self._status_pending_count,
+        )
+        # ------------------for lmcache+tensor_cucomp------------------
 
     def _start_pending_requests(self) -> None:
         """Start pending requests up to the max in-flight limit."""
@@ -801,6 +815,12 @@ class PrefetchController(StorageControllerInterface):
         )
         self._in_flight_requests[request_id] = request
         self._status_in_flight_count += 1
+        # ------------------for lmcache+tensor_cucomp------------------
+        self._status_in_flight_high_watermark = max(
+            self._status_in_flight_high_watermark,
+            self._status_in_flight_count,
+        )
+        # ------------------for lmcache+tensor_cucomp------------------
         self._status_lookup_phase_count += 1
 
         self._event_bus.publish(
@@ -887,6 +907,18 @@ class PrefetchController(StorageControllerInterface):
         oom_keys: list[ObjectKey] = []
         for key, (err, mem_obj) in write_results.items():
             if err == L1Error.SUCCESS and mem_obj is not None:
+                if (
+                    self._tensor_cucomp_controller is not None
+                    and not mem_obj.allow_variable_size_load()
+                ):
+                    logger.error(
+                        "Prefetch request %d: reserved object for %s does not "
+                        "support variable-size L2 loads",
+                        request.request_id,
+                        key,
+                    )
+                    l1_mgr.discard_new_write_reservations([key])
+                    continue
                 request.write_reserved_keys.append(key)
                 request.write_reserved_objs[key] = mem_obj
                 reserved_key_set.add(key)
@@ -930,8 +962,13 @@ class PrefetchController(StorageControllerInterface):
         if not trimmed_plan:
             # Nothing loadable after filtering
             if request.write_reserved_keys:
-                l1_mgr.finish_write(request.write_reserved_keys)
-                l1_mgr.delete(request.write_reserved_keys)
+                if self._tensor_cucomp_controller is not None:
+                    l1_mgr.discard_new_write_reservations(
+                        request.write_reserved_keys
+                    )
+                else:
+                    l1_mgr.finish_write(request.write_reserved_keys)
+                    l1_mgr.delete(request.write_reserved_keys)
             self._update_lookup_results(request.request_id, 0)
             self._event_bus.publish(
                 Event(
@@ -1066,30 +1103,10 @@ class PrefetchController(StorageControllerInterface):
             if adapter_idx not in signaled_adapters:
                 continue
             task_id = request.pending_load_tasks[adapter_idx]
-            result = self._l2_adapters[adapter_idx].query_load_result_with_bytes(
-                task_id
-            )
+            result = self._l2_adapters[adapter_idx].query_load_result(task_id)
             if result is None:
                 continue
-            request.load_results[adapter_idx] = result.bitmap
-            if result.bytes_read:
-                per_adapter_keys = request.load_plan[adapter_idx].gather(request.keys)
-                if len(result.bytes_read) == len(per_adapter_keys):
-                    for key, bytes_read in zip(
-                        per_adapter_keys,
-                        result.bytes_read,
-                        strict=True,
-                    ):
-                        request.load_bytes_read_by_key[key] = int(bytes_read)
-                else:
-                    logger.warning(
-                        "Prefetch request %d: adapter %d returned %d byte counts "
-                        "for %d loaded keys; falling back to blob header sizing",
-                        request.request_id,
-                        adapter_idx,
-                        len(result.bytes_read),
-                        len(per_adapter_keys),
-                    )
+            request.load_results[adapter_idx] = result
             del request.pending_load_tasks[adapter_idx]
             request.load_bytes_by_adapter.pop(adapter_idx, None)
 
@@ -1145,23 +1162,29 @@ class PrefetchController(StorageControllerInterface):
                 if storage_obj is None:
                     failed_keys.append(key)
                     continue
+                compressed_obj = None
+                owns_new_storage = False
                 try:
-                    compressed_obj, free_storage = (
+                    compressed_obj, owns_new_storage = (
                         self._tensor_cucomp_controller.compact_prefetched_blob(
                             storage_obj,
                             request.layout_desc,
-                            request.load_bytes_read_by_key.get(key),
                         )
                     )
                     if not l1_mgr.replace_write_locked_object(
                         key,
                         storage_obj,
                         compressed_obj,
-                        free_storage,
+                        owns_new_storage,
                     ):
                         raise RuntimeError(
                             f"failed to replace prefetched compressed blob for {key}"
                         )
+                    # Ownership has transferred to the write-locked L1 entry.
+                    # A later host allocation failure while updating the
+                    # result bookkeeping must not free the installed object.
+                    compressed_obj = None
+                    owns_new_storage = False
                     compressed_loaded_keys.append(key)
                     compressed_result_bitmap.set(global_i)
                 except Exception:
@@ -1171,6 +1194,11 @@ class PrefetchController(StorageControllerInterface):
                         request.request_id,
                         key,
                     )
+                    if compressed_obj is not None:
+                        self._tensor_cucomp_controller.discard_compacted_blob(
+                            compressed_obj,
+                            owns_new_storage,
+                        )
                     failed_keys.append(key)
             result_bitmap = compressed_result_bitmap
             loaded_keys = compressed_loaded_keys
@@ -1191,8 +1219,11 @@ class PrefetchController(StorageControllerInterface):
 
         # Clean up failed keys
         if failed_keys:
-            l1_mgr.finish_write(failed_keys)
-            l1_mgr.delete(failed_keys)
+            if self._tensor_cucomp_controller is not None:
+                l1_mgr.discard_new_write_reservations(failed_keys)
+            else:
+                l1_mgr.finish_write(failed_keys)
+                l1_mgr.delete(failed_keys)
 
         self._event_bus.publish(
             Event(
@@ -1284,8 +1315,13 @@ class PrefetchController(StorageControllerInterface):
         for request in self._in_flight_requests.values():
             if request.phase == PrefetchPhase.PLAN_AND_LOAD:
                 if request.write_reserved_keys:
-                    l1_mgr.finish_write(request.write_reserved_keys)
-                    l1_mgr.delete(request.write_reserved_keys)
+                    if self._tensor_cucomp_controller is not None:
+                        l1_mgr.discard_new_write_reservations(
+                            request.write_reserved_keys
+                        )
+                    else:
+                        l1_mgr.finish_write(request.write_reserved_keys)
+                        l1_mgr.delete(request.write_reserved_keys)
                 self._unlock_all_plan_keys(request)
             elif request.phase == PrefetchPhase.LOOKUP:
                 self._unlock_all_lookups(request)

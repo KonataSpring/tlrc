@@ -34,12 +34,29 @@ inline void cleanup_serial_states_noexcept(std::vector<top::planner::SerialSplit
   }
   for (auto& st : *states) {
     try {
-      common::free_compressed_buffer_safe(st.exp_comp);
-      st.exp_tmp = common::DeviceBufferOwner{};
-      st.sm_tmp = common::DeviceBufferOwner{};
+      if (st.exp_comp_owned) {
+        common::free_compressed_buffer_safe(st.exp_comp);
+      } else {
+        st.exp_comp = CompressedBuffer{};
+      }
     } catch (...) {
     }
   }
+}
+
+inline void cleanup_batched_compressed_buffers_noexcept(
+    std::vector<nvcomp_codec::BatchedCompressedBuffer>* buffers,
+    cudaStream_t stream) noexcept {
+  if (buffers == nullptr) {
+    return;
+  }
+  for (auto& buffer : *buffers) {
+    try {
+      nvcomp_codec::free_batched_compressed_buffer(buffer, stream);
+    } catch (...) {
+    }
+  }
+  buffers->clear();
 }
 
 inline void cleanup_compressed_buffers_noexcept(std::vector<CompressedBuffer>* buffers) noexcept {
@@ -60,11 +77,25 @@ class CompressExecutorCleanupGuard {
       CompressTensorViewsResult& result,
       std::vector<top::planner::SerialSplitState>* states,
       std::vector<CompressedBuffer>* compressed_buffers,
+      std::vector<nvcomp_codec::BatchedCompressedBuffer>* batched_compressed_buffers,
       cudaStream_t stream)
       : result_(result),
         states_(states),
         compressed_buffers_(compressed_buffers),
+        batched_compressed_buffers_(batched_compressed_buffers),
         stream_(stream) {}
+
+  CompressExecutorCleanupGuard(
+      CompressTensorViewsResult& result,
+      std::vector<top::planner::SerialSplitState>* states,
+      std::vector<CompressedBuffer>* compressed_buffers,
+      cudaStream_t stream)
+      : CompressExecutorCleanupGuard(
+            result,
+            states,
+            compressed_buffers,
+            nullptr,
+            stream) {}
 
   CompressExecutorCleanupGuard(
       CompressTensorViewsResult& result,
@@ -80,6 +111,9 @@ class CompressExecutorCleanupGuard {
     synchronize_streams_noexcept(streams_);
     cleanup_serial_states_noexcept(states_);
     cleanup_compressed_buffers_noexcept(compressed_buffers_);
+    cleanup_batched_compressed_buffers_noexcept(
+        batched_compressed_buffers_,
+        stream_);
     try {
       free_compression_package(result_.package);
       result_.report.reset();
@@ -100,6 +134,7 @@ class CompressExecutorCleanupGuard {
   CompressTensorViewsResult& result_;
   std::vector<top::planner::SerialSplitState>* states_ = nullptr;
   std::vector<CompressedBuffer>* compressed_buffers_ = nullptr;
+  std::vector<nvcomp_codec::BatchedCompressedBuffer>* batched_compressed_buffers_ = nullptr;
   cudaStream_t stream_ = nullptr;
   std::vector<cudaStream_t> streams_;
   bool active_ = true;

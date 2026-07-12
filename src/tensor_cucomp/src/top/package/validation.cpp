@@ -159,6 +159,54 @@ void validate_tensor_layout(const TensorInfo& info) {
 }
 
 void validate_codec_options(const CodecOptions& opts) {
+  switch (opts.algorithm) {
+    case CodecAlgorithm::ANS:
+    case CodecAlgorithm::BITCOMP:
+    case CodecAlgorithm::CASCADED:
+    case CodecAlgorithm::GDEFLATE:
+    case CodecAlgorithm::DEFLATE:
+    case CodecAlgorithm::LZ4:
+    case CodecAlgorithm::SNAPPY:
+    case CodecAlgorithm::ZSTD:
+      break;
+    default:
+      common::throw_invalid("codec_opts.algorithm is invalid");
+  }
+  switch (opts.data_type) {
+    case DataType::CHAR:
+    case DataType::UCHAR:
+    case DataType::SHORT:
+    case DataType::USHORT:
+    case DataType::INT:
+    case DataType::UINT:
+    case DataType::LONGLONG:
+    case DataType::ULONGLONG:
+    case DataType::FLOAT16:
+      break;
+    default:
+      common::throw_invalid("codec_opts.data_type is invalid");
+  }
+  switch (opts.ans_scheme) {
+    case ANSCompressionType::AUTO:
+    case ANSCompressionType::RANS:
+      break;
+    default:
+      common::throw_invalid("codec_opts.ans_scheme is invalid");
+  }
+  switch (opts.checksum_mode) {
+    case ChecksumPolicy::NO_CHECKSUM:
+    case ChecksumPolicy::COMPUTE_AND_VERIFY:
+      break;
+    default:
+      common::throw_invalid("codec_opts.checksum_mode is invalid");
+  }
+  switch (opts.bitstream_mode) {
+    case BitstreamKind::NVCOMP_NATIVE:
+    case BitstreamKind::RAW:
+      break;
+    default:
+      common::throw_invalid("codec_opts.bitstream_mode is invalid");
+  }
   if (opts.chunk_size == 0) {
     common::throw_invalid("codec_opts.chunk_size must be > 0");
   }
@@ -176,6 +224,15 @@ void validate_codec_options(const CodecOptions& opts) {
   }
   if (opts.sort_before_hw_decompress != 0 && opts.sort_before_hw_decompress != 1) {
     common::throw_invalid("codec_opts.sort_before_hw_decompress must be 0 or 1");
+  }
+  if (opts.bitcomp_algorithm < 0 || opts.bitcomp_algorithm > 1) {
+    common::throw_invalid("codec_opts.bitcomp_algorithm must be 0 or 1");
+  }
+  if (opts.deflate_algorithm < 0 || opts.deflate_algorithm > 5) {
+    common::throw_invalid("codec_opts.deflate_algorithm must be in [0, 5]");
+  }
+  if (opts.gdeflate_algorithm < 0 || opts.gdeflate_algorithm > 5) {
+    common::throw_invalid("codec_opts.gdeflate_algorithm must be in [0, 5]");
   }
   const std::string backend = common::lower_ascii(opts.decompress_backend);
   if (!(backend.empty() || backend == "default" || backend == "cuda" || backend == "gpu" ||
@@ -328,6 +385,11 @@ void validate_compression_package_meta(const CompressionPackageMeta& meta) {
   if (meta.payload_alignment <= 0) {
     common::throw_invalid("package meta payload_alignment must be > 0");
   }
+  if (meta.payload_alignment != 1 && meta.payload_alignment != 8) {
+    common::throw_invalid(
+        "package meta payload_alignment must be 1 or 8");
+  }
+  validate_codec_options(meta.codec_opts);
 
   std::vector<std::size_t> tensor_indices;
   tensor_indices.reserve(meta.tensors.size());

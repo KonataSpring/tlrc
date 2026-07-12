@@ -17,8 +17,19 @@ namespace top::package {
 namespace {
 
 constexpr std::array<std::uint8_t, 8> kMetaBinaryMagic = {
-    'T', 'N', 'C', 'M', 'E', 'T', 'A', '1'};
+    'T', 'C', 'C', 'M', 'E', 'T', 'A', '1'};
 constexpr std::uint32_t kMetaBinaryFormatVersion = 4;
+constexpr std::size_t kMinimumDescriptorBytes =
+    sizeof(std::uint64_t) +                       // tensor_index
+    4 * sizeof(std::uint32_t) +                  // name/layer string refs
+    2 * sizeof(std::uint32_t) +                  // precision/rank
+    sizeof(std::int64_t) +                       // storage_offset
+    2 * sizeof(std::uint32_t) +                  // contiguous/reserved
+    2 * TensorLayout::kMaxRank * sizeof(std::int64_t) +
+    2 * sizeof(std::uint64_t) +                  // source offset/size
+    3 * sizeof(std::uint32_t) +                  // EXP backend/storage + SM storage
+    4 * sizeof(std::uint64_t) +                  // EXP sizes/offset/subchunk count
+    3 * sizeof(std::uint64_t);                   // SM sizes/offset
 
 struct StringRef {
   std::uint32_t offset = 0;
@@ -85,7 +96,56 @@ std::uint64_t read_u64(const std::uint8_t*& cursor, const std::uint8_t* end) {
 }
 
 std::int64_t read_i64(const std::uint8_t*& cursor, const std::uint8_t* end) {
-  return static_cast<std::int64_t>(read_u64(cursor, end));
+  const std::uint64_t raw = read_u64(cursor, end);
+  if (raw <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+    return static_cast<std::int64_t>(raw);
+  }
+  return -1 - static_cast<std::int64_t>(~raw);
+}
+
+std::size_t read_size(
+    const std::uint8_t*& cursor,
+    const std::uint8_t* end,
+    const char* field) {
+  const std::uint64_t value = read_u64(cursor, end);
+  if (value >
+      static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+    common::throw_invalid(std::string(field) + " exceeds size_t range");
+  }
+  return static_cast<std::size_t>(value);
+}
+
+int read_nonnegative_int_u32(
+    const std::uint8_t*& cursor,
+    const std::uint8_t* end,
+    const char* field) {
+  const std::uint32_t value = read_u32(cursor, end);
+  if (value > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+    common::throw_invalid(std::string(field) + " exceeds non-negative int range");
+  }
+  return static_cast<int>(value);
+}
+
+bool read_bool_u32(
+    const std::uint8_t*& cursor,
+    const std::uint8_t* end,
+    const char* field) {
+  const std::uint32_t value = read_u32(cursor, end);
+  if (value > 1) {
+    common::throw_invalid(std::string(field) + " must be encoded as 0 or 1");
+  }
+  return value != 0;
+}
+
+int read_nonnegative_int(
+    const std::uint8_t*& cursor,
+    const std::uint8_t* end,
+    const char* field) {
+  const std::uint64_t value = read_u64(cursor, end);
+  if (value > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+    common::throw_invalid(std::string(field) + " exceeds non-negative int range");
+  }
+  return static_cast<int>(value);
 }
 
 StringRef read_string_ref(const std::uint8_t*& cursor, const std::uint8_t* end) {
@@ -249,38 +309,57 @@ CompressionPackageMeta deserialize_compression_package_meta_binary_impl(
   cursor += kMetaBinaryMagic.size();
 
   const auto format_version = read_u32(cursor, end);
-  (void)read_u32(cursor, end);
+  const auto reserved = read_u32(cursor, end);
   if (format_version != kMetaBinaryFormatVersion) {
     common::throw_invalid("binary metadata format version is unsupported");
   }
+  if (reserved != 0) {
+    common::throw_invalid("binary metadata reserved header field must be zero");
+  }
 
   CompressionPackageMeta meta;
-  meta.version = static_cast<int>(read_u32(cursor, end));
-  meta.payload_holes = (read_u32(cursor, end) != 0);
-  meta.payload_alignment = static_cast<int>(read_u32(cursor, end));
-  meta.original_packed_storage_bytes = static_cast<std::size_t>(read_u64(cursor, end));
-  meta.tensor_count = static_cast<std::size_t>(read_u64(cursor, end));
-  meta.exp_payload_bytes = static_cast<std::size_t>(read_u64(cursor, end));
-  meta.sm_payload_bytes = static_cast<std::size_t>(read_u64(cursor, end));
+  meta.version = read_nonnegative_int_u32(cursor, end, "meta.version");
+  meta.payload_holes = read_bool_u32(cursor, end, "meta.payload_holes");
+  meta.payload_alignment = read_nonnegative_int_u32(
+      cursor, end, "meta.payload_alignment");
+  meta.original_packed_storage_bytes = read_size(
+      cursor, end, "meta.original_packed_storage_bytes");
+  meta.tensor_count = read_size(cursor, end, "meta.tensor_count");
+  meta.exp_payload_bytes = read_size(cursor, end, "meta.exp_payload_bytes");
+  meta.sm_payload_bytes = read_size(cursor, end, "meta.sm_payload_bytes");
 
   meta.codec_opts.algorithm = static_cast<CodecAlgorithm>(read_u32(cursor, end));
   meta.codec_opts.data_type = static_cast<DataType>(read_u32(cursor, end));
-  meta.codec_opts.chunk_size = static_cast<std::size_t>(read_u64(cursor, end));
-  meta.codec_opts.cascaded_internal_chunk_bytes =
-      static_cast<std::size_t>(read_u64(cursor, end));
-  meta.codec_opts.cascaded_rles = static_cast<std::size_t>(read_u64(cursor, end));
-  meta.codec_opts.cascaded_deltas = static_cast<std::size_t>(read_u64(cursor, end));
-  meta.codec_opts.cascaded_use_bp = static_cast<std::size_t>(read_u64(cursor, end));
-  meta.codec_opts.bitcomp_algorithm = static_cast<int>(read_u64(cursor, end));
-  meta.codec_opts.deflate_algorithm = static_cast<int>(read_u64(cursor, end));
-  meta.codec_opts.gdeflate_algorithm = static_cast<int>(read_u64(cursor, end));
+  meta.codec_opts.chunk_size = read_size(
+      cursor, end, "codec_opts.chunk_size");
+  meta.codec_opts.cascaded_internal_chunk_bytes = read_nonnegative_int(
+      cursor, end, "codec_opts.cascaded_internal_chunk_bytes");
+  meta.codec_opts.cascaded_rles =
+      read_nonnegative_int(cursor, end, "codec_opts.cascaded_rles");
+  meta.codec_opts.cascaded_deltas =
+      read_nonnegative_int(cursor, end, "codec_opts.cascaded_deltas");
+  meta.codec_opts.cascaded_use_bp =
+      read_nonnegative_int(cursor, end, "codec_opts.cascaded_use_bp");
+  meta.codec_opts.bitcomp_algorithm =
+      read_nonnegative_int(cursor, end, "codec_opts.bitcomp_algorithm");
+  meta.codec_opts.deflate_algorithm =
+      read_nonnegative_int(cursor, end, "codec_opts.deflate_algorithm");
+  meta.codec_opts.gdeflate_algorithm =
+      read_nonnegative_int(cursor, end, "codec_opts.gdeflate_algorithm");
   meta.codec_opts.ans_scheme = static_cast<ANSCompressionType>(read_u32(cursor, end));
   meta.codec_opts.checksum_mode = static_cast<ChecksumPolicy>(read_u32(cursor, end));
   meta.codec_opts.bitstream_mode = static_cast<BitstreamKind>(read_u32(cursor, end));
-  meta.codec_opts.sort_before_hw_decompress = static_cast<int>(read_u32(cursor, end));
+  meta.codec_opts.sort_before_hw_decompress = read_nonnegative_int_u32(
+      cursor, end, "codec_opts.sort_before_hw_decompress");
   const StringRef backend_ref = read_string_ref(cursor, end);
-  const std::size_t string_table_size =
-      static_cast<std::size_t>(read_u64(cursor, end));
+  const std::size_t string_table_size = read_size(
+      cursor, end, "metadata string table size");
+
+  if (meta.tensor_count >
+      static_cast<std::size_t>(end - cursor) / kMinimumDescriptorBytes) {
+    common::throw_invalid(
+        "binary metadata tensor_count exceeds the remaining descriptor payload");
+  }
 
   std::vector<DescriptorStringRefs> descriptor_refs;
   descriptor_refs.reserve(meta.tensor_count);
@@ -288,30 +367,40 @@ CompressionPackageMeta deserialize_compression_package_meta_binary_impl(
 
   for (std::size_t i = 0; i < meta.tensor_count; ++i) {
     TensorPartDescriptor desc;
-    desc.tensor_index = static_cast<std::size_t>(read_u64(cursor, end));
+    desc.tensor_index = read_size(cursor, end, "descriptor.tensor_index");
     const StringRef name_ref = read_string_ref(cursor, end);
     const StringRef layer_name_ref = read_string_ref(cursor, end);
     desc.precision = static_cast<TensorPrecision>(read_u32(cursor, end));
-    desc.layout.rank = static_cast<int>(read_u32(cursor, end));
+    desc.layout.rank = read_nonnegative_int_u32(
+        cursor, end, "descriptor.layout.rank");
     desc.layout.storage_offset = read_i64(cursor, end);
-    desc.layout.is_contiguous = (read_u32(cursor, end) != 0);
-    (void)read_u32(cursor, end);
+    desc.layout.is_contiguous = read_bool_u32(
+        cursor, end, "descriptor.layout.is_contiguous");
+    if (read_u32(cursor, end) != 0) {
+      common::throw_invalid(
+          "binary metadata descriptor reserved field must be zero");
+    }
     for (int axis = 0; axis < TensorLayout::kMaxRank; ++axis) {
       desc.layout.sizes[axis] = read_i64(cursor, end);
     }
     for (int axis = 0; axis < TensorLayout::kMaxRank; ++axis) {
       desc.layout.strides[axis] = read_i64(cursor, end);
     }
-    desc.source_storage_byte_offset = static_cast<std::size_t>(read_u64(cursor, end));
-    desc.source_storage_byte_size = static_cast<std::size_t>(read_u64(cursor, end));
+    desc.source_storage_byte_offset = read_size(
+        cursor, end, "descriptor.source_storage_byte_offset");
+    desc.source_storage_byte_size = read_size(
+        cursor, end, "descriptor.source_storage_byte_size");
     desc.exp_storage_kind = static_cast<StoredPartKind>(read_u32(cursor, end));
     desc.exp_codec_backend = static_cast<BatchedCodecBackend>(read_u32(cursor, end));
     desc.sm_storage_kind = static_cast<StoredPartKind>(read_u32(cursor, end));
-    desc.exp_logical_bytes = static_cast<std::size_t>(read_u64(cursor, end));
-    desc.exp_stored_bytes = static_cast<std::size_t>(read_u64(cursor, end));
-    desc.exp_payload_offset = static_cast<std::size_t>(read_u64(cursor, end));
-    const std::size_t low_level_size_count =
-        static_cast<std::size_t>(read_u64(cursor, end));
+    desc.exp_logical_bytes = read_size(
+        cursor, end, "descriptor.exp_logical_bytes");
+    desc.exp_stored_bytes = read_size(
+        cursor, end, "descriptor.exp_stored_bytes");
+    desc.exp_payload_offset = read_size(
+        cursor, end, "descriptor.exp_payload_offset");
+    const std::size_t low_level_size_count = read_size(
+        cursor, end, "descriptor.low_level_subchunk_size_count");
     if (low_level_size_count >
         static_cast<std::size_t>(end - cursor) / sizeof(std::uint32_t)) {
       common::throw_invalid("binary metadata low-level sub-chunk sizes are truncated");
@@ -320,9 +409,12 @@ CompressionPackageMeta deserialize_compression_package_meta_binary_impl(
     for (std::size_t n = 0; n < low_level_size_count; ++n) {
       desc.exp_low_level_subchunk_compressed_sizes.push_back(read_u32(cursor, end));
     }
-    desc.sm_logical_bytes = static_cast<std::size_t>(read_u64(cursor, end));
-    desc.sm_stored_bytes = static_cast<std::size_t>(read_u64(cursor, end));
-    desc.sm_payload_offset = static_cast<std::size_t>(read_u64(cursor, end));
+    desc.sm_logical_bytes = read_size(
+        cursor, end, "descriptor.sm_logical_bytes");
+    desc.sm_stored_bytes = read_size(
+        cursor, end, "descriptor.sm_stored_bytes");
+    desc.sm_payload_offset = read_size(
+        cursor, end, "descriptor.sm_payload_offset");
     meta.tensors.push_back(std::move(desc));
     descriptor_refs.push_back(DescriptorStringRefs{name_ref, layer_name_ref});
   }

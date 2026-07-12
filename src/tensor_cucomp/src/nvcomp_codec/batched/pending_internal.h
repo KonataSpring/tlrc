@@ -3,6 +3,7 @@
 #include "nvcomp_codec/common/alloc_internal.h"
 #include "nvcomp_codec/common/batched_internal.h"
 #include "nvcomp_codec/high_level/manager_types.h"
+#include "common/cuda_utils.h"
 
 #include <cuda_runtime.h>
 
@@ -43,6 +44,11 @@ struct PendingBatchedCompressionImpl {
   std::vector<const uint8_t*> host_uncomp_ptrs;
   std::vector<uint8_t*> host_comp_ptrs;
   std::vector<DeviceBuffer> owned_outputs;
+  common::DeviceBufferOwner high_level_bound_output_arena;
+  DeviceBuffer high_level_bound_output_arena_view{};
+  std::vector<std::size_t> high_level_bound_output_offsets;
+  bool high_level_bound_output_arena_session_owned = false;
+  bool high_level_aggregate_outputs = false;
   CodecDeviceBufferOwner d_comp_sizes;
   PinnedSizeBuffer h_comp_sizes;
   HighLevelManagerSession* high_level_session = nullptr;
@@ -56,6 +62,8 @@ struct PendingBatchedCompressionImpl {
   std::size_t low_level_subchunk_count = 0;
   PinnedSizeBuffer low_level_h_output_sizes;
   std::size_t* low_level_h_output_sizes_ptr = nullptr;
+  PinnedByteBuffer low_level_h_statuses;
+  nvcompStatus_t* low_level_h_statuses_ptr = nullptr;
   // Non-session LOW_LEVEL owns one contiguous intermediate output slab;
   // low_level_owned_chunk_outputs contains non-owning per-subchunk views.
   DeviceBuffer low_level_owned_chunk_output_slab;
@@ -76,6 +84,7 @@ struct PendingBatchedDecompressionImpl {
   bool completed_sync = false;
   bool finalized = false;
   bool release_manager_scratch_on_finalize = true;
+  int device = -1;
   cudaStream_t stream = nullptr;
   std::vector<std::size_t> nonzero_indices;
 
@@ -84,7 +93,6 @@ struct PendingBatchedDecompressionImpl {
   std::shared_ptr<nvcomp::nvcompManagerBase> manager;
   std::vector<nvcomp::CompressionConfig> high_level_comp_configs;
   std::vector<nvcomp::DecompressionConfig> high_level_decomp_configs;
-  std::vector<std::vector<nvcomp::DecompressionConfig>> high_level_decomp_config_groups;
   std::vector<const uint8_t*> host_comp_ptrs;
   std::vector<uint8_t*> host_decomp_ptrs;
   std::vector<CodecDeviceBufferOwner> staged_comp_chunks;
@@ -107,6 +115,8 @@ struct PendingBatchedDecompressionImpl {
   std::optional<CodecDeviceBufferOwner> low_level_owned_actual_uncomp_sizes;
   std::optional<CodecDeviceBufferOwner> low_level_owned_statuses;
   std::optional<PinnedByteBuffer> low_level_owned_descriptors;
+  PinnedByteBuffer low_level_h_statuses;
+  nvcompStatus_t* low_level_h_statuses_ptr = nullptr;
 };
 
 } // namespace tensor_cucomp::nvcomp_codec

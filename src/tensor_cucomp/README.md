@@ -6,12 +6,12 @@ TensorCuComp is a CUDA/NVIDIA nvCOMP based library for splitting floating-point 
 The Python package also provides an optional
 `tensor_cucomp.integrations.lmcache` plugin. It exposes a compact, versioned
 blob codec for LMCache compressed-at-rest objects without changing the core
-in-memory `CompressionPackage` representation. LMCache MP mode uses contiguous GPU
-staging slots whenever TensorCuComp mode is enabled, avoiding raw CPU KV
+in-memory `CompressionPackage` representation. LMCache MP mode uses contiguous
+GPU staging slots whenever TensorCuComp mode is enabled, avoiding raw CPU KV
 staging while preserving framework-native paged KV layout. Compact blob payloads
-use allocator-owned zero-copy views, and an optional event-driven GPU staging
-slot pool lets LMCache schedule compression in the background with synchronous
-backpressure fallback.
+use allocator-owned zero-copy views. LMCache gathers chunks into a reusable GPU
+staging buffer, invokes the synchronous TensorCuComp core in batches, and
+publishes each compressed object only after its package data is ready.
 <!-- ------------------for lmcache+tensor_cucomp------------------ -->
 
 The repository currently provides:

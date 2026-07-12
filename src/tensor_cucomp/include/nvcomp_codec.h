@@ -94,6 +94,8 @@ struct CompressedBuffer {
   DeviceBuffer d_buffer;
   std::size_t compressed_bytes = 0;
   std::vector<std::uint32_t> low_level_subchunk_compressed_sizes;
+  // Allocation device for safe destruction after the caller switches GPUs.
+  int device = -1;
 };
 
 struct CodecResult {

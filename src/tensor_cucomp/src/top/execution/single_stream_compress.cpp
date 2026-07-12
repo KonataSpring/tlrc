@@ -5,6 +5,7 @@
 #include "nvcomp_codec/low_level/batched_state.h"
 #include "common/common_internal.h"
 #include "common/cuda_utils.h"
+#include "top/execution/batch_arena.h"
 #include "top/execution/compress_cleanup.h"
 #include "top/execution/execution_internal.h"
 #include "top/execution/multi_stream.h"
@@ -15,6 +16,8 @@
 #include "common/workspace_pool.h"
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -84,6 +87,138 @@ struct PackageAssemblyWorkspace {
     return event_pairs;
   }
 };
+
+struct AggregatePayloadCopy {
+  const void* source = nullptr;
+  void* destination = nullptr;
+  std::size_t bytes = 0;
+};
+
+bool enqueue_aggregate_payload_copies(
+    const nvcomp_codec::BatchedCompressedBuffer& compressed,
+    std::size_t global_tensor_begin,
+    const std::vector<TensorPartDescriptor>& descriptors,
+    std::uint8_t* exp_payload_base,
+    cudaStream_t stream) {
+  if (compressed.owned_device_allocations.empty()) {
+    return false;
+  }
+  if (compressed.device_chunks.size() != compressed.compressed_bytes.size()) {
+    return false;
+  }
+  if (global_tensor_begin > descriptors.size() ||
+      compressed.device_chunks.size() >
+          descriptors.size() - global_tensor_begin) {
+    return false;
+  }
+
+  std::vector<AggregatePayloadCopy> copies;
+  copies.reserve(compressed.owned_device_allocations.size());
+  std::size_t expected_local_begin = 0;
+  for (const auto& owned : compressed.owned_device_allocations) {
+    if (owned.tensor_begin != expected_local_begin ||
+        owned.tensor_begin > owned.tensor_end ||
+        owned.tensor_end > compressed.device_chunks.size()) {
+      return false;
+    }
+    expected_local_begin = owned.tensor_end;
+
+    std::size_t first = owned.tensor_end;
+    std::size_t last = owned.tensor_end;
+    for (std::size_t local = owned.tensor_begin;
+         local < owned.tensor_end;
+         ++local) {
+      if (compressed.compressed_bytes[local] == 0) {
+        continue;
+      }
+      if (first == owned.tensor_end) {
+        first = local;
+      }
+      last = local;
+    }
+    if (first == owned.tensor_end) {
+      continue;
+    }
+
+    const std::size_t global_first = global_tensor_begin + first;
+    const std::size_t global_last = global_tensor_begin + last;
+    if (owned.buffer.ptr == nullptr) {
+      return false;
+    }
+
+    const auto& first_chunk = compressed.device_chunks[first];
+    const auto& last_chunk = compressed.device_chunks[last];
+    const auto& first_desc = descriptors[global_first];
+    const auto& last_desc = descriptors[global_last];
+    if (first_chunk.ptr == nullptr || last_chunk.ptr == nullptr ||
+        first_chunk.bytes != compressed.compressed_bytes[first] ||
+        last_chunk.bytes != compressed.compressed_bytes[last] ||
+        first_desc.exp_stored_bytes != compressed.compressed_bytes[first] ||
+        last_desc.exp_stored_bytes != compressed.compressed_bytes[last]) {
+      return false;
+    }
+    if (last_desc.exp_payload_offset < first_desc.exp_payload_offset) {
+      return false;
+    }
+
+    const auto owner_address = reinterpret_cast<std::uintptr_t>(owned.buffer.ptr);
+    const auto source_begin = reinterpret_cast<std::uintptr_t>(first_chunk.ptr);
+    const auto source_last = reinterpret_cast<std::uintptr_t>(last_chunk.ptr);
+    if (source_begin < owner_address || source_last < source_begin ||
+        last_chunk.bytes > owned.buffer.bytes ||
+        source_last - owner_address > owned.buffer.bytes - last_chunk.bytes) {
+      return false;
+    }
+    for (std::size_t local = first; local <= last; ++local) {
+      const std::size_t global = global_tensor_begin + local;
+      const auto& chunk = compressed.device_chunks[local];
+      const auto& desc = descriptors[global];
+      if (compressed.compressed_bytes[local] == 0) {
+        if (desc.exp_stored_bytes != 0) {
+          return false;
+        }
+        continue;
+      }
+      const auto chunk_address = reinterpret_cast<std::uintptr_t>(chunk.ptr);
+      if (desc.exp_payload_offset < first_desc.exp_payload_offset ||
+          chunk.ptr == nullptr ||
+          chunk.bytes != compressed.compressed_bytes[local] ||
+          desc.exp_stored_bytes != chunk.bytes ||
+          chunk_address < source_begin ||
+          chunk_address - source_begin !=
+              desc.exp_payload_offset - first_desc.exp_payload_offset) {
+        return false;
+      }
+    }
+    const std::size_t source_span =
+        static_cast<std::size_t>(source_last - source_begin) + last_chunk.bytes;
+    const std::size_t destination_span = common::checked_add(
+        last_desc.exp_payload_offset - first_desc.exp_payload_offset,
+        last_desc.exp_stored_bytes,
+        "aggregate EXP payload copy span");
+    if (source_span != destination_span) {
+      return false;
+    }
+
+    copies.push_back(AggregatePayloadCopy{
+        first_chunk.ptr,
+        common::add_byte_offset(exp_payload_base, first_desc.exp_payload_offset),
+        source_span});
+  }
+  if (expected_local_begin != compressed.device_chunks.size()) {
+    return false;
+  }
+
+  for (const auto& copy : copies) {
+    common::copy_device_to_device_async(
+        copy.destination,
+        copy.source,
+        copy.bytes,
+        stream,
+        "cudaMemcpyAsync D2D aggregate EXP payload failed");
+  }
+  return true;
+}
 } // namespace
 
 CompressTensorViewsResult execute_compress_tensor_views_single_stream(
@@ -113,12 +248,9 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
   const auto sm_payload_offsets = top::planner::build_sm_payload_offsets(plan.tasks);
   std::size_t total_exp_payload_bytes = 0;
 
-  // Package payload intermediates can use stream-ordered allocation when
-  // either (a) they are freed inside this call after D2H staging (HOST
-  // output), or (b) they escape to the caller but the caller provided an
-  // external stream that by contract outlives the buffers. The remaining
-  // case (DEVICE output on a library-owned temporary stream) must keep the
-  // synchronous cudaFree contract of free_owned_buffer().
+  // Use stream-ordered allocation when the allocation stream is externally
+  // supplied or when the device package is staged back to host in this call.
+  // Public package release is stream-independent after the terminal sync.
   const bool stream_ordered_package =
       (req.scheduler_opts.external_stream != nullptr) ||
       (req.output_location != MemoryLocation::DEVICE);
@@ -162,7 +294,14 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
   }
 
   CompressTensorViewsResult result;
-  CompressExecutorCleanupGuard cleanup(result, &states, nullptr, stream);
+  std::vector<nvcomp_codec::BatchedCompressedBuffer> retained_batch_compressed;
+  retained_batch_compressed.reserve(batches.size());
+  CompressExecutorCleanupGuard cleanup(
+      result,
+      &states,
+      nullptr,
+      &retained_batch_compressed,
+      stream);
   result.package.sm_payload = common::allocate_package_payload_buffer(
       req.package_buffer_allocator,
       PackagePayloadKind::SM,
@@ -193,6 +332,7 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
   nvcomp_codec::BatchedCodecOptions exp_batched_opts =
       top::planner::batched_codec_opts_for_exp_part(req.codec_opts, req.scheduler_opts);
   exp_batched_opts.collect_scratch_metrics = collect_metrics ? 1 : 0;
+  exp_batched_opts.aggregate_compressed_outputs = 1;
   const bool reuse_workspace = (req.scheduler_opts.workspace_reuse != 0);
   const bool use_low_level_session =
       nvcomp_codec::low_level_manager_session_needed(exp_batched_opts);
@@ -223,23 +363,21 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
 
           st.exp_comp.d_buffer = batch_comp.compressed.device_chunks[local];
           st.exp_comp.compressed_bytes = batch_comp.compressed.compressed_bytes[local];
+          task.exp_compressed.d_buffer = st.exp_comp.d_buffer;
+          task.exp_compressed.compressed_bytes = st.exp_comp.compressed_bytes;
           if (!batch_comp.compressed.low_level_subchunk_compressed_sizes.empty()) {
-            st.exp_comp.low_level_subchunk_compressed_sizes =
+            task.exp_compressed.low_level_subchunk_compressed_sizes =
                 std::move(batch_comp.compressed.low_level_subchunk_compressed_sizes[local]);
           } else {
-            st.exp_comp.low_level_subchunk_compressed_sizes.clear();
+            task.exp_compressed.low_level_subchunk_compressed_sizes.clear();
           }
-          batch_comp.compressed.device_chunks[local] = DeviceBuffer{};
-          batch_comp.compressed.compressed_bytes[local] = 0;
+          st.exp_comp_owned = false;
           actual_exp_stored_bytes[i] = st.exp_comp.compressed_bytes;
           task.exp_codec_backend = exp_batched_opts.backend;
-          task.exp_compressed = st.exp_comp;
           total_exp_payload_bytes = common::checked_add(
               total_exp_payload_bytes,
               st.exp_comp.compressed_bytes,
               "aggregate direct batch exp payload bytes");
-          st.exp_tmp = common::DeviceBufferOwner{};
-          st.sm_tmp = common::DeviceBufferOwner{};
         }
 
         if (collect_metrics) {
@@ -280,9 +418,8 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
           }
         }
 
-        batch_comp.compressed.device_chunks.clear();
-        batch_comp.compressed.compressed_bytes.clear();
-        batch_comp.compressed.low_level_subchunk_compressed_sizes.clear();
+        retained_batch_compressed.push_back(
+            std::move(batch_comp.compressed));
         batch_comp_cleanup.dismiss();
 
         if (!report.per_tensor.empty()) {
@@ -305,6 +442,21 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
 
   for (std::size_t batch_index = 0; batch_index < batches.size(); ++batch_index) {
     const auto& batch = batches[batch_index];
+    std::vector<std::size_t> batch_exp_sizes;
+    batch_exp_sizes.reserve(batch.end - batch.begin);
+    for (std::size_t i = batch.begin; i < batch.end; ++i) {
+      batch_exp_sizes.push_back(plan.tasks[i].exp_logical_bytes);
+    }
+    const BatchArenaLayout batch_exp_layout = build_batch_arena_layout(
+        batch_exp_sizes,
+        alignof(std::max_align_t),
+        "single-stream split EXP arena bytes");
+    common::DeviceBufferOwner batch_exp_arena = allocate_batch_arena(
+        batch_exp_layout,
+        req.split_merge_opts.gpu,
+        stream,
+        reuse_workspace);
+
     std::vector<SplitTensorDescriptor> split_batch;
     split_batch.reserve(batch.end - batch.begin);
     if (collect_metrics) {
@@ -314,23 +466,13 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
     }
     for (std::size_t i = batch.begin; i < batch.end; ++i) {
       auto& task = plan.tasks[i];
-      auto& st = states[i];
-      st.exp_tmp = common::allocate_split_scratch(
-          task.exp_logical_bytes,
-          stream,
-          req.split_merge_opts.gpu,
-          reuse_workspace);
-      st.sm_tmp = common::allocate_split_scratch(
-          task.sm_logical_bytes,
-          stream,
-          req.split_merge_opts.gpu,
-          reuse_workspace);
+      const std::size_t local = i - batch.begin;
 
       if (task.info.layout.numel() != 0) {
         split_batch.push_back(SplitTensorDescriptor{
             task.packed_input_base,
-            static_cast<uint8_t*>(st.exp_tmp.ptr),
-            static_cast<uint8_t*>(st.sm_tmp.ptr),
+            batch_arena_ptr(batch_exp_arena, batch_exp_layout, local),
+            common::add_byte_offset(sm_payload_base, sm_payload_offsets[i]),
             task.info.precision,
             task.info.layout});
       }
@@ -364,13 +506,6 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
               task.sm_logical_bytes,
               "direct batch split task bytes"),
           "direct batch split bytes");
-      common::copy_device_to_device_async(
-          common::add_byte_offset(sm_payload_base, sm_payload_offsets[i]),
-          states[i].sm_tmp.ptr,
-          task.sm_logical_bytes,
-          stream,
-          "cudaMemcpyAsync D2D direct batch sm payload failed");
-      release_stream_ordered_sm_scratch(states[i].sm_tmp);
     }
     batch_split_bytes_values[batch_index] = batch_split_bytes;
 
@@ -378,9 +513,9 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
     batch_inputs.reserve(batch.end - batch.begin);
     for (std::size_t i = batch.begin; i < batch.end; ++i) {
       const auto& task = plan.tasks[i];
-      const auto& st = states[i];
+      const std::size_t local = i - batch.begin;
       batch_inputs.push_back(nvcomp_codec::BatchedInputBufferView{
-          static_cast<const uint8_t*>(st.exp_tmp.ptr),
+          batch_arena_ptr(batch_exp_arena, batch_exp_layout, local),
           task.exp_logical_bytes});
     }
 
@@ -398,6 +533,9 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
         high_level_session_ptr,
         low_level_session_ptr);
     codec_finalize_sync_ms += batch_comp.finalize_sync_ms;
+    // The batched codec has finalized and no longer reads split EXP input.
+    // Release the one arena after the stream work that consumed it.
+    batch_exp_arena = common::DeviceBufferOwner{};
     if (collect_metrics) {
       common::check_cuda(
           cudaEventRecord(batch_compress_events[batch_index].stop, stream),
@@ -428,7 +566,9 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
   total_exp_payload_bytes = exp_layout.payload_bytes;
 
   if (req.scheduler_opts.workspace_reuse != 0) {
-    common::trim_workspace_reuse_pool(req.split_merge_opts.gpu);
+    common::trim_workspace_reuse_pool_for_allocation(
+        req.split_merge_opts.gpu,
+        total_exp_payload_bytes);
   }
 
   result.package.exp_payload = common::allocate_package_payload_buffer(
@@ -457,20 +597,35 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
   package::validate_compression_package_meta(result.package.meta);
 
   uint8_t* exp_payload_base = static_cast<uint8_t*>(result.package.exp_payload.ptr);
-  for (const auto& batch : batches) {
-    for (std::size_t i = batch.begin; i < batch.end; ++i) {
-      const auto& desc = result.package.meta.tensors[i];
-      const auto& st = states[i];
-      common::copy_device_to_device_async(
-          common::add_byte_offset(exp_payload_base, desc.exp_payload_offset),
-          st.exp_comp.d_buffer.ptr,
-          desc.exp_stored_bytes,
-          stream,
-          "cudaMemcpyAsync D2D direct batch exp payload failed");
+  if (retained_batch_compressed.size() != batches.size()) {
+    common::throw_runtime(
+        "single-stream compression retained batch count mismatch");
+  }
+  for (std::size_t batch_index = 0; batch_index < batches.size(); ++batch_index) {
+    const auto& batch = batches[batch_index];
+    if (!enqueue_aggregate_payload_copies(
+            retained_batch_compressed[batch_index],
+            batch.begin,
+            result.package.meta.tensors,
+            exp_payload_base,
+            stream)) {
+      for (std::size_t i = batch.begin; i < batch.end; ++i) {
+        const auto& desc = result.package.meta.tensors[i];
+        const auto& st = states[i];
+        common::copy_device_to_device_async(
+            common::add_byte_offset(exp_payload_base, desc.exp_payload_offset),
+            st.exp_comp.d_buffer.ptr,
+            desc.exp_stored_bytes,
+            stream,
+            "cudaMemcpyAsync D2D direct batch exp payload failed");
+      }
     }
   }
 
   common::check_cuda(cudaStreamSynchronize(stream), "direct SINGLE_STREAM final assembly sync failed");
+  if (high_level_session) {
+    high_level_session->note_stream_synchronized();
+  }
   const double package_assembly_ms =
       collect_metrics
           ? common::wall_elapsed_ms(package_assembly_t0, std::chrono::steady_clock::now())
@@ -529,8 +684,11 @@ CompressTensorViewsResult execute_compress_tensor_views_single_stream(
     }
   }
 
+  cleanup_batched_compressed_buffers_noexcept(
+      &retained_batch_compressed,
+      stream);
   for (auto& st : states) {
-    common::free_compressed_buffer_safe(st.exp_comp);
+    st.exp_comp = CompressedBuffer{};
   }
 
   if (collect_metrics) {
@@ -723,7 +881,9 @@ CompressTensorViewsResult execute_compress_tensor_views_multi_stream(
   total_exp_payload_bytes = exp_layout.payload_bytes;
 
   if (req.scheduler_opts.workspace_reuse != 0) {
-    common::trim_workspace_reuse_pool(req.split_merge_opts.gpu);
+    common::trim_workspace_reuse_pool_for_allocation(
+        req.split_merge_opts.gpu,
+        total_exp_payload_bytes);
   }
 
   result.package.exp_payload = common::allocate_package_payload_buffer(

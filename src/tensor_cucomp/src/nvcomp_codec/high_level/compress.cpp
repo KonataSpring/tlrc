@@ -1,5 +1,8 @@
 #include "nvcomp_codec.h"
+#include "common/cuda_utils.h"
+#include "common/workspace_pool.h"
 #include "nvcomp_codec/common/codec_internal.h"
+#include "nvcomp_codec/high_level/single_buffer.h"
 
 namespace tensor_cucomp::nvcomp_codec::high_level {
 
@@ -37,14 +40,16 @@ void free_compress_output_buffer(
   if (reusable_output) {
     common::release_workspace_reuse_buffer(buf, device, stream);
   } else {
+    common::ScopedDevice scoped_device(device);
     if (require_sync_before_free) {
       check_cuda(
           cudaStreamSynchronize(stream),
           "shrink compressed buffer D2D sync failed");
     }
-    cudaFree(buf.ptr);
-    buf.ptr = nullptr;
-    buf.bytes = 0;
+    common::free_raw_device_buffer_noexcept(
+        buf,
+        nullptr,
+        /*async_alloc=*/false);
   }
 }
 
@@ -60,20 +65,44 @@ CodecResult compress_device_buffer_with_workspace_reuse(
   if (input_bytes == 0) {
     return CodecResult{};
   }
+  auto manager = make_manager(opts, stream);
+  return compress_device_buffer_with_manager(
+      *manager,
+      d_input,
+      input_bytes,
+      opts,
+      stream,
+      workspace_reuse,
+      shrink_output);
+}
+
+CodecResult compress_device_buffer_with_manager(
+    nvcomp::nvcompManagerBase& manager,
+    const uint8_t* d_input,
+    std::size_t input_bytes,
+    const CodecOptions& opts,
+    cudaStream_t stream,
+    int workspace_reuse,
+    bool shrink_output) {
+  if (input_bytes == 0) {
+    return CodecResult{};
+  }
   if (d_input == nullptr) {
     throw_invalid("compress_device_buffer requires non-null input when input_bytes > 0");
   }
 
-  auto manager = make_manager(opts, stream);
-  const auto comp_cfg = manager->configure_compression(input_bytes);
+  const auto comp_cfg = manager.configure_compression(input_bytes);
 
   CodecResult result;
   auto& out = result.compressed;
   const bool reusable_output = (workspace_reuse != 0);
   int device = -1;
+  check_cuda(
+      cudaGetDevice(&device),
+      "cudaGetDevice failed while allocating compressed buffer");
+  out.device = device;
   out.d_buffer.bytes = comp_cfg.max_compressed_buffer_size;
   if (reusable_output) {
-    check_cuda(cudaGetDevice(&device), "cudaGetDevice failed while allocating reusable compressed buffer");
     out.d_buffer = common::acquire_workspace_reuse_buffer(device, out.d_buffer.bytes, stream);
   } else {
     check_cuda(cudaMalloc(&out.d_buffer.ptr, out.d_buffer.bytes),
@@ -84,21 +113,25 @@ CodecResult compress_device_buffer_with_workspace_reuse(
   size_t* comp_size_ptr = nullptr;
   try {
     if (opts.bitstream_mode == BitstreamKind::RAW) {
-      raw_comp_size = DeviceSizeValue::allocate_empty();
+      raw_comp_size = DeviceSizeValue::allocate_empty(stream);
       comp_size_ptr = raw_comp_size.get();
     }
 
-    manager->compress(
+    manager.compress(
         d_input,
         static_cast<uint8_t*>(out.d_buffer.ptr),
         comp_cfg,
         comp_size_ptr);
     check_cuda(cudaStreamSynchronize(stream), "compress stream sync failed");
+    const nvcompStatus_t* status = comp_cfg.get_status();
+    if (status != nullptr && *status != nvcompSuccess) {
+      throw_runtime("single-buffer compression reported nvcomp error");
+    }
 
     if (opts.bitstream_mode == BitstreamKind::RAW) {
       out.compressed_bytes = raw_comp_size.copy_to_host();
     } else {
-      out.compressed_bytes = manager->get_compressed_output_size(
+      out.compressed_bytes = manager.get_compressed_output_size(
           static_cast<const uint8_t*>(out.d_buffer.ptr));
     }
   } catch (...) {
@@ -139,7 +172,15 @@ CodecResult compress_device_buffer_with_workspace_reuse(
           if (reusable_output) {
             common::release_workspace_reuse_buffer(compact, device, stream);
           } else {
-            cudaFree(compact.ptr);
+            common::ScopedDeviceNoThrow scoped_device(device);
+            if (scoped_device.ready()) {
+              common::free_raw_device_buffer_noexcept(
+                  compact,
+                  nullptr,
+                  /*async_alloc=*/false);
+            } else {
+              compact = {};
+            }
           }
         }
         free_compress_output_buffer(
@@ -163,14 +204,21 @@ CodecResult compress_device_buffer_with_workspace_reuse(
 
 void free_compressed_buffer(CompressedBuffer& buf) {
   if (buf.d_buffer.ptr) {
-    if (!common::try_release_workspace_reuse_buffer(buf.d_buffer)) {
-      cudaFree(buf.d_buffer.ptr);
-      buf.d_buffer.ptr = nullptr;
-      buf.d_buffer.bytes = 0;
+    common::ScopedDeviceNoThrow scoped_device(buf.device);
+    if (!scoped_device.ready()) {
+      // CUDA is no longer able to select the owning context. Forget the raw
+      // handle rather than risk a later free through an unrelated device.
+      buf.d_buffer = {};
+    } else if (!common::try_release_workspace_reuse_buffer(buf.d_buffer)) {
+      common::free_raw_device_buffer_noexcept(
+          buf.d_buffer,
+          nullptr,
+          false);
     }
   }
   buf.compressed_bytes = 0;
   buf.low_level_subchunk_compressed_sizes.clear();
+  buf.device = -1;
 }
 
 void free_codec_result(CodecResult& result) {

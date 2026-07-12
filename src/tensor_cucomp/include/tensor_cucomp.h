@@ -272,15 +272,15 @@ struct BatchPlannerBatchReport {
   std::size_t tensor_count = 0;
 
   std::size_t estimated_variable_bytes = 0;
-  // Variable bytes excluding reusable session workspace. For LOW_LEVEL with
-  // workspace_reuse=1, planner decisions use this value plus the larger of
-  // already-retained workspace and the current batch workspace requirement.
+  // Variable bytes excluding retained session workspace. Planner decisions
+  // use this value plus the component-wise maxima of workspace already held
+  // by the session and workspace required by the current batch.
   std::size_t estimated_non_workspace_variable_bytes = 0;
   // Estimated bytes for this batch in the planner decision context. This is
   // the value used to accept/reject the batch against byte_budget, not a
   // measured CUDA peak. For compression it includes fixed cost, final SM
   // payload, retained EXP output before this round, and this batch's variable
-  // phase estimate. LOW_LEVEL workspace_reuse uses a workspace-aware variant
+  // phase estimate. Reusable backend sessions use a workspace-aware variant
   // to avoid counting already-retained session workspace twice. For
   // decompression this is fixed cost plus the batch
   // variable phase estimate; compressed package payload bytes are treated as
@@ -297,7 +297,19 @@ struct BatchPlannerBatchReport {
   std::size_t estimated_aux_bytes = 0;
   std::size_t estimated_retained_output_bytes = 0;
   std::size_t estimated_retained_workspace_bytes = 0;
+  // Internal decomposition used to reconstruct retained-session peaks without
+  // assuming that all workspace components reach their maxima in one batch.
+  std::size_t estimated_retained_codec_workspace_bytes = 0;
+  std::size_t estimated_retained_aux_workspace_bytes = 0;
+  std::size_t estimated_retained_intermediate_workspace_bytes = 0;
+  std::size_t estimated_retained_pack_workspace_bytes = 0;
+  // Internal decomposition used to reconstruct session-retained maxima.
+  std::size_t estimated_retained_pack_tensor_workspace_bytes = 0;
+  std::size_t estimated_retained_pack_subchunk_workspace_bytes = 0;
+  std::size_t estimated_retained_compaction_workspace_bytes = 0;
+  std::size_t estimated_retained_bound_output_workspace_bytes = 0;
   std::size_t estimated_pack_phase_bytes = 0;
+  std::size_t estimated_compact_phase_bytes = 0;
   std::size_t estimated_split_phase_bytes = 0;
   std::size_t estimated_codec_phase_bytes = 0;
   std::string estimated_bound_source;
@@ -453,8 +465,8 @@ CompressionPackageMeta deserialize_compression_package_meta_binary(
     const void* data,
     std::size_t size);
 
-void free_owned_buffer(OwnedBuffer& buf);
-void free_compression_package(CompressionPackage& pkg);
+void free_owned_buffer(OwnedBuffer& buf) noexcept;
+void free_compression_package(CompressionPackage& pkg) noexcept;
 
 // RAII owner for a single library-owned buffer. Prefer this in C++ code when an
 // OwnedBuffer has a local lifetime; keep passing plain OwnedBuffer across public
@@ -463,9 +475,11 @@ class OwnedBufferOwner {
  public:
   OwnedBufferOwner() = default;
 
-  explicit OwnedBufferOwner(OwnedBuffer&& buffer) : buffer_(std::move(buffer)) {}
+  explicit OwnedBufferOwner(OwnedBuffer&& buffer) : buffer_(std::move(buffer)) {
+    buffer = OwnedBuffer{};
+  }
 
-  ~OwnedBufferOwner() {
+  ~OwnedBufferOwner() noexcept {
     reset();
   }
 
@@ -495,9 +509,13 @@ class OwnedBufferOwner {
   OwnedBuffer& operator*() { return buffer_; }
   const OwnedBuffer& operator*() const { return buffer_; }
 
-  void reset(OwnedBuffer&& buffer = OwnedBuffer{}) {
+  void reset(OwnedBuffer&& buffer = OwnedBuffer{}) noexcept {
+    if (&buffer == &buffer_) {
+      return;
+    }
     free_owned_buffer(buffer_);
     buffer_ = std::move(buffer);
+    buffer = OwnedBuffer{};
   }
 
   OwnedBuffer release() {
@@ -518,21 +536,23 @@ class CompressionPackageOwner {
   CompressionPackageOwner() = default;
 
   explicit CompressionPackageOwner(CompressionPackage&& package)
-      : package_(std::move(package)) {}
+      : package_(std::move(package)) {
+    package = CompressionPackage{};
+  }
 
-  ~CompressionPackageOwner() {
+  ~CompressionPackageOwner() noexcept {
     reset();
   }
 
   CompressionPackageOwner(const CompressionPackageOwner&) = delete;
   CompressionPackageOwner& operator=(const CompressionPackageOwner&) = delete;
 
-  CompressionPackageOwner(CompressionPackageOwner&& other)
+  CompressionPackageOwner(CompressionPackageOwner&& other) noexcept
       : package_(std::move(other.package_)) {
     other.package_ = CompressionPackage{};
   }
 
-  CompressionPackageOwner& operator=(CompressionPackageOwner&& other) {
+  CompressionPackageOwner& operator=(CompressionPackageOwner&& other) noexcept {
     if (this != &other) {
       reset();
       package_ = std::move(other.package_);
@@ -550,9 +570,13 @@ class CompressionPackageOwner {
   CompressionPackage& operator*() { return package_; }
   const CompressionPackage& operator*() const { return package_; }
 
-  void reset(CompressionPackage&& package = CompressionPackage{}) {
+  void reset(CompressionPackage&& package = CompressionPackage{}) noexcept {
+    if (&package == &package_) {
+      return;
+    }
     free_compression_package(package_);
     package_ = std::move(package);
+    package = CompressionPackage{};
   }
 
   CompressionPackage release() {

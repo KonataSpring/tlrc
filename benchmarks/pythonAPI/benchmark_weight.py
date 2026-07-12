@@ -9,9 +9,10 @@ import statistics
 import sys
 import tempfile
 import time
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import benchmark_common as cm
 import benchmark_paths as layout
@@ -44,6 +45,7 @@ DEFAULT_LAYER_PREFIX = "model.layers."
 
 SCOPE_CHOICES = ("full_model", "single_layer", "layer_window", "all_layers", "tensor_names")
 PACKAGE_LOADER_CHOICES = ("cpp_device", "cpp_device_pageable", "cpp_mmap")
+REPRESENTATION_CHOICES = ("raw", "tensor_cucomp")
 
 PLANNER_SUMMARY_FIELDS = (
     "resolved_byte_budget",
@@ -188,6 +190,18 @@ class WeightFlowRun:
     temporary_artifacts_removed: int
     generate_report: int
     notes: str
+    # Cross-representation online restore fields. These are intentionally kept
+    # separate from the TensorCuComp-only diagnostic timings above.
+    representation: str = "tensor_cucomp"
+    source_format: str = "tccp"
+    stored_payload_bytes: int | None = None
+    source_backing_file_bytes: int | None = None
+    source_read_ms: float | None = None
+    source_fetch_wall_ms: float | None = None
+    source_h2d_ms: float | None = None
+    restore_compute_ms: float | None = None
+    online_restore_total_ms: float | None = None
+    target_layout: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -405,79 +419,8 @@ def load_compressed_package_to_gpu(
     )
 
 
-def select_layer_descriptors(meta_payload: dict[str, Any], layer_name: str) -> list[dict[str, Any]]:
-    selected = [
-        desc
-        for desc in meta_payload["tensors"]
-        if str(desc.get("layer_name", "")) == layer_name
-    ]
-    if not selected:
-        raise KeyError(f"No tensor descriptors found for layer_name={layer_name!r}")
-    return sorted(selected, key=lambda desc: int(desc["tensor_index"]))
-
-
-def descriptors_for_layers(
-    meta_payload: dict[str, Any],
-    layer_names: Sequence[str],
-) -> list[dict[str, Any]]:
-    layer_set = set(layer_names)
-    selected = [
-        desc
-        for desc in meta_payload["tensors"]
-        if str(desc.get("layer_name", "")) in layer_set
-    ]
-    if not selected:
-        raise KeyError(f"No tensor descriptors found for layer window: {', '.join(layer_names)}")
-    return sorted(selected, key=lambda desc: int(desc["tensor_index"]))
-
-
-def descriptors_for_tensor_names(
-    meta_payload: dict[str, Any],
-    tensor_names: Sequence[str],
-) -> list[dict[str, Any]]:
-    requested = [str(name) for name in tensor_names]
-    if not requested:
-        raise ValueError("--tensor-names requires at least one tensor name")
-    requested_set = set(requested)
-    selected = [
-        desc
-        for desc in meta_payload["tensors"]
-        if str(desc.get("name", "")) in requested_set
-    ]
-    found = {str(desc.get("name", "")) for desc in selected}
-    missing = [name for name in requested if name not in found]
-    if missing:
-        raise KeyError(f"Tensor(s) not found in package metadata: {', '.join(missing)}")
-    return sorted(selected, key=lambda desc: int(desc["tensor_index"]))
-
-
 def all_descriptors(meta_payload: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(meta_payload["tensors"], key=lambda desc: int(desc["tensor_index"]))
-
-
-def select_descriptors(
-    meta_payload: dict[str, Any],
-    *,
-    decompress_all: bool,
-    layer_names: Sequence[str],
-    tensor_names: Sequence[str],
-) -> list[dict[str, Any]]:
-    if decompress_all:
-        return all_descriptors(meta_payload)
-    if tensor_names:
-        return descriptors_for_tensor_names(meta_payload, tensor_names)
-    return descriptors_for_layers(meta_payload, layer_names)
-
-
-def layer_names_in_package(meta_payload: dict[str, Any]) -> list[str]:
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for desc in sorted(meta_payload["tensors"], key=lambda item: int(item["tensor_index"])):
-        layer_name = str(desc.get("layer_name", ""))
-        if layer_name and layer_name not in seen:
-            seen.add(layer_name)
-            ordered.append(layer_name)
-    return ordered
 
 
 def parse_layer_range(spec: str, prefix: str) -> list[str]:
@@ -492,23 +435,6 @@ def parse_layer_range(spec: str, prefix: str) -> list[str]:
     if end < start:
         raise argparse.ArgumentTypeError("--layer-range END must be >= START")
     return [f"{prefix}{idx}" for idx in range(start, end, step)]
-
-
-def resolve_requested_layers(args: argparse.Namespace, meta_payload: dict[str, Any]) -> list[str]:
-    if args.layer_names:
-        layers = [str(item) for item in args.layer_names]
-    elif args.layer_range:
-        layers = parse_layer_range(str(args.layer_range), str(args.layer_prefix))
-    elif args.all_layers:
-        layers = layer_names_in_package(meta_payload)
-    else:
-        layers = [str(args.layer_name)]
-
-    available = set(layer_names_in_package(meta_payload))
-    missing = [layer for layer in layers if layer not in available]
-    if missing:
-        raise KeyError(f"Layer(s) not found in package metadata: {', '.join(missing)}")
-    return layers
 
 
 def build_layer_windows(
@@ -532,11 +458,30 @@ def build_layer_windows(
     return windows
 
 
-def resolve_window_selections(
+def layer_names_in_inputs(
+    tensors: Mapping[str, torch.Tensor],
+    layer_names: Mapping[str, str],
+) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for name in tensors:
+        layer_name = str(layer_names.get(name, ""))
+        if layer_name and layer_name not in seen:
+            seen.add(layer_name)
+            ordered.append(layer_name)
+    return ordered
+
+
+def resolve_window_selections_from_inputs(
     args: argparse.Namespace,
-    meta_payload: dict[str, Any],
+    tensors: Mapping[str, torch.Tensor],
+    layer_names: Mapping[str, str],
 ) -> list[WindowSelection]:
+    """Resolve restore scopes before compression so raw and TCC use one scope."""
     scope = str(args.scope).strip().lower()
+    available_layers = layer_names_in_inputs(tensors, layer_names)
+    available_tensors = set(tensors)
+
     if scope == "full_model":
         return [
             WindowSelection(
@@ -550,7 +495,8 @@ def resolve_window_selections(
         ]
     if scope == "single_layer":
         layer_name = str(args.layer_name)
-        select_layer_descriptors(meta_payload, layer_name)
+        if layer_name not in set(available_layers):
+            raise KeyError(f"Layer not found in model tensors: {layer_name}")
         return [
             WindowSelection(
                 window_index=0,
@@ -562,30 +508,31 @@ def resolve_window_selections(
             )
         ]
     if scope == "all_layers":
-        layers = layer_names_in_package(meta_payload)
-        if not layers:
-            raise KeyError("Package metadata contains no layer_name descriptors.")
+        if not available_layers:
+            raise KeyError("Model tensors contain no recognized transformer-layer names.")
         return [
             WindowSelection(
                 window_index=0,
-                layer_names=layers,
+                layer_names=available_layers,
                 tensor_names=[],
                 decompress_all=False,
                 label="all_layers",
-                primary_layer_name=layers[0],
+                primary_layer_name=available_layers[0],
             )
         ]
     if scope == "tensor_names":
         if not args.tensor_names:
             raise ValueError("--scope tensor_names requires --tensor-names")
-        descriptors = descriptors_for_tensor_names(meta_payload, args.tensor_names)
-        ordered_names = [str(desc["name"]) for desc in descriptors]
-        label = ordered_names[0] if len(ordered_names) == 1 else f"tensor_names:{len(ordered_names)}"
+        requested = [str(name) for name in args.tensor_names]
+        missing = [name for name in requested if name not in available_tensors]
+        if missing:
+            raise KeyError(f"Tensor(s) not found in model tensors: {', '.join(missing)}")
+        label = requested[0] if len(requested) == 1 else f"tensor_names:{len(requested)}"
         return [
             WindowSelection(
                 window_index=0,
                 layer_names=[],
-                tensor_names=ordered_names,
+                tensor_names=requested,
                 decompress_all=False,
                 label=label,
                 primary_layer_name="",
@@ -594,7 +541,17 @@ def resolve_window_selections(
     if scope != "layer_window":
         raise ValueError(f"Unknown scope: {scope}")
 
-    requested_layers = resolve_requested_layers(args, meta_payload)
+    if args.layer_names:
+        requested_layers = [str(item) for item in args.layer_names]
+    elif args.layer_range:
+        requested_layers = parse_layer_range(str(args.layer_range), str(args.layer_prefix))
+    elif args.all_layers:
+        requested_layers = available_layers
+    else:
+        requested_layers = [str(args.layer_name)]
+    missing = [name for name in requested_layers if name not in set(available_layers)]
+    if missing:
+        raise KeyError(f"Layer(s) not found in model tensors: {', '.join(missing)}")
     windows = build_layer_windows(
         requested_layers,
         int(args.layer_window_size),
@@ -617,31 +574,144 @@ def resolve_window_selections(
     ]
 
 
-def load_named_model_tensors_to_gpu(
+def select_scope_tensors(
+    tensors: Mapping[str, torch.Tensor],
+    layer_names: Mapping[str, str],
+    selection: WindowSelection,
+) -> tuple[OrderedDict[str, torch.Tensor], dict[str, str]]:
+    if selection.decompress_all:
+        selected_names = list(tensors)
+    elif selection.tensor_names:
+        selected_names = list(selection.tensor_names)
+    else:
+        selected_layers = set(selection.layer_names)
+        selected_names = [
+            name for name in tensors if str(layer_names.get(name, "")) in selected_layers
+        ]
+    if not selected_names:
+        raise ValueError(f"Selection {selection.label!r} contains no model tensors.")
+    selected = OrderedDict((name, tensors[name]) for name in selected_names)
+    selected_layer_names = {
+        name: str(layer_names[name]) for name in selected if name in layer_names
+    }
+    return selected, selected_layer_names
+
+
+def required_storage_elements(tensor: torch.Tensor) -> int:
+    if tensor.dim() == 0:
+        return int(tensor.storage_offset() + 1)
+    if any(int(size) == 0 for size in tensor.size()):
+        return 0
+    max_offset = int(tensor.storage_offset())
+    for size, stride in zip(tensor.size(), tensor.stride()):
+        max_offset += (int(size) - 1) * int(stride)
+    return max_offset + 1
+
+
+def allocate_output_like(template: torch.Tensor, device: torch.device) -> torch.Tensor:
+    storage = torch.empty(
+        (required_storage_elements(template),),
+        dtype=template.dtype,
+        device=device,
+    )
+    return storage.as_strided(
+        tuple(template.size()),
+        tuple(template.stride()),
+        int(template.storage_offset()),
+    )
+
+
+def make_preallocated_outputs(
+    tensors: Mapping[str, torch.Tensor],
+    layer_names: Mapping[str, str],
+    device: torch.device,
+) -> list[Any]:
+    return [
+        tensor_cucomp.TensorEntry(
+            name=name,
+            tensor=allocate_output_like(tensor, device),
+            layer_name=str(layer_names.get(name, "")),
+            tensor_index=index,
+        )
+        for index, (name, tensor) in enumerate(tensors.items())
+    ]
+
+
+def assert_entries_use_preallocated_outputs(
+    entries: Iterable[Any],
+    outputs: Sequence[Any],
+) -> None:
+    expected = {str(entry.name): entry.tensor for entry in outputs}
+    seen: set[str] = set()
+    for entry in entries:
+        name = str(entry.name)
+        target = expected.get(name)
+        if target is None:
+            raise AssertionError(f"Unexpected restored tensor: {name}")
+        if int(entry.tensor.data_ptr()) != int(target.data_ptr()):
+            raise AssertionError(f"{name}: restore did not use the supplied GPU output layout")
+        if tuple(entry.tensor.size()) != tuple(target.size()):
+            raise AssertionError(f"{name}: restored output shape differs from supplied layout")
+        if tuple(entry.tensor.stride()) != tuple(target.stride()):
+            raise AssertionError(f"{name}: restored output stride differs from supplied layout")
+        if int(entry.tensor.storage_offset()) != int(target.storage_offset()):
+            raise AssertionError(f"{name}: restored output storage offset differs from supplied layout")
+        seen.add(name)
+    missing = sorted(set(expected) - seen)
+    if missing:
+        raise AssertionError(f"Restore omitted supplied outputs: {', '.join(missing)}")
+
+
+def load_named_model_tensors_from_safetensors(
     model_dir: Path,
     tensor_names: Sequence[str],
-    gpu: int,
-) -> dict[str, torch.Tensor]:
+) -> tuple[OrderedDict[str, torch.Tensor], float, int]:
+    """Materialize selected raw tensors from their safetensors backing shards."""
     target = set(tensor_names)
     loaded: dict[str, torch.Tensor] = {}
-    device = torch.device(f"cuda:{gpu}")
+    backing_shards: list[Path] = []
+    read_t0 = time.perf_counter()
 
     for shard in sorted(model_dir.glob("*.safetensors")):
         if target == set(loaded):
             break
         with safe_open(str(shard), framework="pt", device="cpu") as handle:
+            selected_from_shard = False
             for name in handle.keys():
                 if name not in target or name in loaded:
                     continue
                 tensor = handle.get_tensor(name)
                 if tensor.dtype not in cm.SUPPORTED_DTYPES:
                     continue
-                loaded[name] = tensor.detach().contiguous().to(device=device)
+                # clone forces the selected payload to be read and owns its CPU storage.
+                loaded[name] = tensor.detach().clone(memory_format=torch.preserve_format)
+                selected_from_shard = True
+            if selected_from_shard:
+                backing_shards.append(shard)
     missing = sorted(target - set(loaded))
     if missing:
         raise KeyError(f"Could not load selected tensors from raw model: {', '.join(missing)}")
+    ordered = OrderedDict((name, loaded[name]) for name in tensor_names)
+    elapsed_ms = (time.perf_counter() - read_t0) * 1000.0
+    backing_file_bytes = sum(int(path.stat().st_size) for path in backing_shards)
+    return ordered, elapsed_ms, backing_file_bytes
+
+
+def copy_raw_tensors_to_preallocated_outputs(
+    source_tensors: Mapping[str, torch.Tensor],
+    outputs: Sequence[Any],
+    device: torch.device,
+) -> float:
+    output_by_name = {str(entry.name): entry.tensor for entry in outputs}
     torch.cuda.synchronize(device)
-    return loaded
+    copy_t0 = time.perf_counter()
+    for name, source in source_tensors.items():
+        target = output_by_name.get(name)
+        if target is None:
+            raise KeyError(f"Raw restore output missing tensor: {name}")
+        target.copy_(source, non_blocking=False)
+    torch.cuda.synchronize(device)
+    return (time.perf_counter() - copy_t0) * 1000.0
 
 
 def compare_selected_tensors(
@@ -664,7 +734,7 @@ def compare_selected_tensors(
             raise AssertionError(
                 f"{name}: stride mismatch {tuple(tensor.stride())} != {tuple(reference.stride())}"
             )
-        if not torch.equal(tensor, reference):
+        if not torch.equal(tensor.detach().cpu(), reference.detach().cpu()):
             raise AssertionError(f"{name}: tensor values differ")
     missing = sorted(set(expected) - seen)
     if missing:
@@ -741,13 +811,14 @@ def clean_cuda() -> None:
         torch.cuda.empty_cache()
 
 
-def run_one_flow(
+def run_one_tensor_cucomp_flow(
     *,
     args: argparse.Namespace,
-    model_dir: Path,
     model_name: str,
     tensors: dict[str, torch.Tensor],
     layer_names: dict[str, str],
+    selection: WindowSelection,
+    original_storage_bytes: int,
     model_tensor_load_ms: float,
     algorithm_name: str,
     chunk_size_override: int | None,
@@ -767,7 +838,8 @@ def run_one_flow(
     stem = cm.file_stem_for_codec(codec, scheduler)
     device = torch.device(f"cuda:{int(args.gpu)}")
     generate_report = bool(int(args.generate_report))
-    original_storage_bytes = sum(int(t.numel()) * int(t.element_size()) for t in tensors.values())
+    scope_storage_bytes = sum(int(t.numel()) * int(t.element_size()) for t in tensors.values())
+    scope_layer_count = len({name for name in layer_names.values() if name})
     run_rows: list[WeightFlowRun] = []
     temp_removed = 0
     cleanup_ms: float | None = None
@@ -779,6 +851,7 @@ def run_one_flow(
         package = None
         loaded_package = None
         decompression = None
+        output_entries: list[Any] | None = None
         try:
             if torch.cuda.is_available():
                 torch.cuda.set_device(device)
@@ -815,7 +888,9 @@ def run_one_flow(
             compress_report = compress_result.report
             compress_summary = None if compress_report is None else compress_report.summary
             compress_planner = planner_summary_from_report(compress_report, "compress_planner_")
-            selections = resolve_window_selections(args, meta_payload)
+            # Each measured package contains exactly one requested restore scope.
+            # This keeps its storage and source payload directly comparable with raw.
+            selections = [selection]
 
             del package
             del compress_result
@@ -841,27 +916,20 @@ def run_one_flow(
                     package_loader,
                     generate_report,
                 )
-                descriptors = select_descriptors(
-                    loaded_meta_payload,
-                    decompress_all=selection.decompress_all,
-                    layer_names=selection.layer_names,
-                    tensor_names=selection.tensor_names,
-                )
-                selection_payload = {
-                    "decompress_all": bool(selection.decompress_all),
-                    "layer_names": list(selection.layer_names),
-                    "tensor_names": list(selection.tensor_names),
-                }
+                descriptors = all_descriptors(loaded_meta_payload)
                 decompress_scheduler = make_decompress_scheduler(
                     execution_mode=execution_mode,
                     batched_codec_backend=batched_codec_backend,
                     args=args,
                 )
+                output_entries = make_preallocated_outputs(tensors, layer_names, device)
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize(device)
                 api_t0 = time.perf_counter()
                 decomp_call_t0 = time.perf_counter()
                 decompression = tensor_cucomp.tensors_decompress_merge(
                     loaded_package,
-                    selection=selection_payload,
+                    outputs=output_entries,
                     scheduler=decompress_scheduler,
                     generate_report=generate_report,
                 )
@@ -872,6 +940,7 @@ def run_one_flow(
                     torch.cuda.synchronize(device)
                     decompress_merge_post_sync_ms = (time.perf_counter() - post_sync_t0) * 1000.0
                 decompress_merge_api_ms = (time.perf_counter() - api_t0) * 1000.0
+                assert_entries_use_preallocated_outputs(decompression.entries, output_entries)
                 package_write_ms = float(write_stats["package_write_ms"])
                 end_to_end_flow_ms = (
                     split_compress_api_ms
@@ -883,12 +952,7 @@ def run_one_flow(
                 verify_ms = None
                 if bool(int(args.verify)):
                     verify_t0 = time.perf_counter()
-                    baseline_tensors = load_named_model_tensors_to_gpu(
-                        model_dir,
-                        [str(desc["name"]) for desc in descriptors],
-                        int(args.gpu),
-                    )
-                    compare_selected_tensors(baseline_tensors, decompression.entries)
+                    compare_selected_tensors(tensors, decompression.entries)
                     verify_ms = (time.perf_counter() - verify_t0) * 1000.0
 
                 decomp_report = decompression.report
@@ -896,6 +960,11 @@ def run_one_flow(
                 ready_storage_bytes = sum(int(desc["source_storage_byte_size"]) for desc in descriptors)
                 ready_exp_logical_bytes = sum(int(desc["exp_logical_bytes"]) for desc in descriptors)
                 ready_sm_logical_bytes = sum(int(desc["sm_logical_bytes"]) for desc in descriptors)
+                if ready_storage_bytes != scope_storage_bytes:
+                    raise AssertionError(
+                        "Scoped TensorCuComp package bytes do not match the paired raw tensor scope: "
+                        f"{ready_storage_bytes} != {scope_storage_bytes}"
+                    )
 
                 row = WeightFlowRun(
                     status="ok",
@@ -915,17 +984,21 @@ def run_one_flow(
                         if not selection.tensor_names
                         else selection.joined_tensor_names
                     ),
-                    layer_count=len(selection.layer_names) if selection.layer_names else 0,
+                    layer_count=scope_layer_count,
                     tensor_count=len(descriptors),
                     original_storage_bytes=original_storage_bytes,
-                    ready_storage_bytes=ready_storage_bytes,
+                    ready_storage_bytes=scope_storage_bytes,
                     ready_exp_logical_bytes=ready_exp_logical_bytes,
                     ready_sm_logical_bytes=ready_sm_logical_bytes,
                     exp_payload_bytes=exp_payload_bytes,
                     sm_payload_bytes=sm_payload_bytes,
                     meta_bytes=meta_bytes,
                     package_bytes=package_bytes,
-                    compression_ratio_vs_original=safe_ratio(original_storage_bytes, package_bytes),
+                    compression_ratio_vs_original=(
+                        safe_ratio(original_storage_bytes, package_bytes)
+                        if selection.decompress_all
+                        else None
+                    ),
                     compression_ratio_vs_ready=safe_ratio(ready_storage_bytes, package_bytes),
                     model_tensor_load_ms=model_tensor_load_ms,
                     split_compress_api_ms=split_compress_api_ms,
@@ -988,7 +1061,7 @@ def run_one_flow(
                     cleanup_ms=None,
                     end_to_end_flow_ms=end_to_end_flow_ms,
                     compress_throughput_gbs=bytes_per_second_to_gbs(
-                        original_storage_bytes, split_compress_api_ms
+                        scope_storage_bytes, split_compress_api_ms
                     ),
                     restore_throughput_gbs=bytes_per_second_to_gbs(
                         ready_storage_bytes, decompress_merge_api_ms
@@ -1003,9 +1076,20 @@ def run_one_flow(
                     notes=(
                         f"temporary_package={path_for_record(temp_root)}; "
                         f"input_disk_bytes={input_disk_bytes}; input_h2d_bytes={input_h2d_bytes}; "
+                        "package_scope=requested_restore_scope; "
                         f"exp_ratio_vs_payload={component_stats.get('exp_ratio_vs_payload')}; "
                         f"sm_ratio_vs_payload={component_stats.get('sm_ratio_vs_payload')}"
                     ),
+                    representation="tensor_cucomp",
+                    source_format="tccp",
+                    stored_payload_bytes=package_bytes,
+                    source_backing_file_bytes=int(write_stats["package_file_bytes"]),
+                    source_read_ms=input_disk_read_ms if generate_report else None,
+                    source_fetch_wall_ms=package_load_wall_ms,
+                    source_h2d_ms=loader_host_to_device_ms if generate_report else None,
+                    restore_compute_ms=decompress_merge_api_ms,
+                    online_restore_total_ms=(package_load_wall_ms or 0.0) + decompress_merge_api_ms,
+                    target_layout="preallocated_from_source_layout",
                 )
                 run_rows.append(row)
                 eprint(
@@ -1018,8 +1102,10 @@ def run_one_flow(
                 )
                 del loaded_package
                 del decompression
+                del output_entries
                 loaded_package = None
                 decompression = None
+                output_entries = None
                 clean_cuda()
         except Exception as exc:
             row = failed_run_row(
@@ -1035,6 +1121,19 @@ def run_one_flow(
                 model_tensor_load_ms=model_tensor_load_ms,
                 error=str(exc),
             )
+            row.restore_label = selection.label
+            row.window_index = int(selection.window_index)
+            row.window_layers = (
+                selection.joined_layer_names
+                if not selection.tensor_names
+                else selection.joined_tensor_names
+            )
+            row.layer_count = scope_layer_count
+            row.tensor_count = len(tensors)
+            row.ready_storage_bytes = scope_storage_bytes
+            row.representation = "tensor_cucomp"
+            row.source_format = "tccp"
+            row.target_layout = "preallocated_from_source_layout"
             run_rows.append(row)
             eprint(
                 f"[fail] iter={iteration} {algorithm_key} chunk={int(codec.chunk_size)} "
@@ -1045,6 +1144,7 @@ def run_one_flow(
             loaded_package = None
             package = None
             decompression = None
+            output_entries = None
             clean_cuda()
             cleanup_ms = (time.perf_counter() - cleanup_t0) * 1000.0
 
@@ -1053,6 +1153,142 @@ def run_one_flow(
         row.temporary_artifacts_removed = temp_removed
         row.cleanup_ms = cleanup_ms
     return run_rows
+
+
+def blank_weight_row_fields() -> dict[str, Any]:
+    """Return an explicit empty schema for a representation-specific row."""
+    return {name: None for name in WeightFlowRun.__dataclass_fields__}
+
+
+def run_one_raw_flow(
+    *,
+    args: argparse.Namespace,
+    model_dir: Path,
+    model_name: str,
+    tensors: Mapping[str, torch.Tensor],
+    layer_names: Mapping[str, str],
+    selection: WindowSelection,
+    original_storage_bytes: int,
+    model_tensor_load_ms: float,
+    iteration: int,
+) -> WeightFlowRun:
+    """Restore a selected safetensors scope into the same preallocated GPU layout."""
+    device = torch.device(f"cuda:{int(args.gpu)}")
+    scope_storage_bytes = sum(int(t.numel()) * int(t.element_size()) for t in tensors.values())
+    scope_layer_count = len({name for name in layer_names.values() if name})
+    source_tensors: OrderedDict[str, torch.Tensor] | None = None
+    output_entries: list[Any] | None = None
+    result_row: WeightFlowRun | None = None
+
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.set_device(device)
+            torch.cuda.synchronize(device)
+        source_tensors, source_read_ms, backing_file_bytes = load_named_model_tensors_from_safetensors(
+            model_dir,
+            list(tensors),
+        )
+        output_entries = make_preallocated_outputs(tensors, layer_names, device)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize(device)
+        source_h2d_ms = copy_raw_tensors_to_preallocated_outputs(source_tensors, output_entries, device)
+
+        verify_ms = None
+        if bool(int(args.verify)):
+            verify_t0 = time.perf_counter()
+            compare_selected_tensors(dict(tensors), output_entries)
+            verify_ms = (time.perf_counter() - verify_t0) * 1000.0
+
+        online_restore_total_ms = source_read_ms + source_h2d_ms
+        fields = blank_weight_row_fields()
+        fields.update(
+            {
+                "status": "ok",
+                "error": "",
+                "model_name": model_name,
+                "algorithm": "raw",
+                "chunk_size": 0,
+                "batched_codec_backend": "raw_copy",
+                "execution_mode": "raw_copy",
+                "package_loader": "safetensors",
+                "iteration": iteration,
+                "restore_scope": str(args.scope),
+                "restore_label": selection.label,
+                "window_index": int(selection.window_index),
+                "window_layers": (
+                    selection.joined_layer_names
+                    if not selection.tensor_names
+                    else selection.joined_tensor_names
+                ),
+                "layer_count": scope_layer_count,
+                "tensor_count": len(tensors),
+                "original_storage_bytes": original_storage_bytes,
+                "ready_storage_bytes": scope_storage_bytes,
+                "package_bytes": scope_storage_bytes,
+                "compression_ratio_vs_original": (
+                    safe_ratio(original_storage_bytes, scope_storage_bytes)
+                    if selection.decompress_all
+                    else None
+                ),
+                "compression_ratio_vs_ready": 1.0,
+                "model_tensor_load_ms": model_tensor_load_ms,
+                "verify_ms": verify_ms,
+                "cleanup_ms": None,
+                "end_to_end_flow_ms": online_restore_total_ms,
+                "restore_throughput_gbs": bytes_per_second_to_gbs(
+                    scope_storage_bytes, source_h2d_ms
+                ),
+                "end_to_end_throughput_gbs": bytes_per_second_to_gbs(
+                    scope_storage_bytes, online_restore_total_ms
+                ),
+                "temporary_artifacts_removed": 1,
+                "generate_report": int(bool(int(args.generate_report))),
+                "notes": (
+                    "raw source uses selected safetensors payload; "
+                    "GPU target allocation is outside online timing"
+                ),
+                "representation": "raw",
+                "source_format": "safetensors",
+                "stored_payload_bytes": scope_storage_bytes,
+                "source_backing_file_bytes": backing_file_bytes,
+                "source_read_ms": source_read_ms,
+                "source_fetch_wall_ms": source_read_ms,
+                "source_h2d_ms": source_h2d_ms,
+                "restore_compute_ms": 0.0,
+                "online_restore_total_ms": online_restore_total_ms,
+                "target_layout": "preallocated_from_source_layout",
+            }
+        )
+        result_row = WeightFlowRun(**fields)
+    except Exception as exc:
+        result_row = failed_run_row(
+            args=args,
+            model_name=model_name,
+            algorithm_name="raw",
+            chunk_size=0,
+            batched_codec_backend="raw_copy",
+            execution_mode="raw_copy",
+            package_loader="safetensors",
+            iteration=iteration,
+            original_storage_bytes=original_storage_bytes,
+            model_tensor_load_ms=model_tensor_load_ms,
+            error=str(exc),
+        )
+        result_row.representation = "raw"
+        result_row.source_format = "safetensors"
+        result_row.target_layout = "preallocated_from_source_layout"
+        result_row.notes = "failed during raw safetensors restore"
+    finally:
+        cleanup_t0 = time.perf_counter()
+        source_tensors = None
+        output_entries = None
+        clean_cuda()
+        if result_row is not None:
+            result_row.cleanup_ms = (time.perf_counter() - cleanup_t0) * 1000.0
+
+    if result_row is None:  # pragma: no cover - defensive, all paths set a row.
+        raise RuntimeError("raw weight flow completed without a result row")
+    return result_row
 
 
 def failed_run_row(
@@ -1149,10 +1385,21 @@ def failed_run_row(
 
 
 def summarize_runs(runs: Sequence[WeightFlowRun]) -> dict[str, Any]:
-    grouped: dict[tuple[str, str, int, str, str, str, str, str], list[WeightFlowRun]] = {}
+    raw_online_ms_by_iteration_scope = {
+        (int(run.iteration), run.restore_scope, run.restore_label): float(run.online_restore_total_ms)
+        for run in runs
+        if (
+            run.status == "ok"
+            and run.representation == "raw"
+            and run.online_restore_total_ms is not None
+            and run.online_restore_total_ms > 0.0
+        )
+    }
+    grouped: dict[tuple[str, str, str, int, str, str, str, str, str], list[WeightFlowRun]] = {}
     for run in runs:
         key = (
             run.status,
+            run.representation,
             run.algorithm,
             int(run.chunk_size),
             run.batched_codec_backend,
@@ -1167,6 +1414,7 @@ def summarize_runs(runs: Sequence[WeightFlowRun]) -> dict[str, Any]:
     for key, items in grouped.items():
         (
             status,
+            representation,
             algorithm,
             chunk_size,
             backend,
@@ -1176,11 +1424,14 @@ def summarize_runs(runs: Sequence[WeightFlowRun]) -> dict[str, Any]:
             restore_label,
         ) = key
         summary_key = (
-            f"{status}:{algorithm}:chunk{chunk_size}:{backend}:{execution_mode}:"
+            f"{status}:{representation}:{algorithm}:chunk{chunk_size}:{backend}:{execution_mode}:"
             f"{package_loader}:{restore_scope}:{layout.sanitize_token(restore_label)}"
         )
         summary[summary_key] = {
             "status": status,
+            "representation": representation,
+            "source_format": next((item.source_format for item in items if item.source_format), ""),
+            "target_layout": next((item.target_layout for item in items if item.target_layout), ""),
             "algorithm": algorithm,
             "chunk_size": chunk_size,
             "batched_codec_backend": backend,
@@ -1227,6 +1478,17 @@ def summarize_runs(runs: Sequence[WeightFlowRun]) -> dict[str, Any]:
             "mean_library_decompress_total_ms": mean_optional(
                 item.library_decompress_total_ms for item in items
             ),
+            "mean_source_read_ms": mean_optional(item.source_read_ms for item in items),
+            "mean_source_fetch_wall_ms": mean_optional(
+                item.source_fetch_wall_ms for item in items
+            ),
+            "mean_source_h2d_ms": mean_optional(item.source_h2d_ms for item in items),
+            "mean_restore_compute_ms": mean_optional(
+                item.restore_compute_ms for item in items
+            ),
+            "mean_online_restore_total_ms": mean_optional(
+                item.online_restore_total_ms for item in items
+            ),
             "mean_end_to_end_flow_ms": mean_optional(item.end_to_end_flow_ms for item in items),
             "min_end_to_end_flow_ms": min_optional(item.end_to_end_flow_ms for item in items),
             "max_end_to_end_flow_ms": max_optional(item.end_to_end_flow_ms for item in items),
@@ -1243,11 +1505,49 @@ def summarize_runs(runs: Sequence[WeightFlowRun]) -> dict[str, Any]:
                 item.restore_throughput_gbs for item in items
             ),
             "package_bytes": next((item.package_bytes for item in items if item.package_bytes is not None), None),
+            "stored_payload_bytes": next(
+                (item.stored_payload_bytes for item in items if item.stored_payload_bytes is not None),
+                None,
+            ),
+            "source_backing_file_bytes": next(
+                (
+                    item.source_backing_file_bytes
+                    for item in items
+                    if item.source_backing_file_bytes is not None
+                ),
+                None,
+            ),
             "ready_storage_bytes": next(
                 (item.ready_storage_bytes for item in items if item.ready_storage_bytes is not None),
                 None,
             ),
         }
+        if representation == "tensor_cucomp":
+            paired_speedups = [
+                raw_online_ms_by_iteration_scope[
+                    (int(item.iteration), item.restore_scope, item.restore_label)
+                ]
+                / float(item.online_restore_total_ms)
+                for item in items
+                if (
+                    item.status == "ok"
+                    and item.online_restore_total_ms is not None
+                    and item.online_restore_total_ms > 0.0
+                    and (
+                        int(item.iteration),
+                        item.restore_scope,
+                        item.restore_label,
+                    )
+                    in raw_online_ms_by_iteration_scope
+                )
+            ]
+            summary[summary_key]["paired_online_speedup_count"] = len(paired_speedups)
+            summary[summary_key]["mean_paired_raw_over_tensor_cucomp_online_speedup"] = (
+                statistics.mean(paired_speedups) if paired_speedups else None
+            )
+            summary[summary_key]["median_paired_raw_over_tensor_cucomp_online_speedup"] = (
+                statistics.median(paired_speedups) if paired_speedups else None
+            )
         for prefix in ("compress_planner_", "decompress_planner_"):
             for field in PLANNER_SUMMARY_FIELDS:
                 key_name = f"{prefix}{field}"
@@ -1281,10 +1581,10 @@ def write_outputs(results_dir: Path, runs: Sequence[WeightFlowRun], meta: dict[s
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Run an integrated TensorCuComp weight benchmark: model tensors -> "
-            "tensors_split_compress -> temporary .tccp package -> package loader -> "
-            "tensors_decompress_merge for the requested scope. The temporary package file "
-            "are deleted after each measured flow."
+            "Run paired raw/TensorCuComp weight restore flows for one requested model scope. "
+            "TensorCuComp compression and package writing are offline preparation; the "
+            "online comparison is raw safetensors read plus H2D copy versus package load "
+            "plus decompress-merge into the same preallocated GPU layout."
         )
     )
     parser.add_argument("--model-dir", default=path_for_record(DEFAULT_MODEL_DIR))
@@ -1293,6 +1593,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--iters", type=positive_int, default=1)
+    parser.add_argument(
+        "--representations",
+        type=cm.lower_token,
+        nargs="+",
+        default=["raw", "tensor_cucomp"],
+        choices=list(REPRESENTATION_CHOICES),
+        help=(
+            "Storage representations to measure. raw is selected safetensors; "
+            "tensor_cucomp is a temporary .tccp package created offline per scope."
+        ),
+    )
     parser.add_argument(
         "--algorithms",
         type=cm.lower_token,
@@ -1334,7 +1645,7 @@ def parse_args() -> argparse.Namespace:
         default=["cpp_mmap"],
         choices=list(PACKAGE_LOADER_CHOICES),
     )
-    parser.add_argument("--scope", choices=SCOPE_CHOICES, default="single_layer")
+    parser.add_argument("--scope", choices=SCOPE_CHOICES, default="full_model")
     parser.add_argument("--layer-name", default=DEFAULT_LAYER_NAME)
     parser.add_argument("--layer-names", nargs="*", default=None)
     parser.add_argument(
@@ -1401,48 +1712,83 @@ def main() -> int:
     model_tensor_load_ms = (time.perf_counter() - load_t0) * 1000.0
     layer_names = cm.build_layer_names(tensors)
     original_storage_bytes = sum(int(t.numel()) * int(t.element_size()) for t in tensors.values())
+    selections = resolve_window_selections_from_inputs(args, tensors, layer_names)
+    scoped_inputs: list[tuple[WindowSelection, OrderedDict[str, torch.Tensor], dict[str, str]]] = []
+    for selection in selections:
+        scoped_tensors, scoped_layer_names = select_scope_tensors(tensors, layer_names, selection)
+        scoped_inputs.append((selection, scoped_tensors, scoped_layer_names))
 
     chunk_size_overrides = cm.chunk_size_overrides_from_args(args)
     runs: list[WeightFlowRun] = []
-    total = (
-        len(args.algorithms)
+    raw_flow_count = len(scoped_inputs) * int(args.iters) if "raw" in args.representations else 0
+    tensor_cucomp_flow_count = (
+        len(scoped_inputs)
+        * len(args.algorithms)
         * len(chunk_size_overrides)
         * len(args.batched_codec_backends)
         * len(args.execution_modes)
         * len(args.package_loader)
         * int(args.iters)
+        if "tensor_cucomp" in args.representations
+        else 0
     )
+    total = raw_flow_count + tensor_cucomp_flow_count
     step = 0
     for iteration in range(1, int(args.iters) + 1):
-        for chunk_size_override in chunk_size_overrides:
-            for algorithm_name in args.algorithms:
-                for batched_codec_backend in args.batched_codec_backends:
-                    for execution_mode in args.execution_modes:
-                        for package_loader in args.package_loader:
-                            step += 1
-                            eprint(
-                                f"[flow {step}/{total}] iter={iteration} model={model_name} "
-                                f"algo={algorithm_name} chunk={chunk_size_override} "
-                                f"backend={batched_codec_backend} exec={execution_mode} "
-                                f"loader={package_loader}"
-                            )
-                            rows = run_one_flow(
-                                args=args,
-                                model_dir=model_dir,
-                                model_name=model_name,
-                                tensors=tensors,
-                                layer_names=layer_names,
-                                model_tensor_load_ms=model_tensor_load_ms,
-                                algorithm_name=str(algorithm_name),
-                                chunk_size_override=chunk_size_override,
-                                execution_mode=str(execution_mode),
-                                batched_codec_backend=str(batched_codec_backend),
-                                package_loader=str(package_loader),
-                                iteration=iteration,
-                            )
-                            runs.extend(rows)
+        if "raw" in args.representations:
+            for selection, scoped_tensors, scoped_layer_names in scoped_inputs:
+                step += 1
+                eprint(
+                    f"[flow {step}/{total}] iter={iteration} model={model_name} "
+                    f"representation=raw scope={selection.label}"
+                )
+                runs.append(
+                    run_one_raw_flow(
+                        args=args,
+                        model_dir=model_dir,
+                        model_name=model_name,
+                        tensors=scoped_tensors,
+                        layer_names=scoped_layer_names,
+                        selection=selection,
+                        original_storage_bytes=original_storage_bytes,
+                        model_tensor_load_ms=model_tensor_load_ms,
+                        iteration=iteration,
+                    )
+                )
+        if "tensor_cucomp" in args.representations:
+            for chunk_size_override in chunk_size_overrides:
+                for algorithm_name in args.algorithms:
+                    for batched_codec_backend in args.batched_codec_backends:
+                        for execution_mode in args.execution_modes:
+                            for package_loader in args.package_loader:
+                                for selection, scoped_tensors, scoped_layer_names in scoped_inputs:
+                                    step += 1
+                                    eprint(
+                                        f"[flow {step}/{total}] iter={iteration} model={model_name} "
+                                        f"representation=tensor_cucomp scope={selection.label} "
+                                        f"algo={algorithm_name} chunk={chunk_size_override} "
+                                        f"backend={batched_codec_backend} exec={execution_mode} "
+                                        f"loader={package_loader}"
+                                    )
+                                    rows = run_one_tensor_cucomp_flow(
+                                        args=args,
+                                        model_name=model_name,
+                                        tensors=scoped_tensors,
+                                        layer_names=scoped_layer_names,
+                                        selection=selection,
+                                        original_storage_bytes=original_storage_bytes,
+                                        model_tensor_load_ms=model_tensor_load_ms,
+                                        algorithm_name=str(algorithm_name),
+                                        chunk_size_override=chunk_size_override,
+                                        execution_mode=str(execution_mode),
+                                        batched_codec_backend=str(batched_codec_backend),
+                                        package_loader=str(package_loader),
+                                        iteration=iteration,
+                                    )
+                                    runs.extend(rows)
 
     meta = {
+        "result_schema_version": 2,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "script": path_for_record(SCRIPT_PATH),
         "model_dir": path_for_record(model_dir),
@@ -1452,6 +1798,7 @@ def main() -> int:
         "run_id": None if args.run_id is None else str(args.run_id),
         "gpu": int(args.gpu),
         "iters": int(args.iters),
+        "representations": list(args.representations),
         "algorithms": list(args.algorithms),
         "chunk_size": [int(x) for x in chunk_size_overrides if x is not None],
         "batched_codec_backends": list(args.batched_codec_backends),
@@ -1467,7 +1814,13 @@ def main() -> int:
         "original_storage_bytes": original_storage_bytes,
         "tensor_count": len(tensors),
         "layer_name_entries": len(layer_names),
-        "temporary_package_policy": "one temporary package directory per flow; deleted immediately after that flow",
+        "comparison_semantics": {
+            "scope": "each raw/TensorCuComp comparison uses one identical requested tensor scope",
+            "target_layout": "both paths restore into a preallocated GPU tensor layout derived from source size, stride, and storage offset",
+            "online_metric": "online_restore_total_ms excludes TensorCuComp offline split-compress and temporary package write",
+            "raw_source": "selected tensors are materialized from the original safetensors shards per measured raw flow",
+        },
+        "temporary_package_policy": "one temporary TensorCuComp package directory per scope-and-codec flow; deleted immediately after that flow",
         "output_schema": {
             "csv": "tensor_cucomp_weight_runs.csv",
             "summary": "tensor_cucomp_weight_summary.json",
