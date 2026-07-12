@@ -486,20 +486,66 @@ def parse_raw_container_view(
     return layout, container_view[payload_start:payload_end]
 
 
+def tensor_from_payload_view(
+    payload_view: memoryview,
+    dtype: torch.dtype,
+    *,
+    count: int,
+    byte_offset: int,
+) -> torch.Tensor:
+    if count < 0 or byte_offset < 0:
+        raise ValueError("raw tensor view count and byte offset must be non-negative")
+    element_size = int(torch.empty((), dtype=dtype).element_size())
+    expected_bytes = count * element_size
+    if byte_offset + expected_bytes > len(payload_view):
+        raise ValueError("raw tensor view exceeds the mapped payload")
+    if count == 0:
+        return torch.empty((0,), dtype=dtype)
+    try:
+        return torch.frombuffer(
+            payload_view,
+            dtype=dtype,
+            count=count,
+            offset=byte_offset,
+        )
+    except (RuntimeError, TypeError):
+        byte_tensor: torch.Tensor | None = None
+        try:
+            byte_tensor = torch.frombuffer(
+                payload_view,
+                dtype=torch.uint8,
+                count=expected_bytes,
+                offset=byte_offset,
+            )
+            return byte_tensor.view(dtype)
+        except BaseException:
+            byte_tensor = None
+            raise
+
+
 def raw_tensors_from_container_view(
     layout: RawContainerLayout,
     payload_view: memoryview,
 ) -> OrderedDict[str, torch.Tensor]:
     tensors: OrderedDict[str, torch.Tensor] = OrderedDict()
-    for descriptor in layout.descriptors:
-        dtype = raw_dtype_from_name(descriptor.dtype_name)
-        segment = payload_view[descriptor.offset : descriptor.offset + descriptor.nbytes]
-        tensor = tensor_from_payload_view(segment, dtype)
-        expected_numel = math.prod(descriptor.shape)
-        if int(tensor.numel()) != expected_numel:
-            raise ValueError(f"raw container element count mismatch for {descriptor.name}")
-        tensors[descriptor.name] = tensor.reshape(descriptor.shape)
-    return tensors
+    tensor: torch.Tensor | None = None
+    try:
+        for descriptor in layout.descriptors:
+            dtype = raw_dtype_from_name(descriptor.dtype_name)
+            expected_numel = math.prod(descriptor.shape)
+            tensor = tensor_from_payload_view(
+                payload_view,
+                dtype,
+                count=expected_numel,
+                byte_offset=descriptor.offset,
+            )
+            tensors[descriptor.name] = tensor.reshape(descriptor.shape)
+            tensor = None
+        return tensors
+    except BaseException:
+        tensor = None
+        tensors.clear()
+        raise
 
 
 def restore_raw_tensors_to_gpu(
@@ -510,17 +556,21 @@ def restore_raw_tensors_to_gpu(
     targets = {str(entry.name): entry.tensor for entry in outputs}
     t0 = time.perf_counter()
     entries: list[RawRestoredEntry] = []
-    for name, source in tensors.items():
-        target = targets.get(str(name))
-        if target is None:
-            raise KeyError(f"Raw restore output missing tensor: {name}")
-        target.copy_(source, non_blocking=True)
-        entries.append(RawRestoredEntry(name=str(name), tensor=target))
-    missing = sorted(set(targets) - {entry.name for entry in entries})
-    if missing:
-        raise AssertionError(f"Raw restore omitted preallocated outputs: {', '.join(missing)}")
-    torch.cuda.synchronize(device)
-    return entries, (time.perf_counter() - t0) * 1000.0
+    source: torch.Tensor | None = None
+    try:
+        for name, source in tensors.items():
+            target = targets.get(str(name))
+            if target is None:
+                raise KeyError(f"Raw restore output missing tensor: {name}")
+            target.copy_(source, non_blocking=True)
+            entries.append(RawRestoredEntry(name=str(name), tensor=target))
+        missing = sorted(set(targets) - {entry.name for entry in entries})
+        if missing:
+            raise AssertionError(f"Raw restore omitted preallocated outputs: {', '.join(missing)}")
+        torch.cuda.synchronize(device)
+        return entries, (time.perf_counter() - t0) * 1000.0
+    finally:
+        source = None
 
 
 def restore_raw_container_from_mmap(
@@ -542,11 +592,12 @@ def restore_raw_container_from_mmap(
             load_ms = (time.perf_counter() - load_t0) * 1000.0
             entries, copy_ms = restore_raw_tensors_to_gpu(source_tensors, device, outputs)
         finally:
+            if source_tensors is not None:
+                source_tensors.clear()
             source_tensors = None
             if payload_view is not None:
                 payload_view.release()
             container_view.release()
-            gc.collect()
             mapped.close()
     return entries, layout, load_ms, copy_ms
 
