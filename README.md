@@ -70,7 +70,7 @@ The project-owned deployment image is defined by:
 docker/Dockerfile.tensor_cucomp_e2e
 ```
 
-It builds two isolated conda environments in one container:
+It builds two isolated uv-managed Python environments in one container:
 
 - `vllm`: vLLM + LMCache + TensorCuComp
 - `sglang`: SGLang + LMCache + TensorCuComp

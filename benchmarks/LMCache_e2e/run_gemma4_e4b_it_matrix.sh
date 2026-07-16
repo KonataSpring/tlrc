@@ -27,31 +27,8 @@ PROJECT_ROOT=$(CDPATH= cd "$SCRIPT_DIR/../.." && pwd)
 cd "$SCRIPT_DIR"
 
 # ----------------------------- user knobs -----------------------------
-VLLM_CONDA_ENV=${VLLM_CONDA_ENV:-vllm}
-SGLANG_CONDA_ENV=${SGLANG_CONDA_ENV:-sglang}
-
-engine_python_cmd() {
-  local engine="$1"
-  ENGINE_PYTHON_CMD=()
-  case "$engine" in
-    vllm)
-      ENGINE_PYTHON_CMD=(conda run --no-capture-output -n "$VLLM_CONDA_ENV" python)
-      ;;
-    sglang)
-      ENGINE_PYTHON_CMD=(conda run --no-capture-output -n "$SGLANG_CONDA_ENV" python)
-      ;;
-    *)
-      echo "Unsupported engine: $engine" >&2
-      return 2
-      ;;
-  esac
-}
-
-engine_python_label() {
-  local engine="$1"
-  engine_python_cmd "$engine"
-  printf '%q ' "${ENGINE_PYTHON_CMD[@]}"
-}
+# shellcheck source=engine_python.sh
+source "$SCRIPT_DIR/engine_python.sh"
 
 MODEL_NAME=${MODEL_NAME:-google/gemma-4-E4B-it}
 ENGINES=${ENGINES:-"vllm"}
@@ -68,7 +45,13 @@ OUTPUT_ROOT=${OUTPUT_ROOT:-"$BM_RESULTS_ROOT/LMCache_e2e/matrices/gemma4_e4b_it/
 LOG_ROOT=${LOG_ROOT:-"$OUTPUT_ROOT/logs"}
 CONTINUE_ON_ERROR=${CONTINUE_ON_ERROR:-1}
 DRY_RUN=${DRY_RUN:-0}
-PYTHON_BIN=${PYTHON_BIN:-python}
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+  if command -v python >/dev/null 2>&1; then
+    PYTHON_BIN=python
+  else
+    PYTHON_BIN=$VLLM_PYTHON
+  fi
+fi
 if [[ "$OUTPUT_ROOT" != /* ]]; then
   OUTPUT_ROOT="$PROJECT_ROOT/$OUTPUT_ROOT"
 fi
@@ -271,8 +254,6 @@ OUTPUT_ROOT                $OUTPUT_ROOT
 LOG_ROOT                   $LOG_ROOT
 RUN_ID_ROOT                $RUN_ID_ROOT
 PYTHON_BIN                 $PYTHON_BIN
-VLLM_CONDA_ENV             $VLLM_CONDA_ENV
-SGLANG_CONDA_ENV           $SGLANG_CONDA_ENV
 VLLM_PYTHON                $(engine_python_label vllm)
 SGLANG_PYTHON              $(engine_python_label sglang)
 DRY_RUN                    $DRY_RUN

@@ -5,24 +5,22 @@
 #   - SGLang + LMCache + TensorCuComp
 #
 # This Dockerfile intentionally does not inherit from the upstream vLLM/SGLang
-# Dockerfiles. The two serving stacks are installed into separate conda
+# Dockerfiles. The two serving stacks are installed into separate uv-managed
 # environments so their Python dependencies cannot silently overwrite each
 # other.
 
+ARG UV_VERSION=0.11.28
 ARG BASE_IMAGE=nvidia/cuda:13.0.2-devel-ubuntu22.04
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 FROM ${BASE_IMAGE}
 
 ARG TARGETARCH
-ARG MINICONDA_AMD64_URL=https://repo.anaconda.com/miniconda/Miniconda3-py312_25.5.1-0-Linux-x86_64.sh
-ARG MINICONDA_AMD64_SHA256=b99e5bcdf8cd2df9ffd11019eac8a20cf84598267941500935d62e14a0e2a6f6
-ARG MINICONDA_ARM64_URL=https://repo.anaconda.com/miniconda/Miniconda3-py312_25.5.1-0-Linux-aarch64.sh
-ARG MINICONDA_ARM64_SHA256=9bd5765f163568f4ac85b8189aa2b260d1febb1080d085bb2535a3cae2d7f0e4
-ARG CONDA_MAIN_CHANNEL=https://repo.anaconda.com/pkgs/main
-ARG CONDA_R_CHANNEL=https://repo.anaconda.com/pkgs/r
+ARG PYTHON_VERSION=3.12.13
+ARG UV_PYTHON_INSTALL_MIRROR=""
 ARG UBUNTU_APT_MIRROR=""
 ARG NVIDIA_DOWNLOAD_BASE_URL=https://developer.download.nvidia.com
 ARG NVIDIA_CUDA_APT_BASE_URL=""
-ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG PYPI_INDEX_URL=https://pypi.org/simple
 ARG PYTORCH_CUDA_INDEX_BASE_URL=https://download.pytorch.org/whl
 ARG NVIDIA_PYPI_INDEX_URL=https://pypi.ngc.nvidia.com
 ARG CUDA_SHORT=130
@@ -39,15 +37,25 @@ ARG LMCACHE_VERSION_OVERRIDE=0.5.0+tensorcucomp.local
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_DEFAULT_TIMEOUT=60 \
-    PIP_RETRIES=2 \
-    PIP_INDEX_URL=${PIP_INDEX_URL} \
+    UV_MANAGED_PYTHON=true \
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python \
+    UV_LINK_MODE=copy \
+    UV_HTTP_CONNECT_TIMEOUT=30 \
+    UV_HTTP_TIMEOUT=60 \
+    UV_HTTP_RETRIES=2 \
+    UV_DEFAULT_INDEX=${PYPI_INDEX_URL} \
+    UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT} ${NVIDIA_PYPI_INDEX_URL}" \
+    UV_INDEX_STRATEGY=unsafe-best-match \
+    VLLM_VENV=/opt/venvs/vllm \
+    SGLANG_VENV=/opt/venvs/sglang \
+    VLLM_PYTHON=/opt/venvs/vllm/bin/python \
+    SGLANG_PYTHON=/opt/venvs/sglang/bin/python \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+COPY --from=uv /uv /uvx /usr/local/bin/
 
 RUN --mount=type=cache,target=/var/cache/apt \
     set -eux; \
@@ -105,39 +113,16 @@ RUN --mount=type=cache,target=/var/cache/apt \
         xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
-RUN set -eux; \
-    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
-        amd64|x86_64) \
-            MINICONDA_URL="${MINICONDA_AMD64_URL}"; \
-            MINICONDA_SHA256="${MINICONDA_AMD64_SHA256}"; \
-            ;; \
-        arm64|aarch64) \
-            MINICONDA_URL="${MINICONDA_ARM64_URL}"; \
-            MINICONDA_SHA256="${MINICONDA_ARM64_SHA256}"; \
-            ;; \
-        *) \
-            echo "Unsupported Docker TARGETARCH for Miniconda: ${TARGETARCH:-unknown}" >&2; \
-            exit 1; \
-            ;; \
-    esac; \
-    curl --retry 2 --retry-delay 2 --connect-timeout 30 -fsSL "${MINICONDA_URL}" -o /tmp/miniconda.sh; \
-    echo "${MINICONDA_SHA256}  /tmp/miniconda.sh" | sha256sum -c -; \
-    bash /tmp/miniconda.sh -b -p /opt/conda; \
-    rm /tmp/miniconda.sh; \
-    /opt/conda/bin/conda config --system --set auto_activate_base false; \
-    if [[ "${CONDA_MAIN_CHANNEL}" == https://repo.anaconda.com/* ]]; then \
-        /opt/conda/bin/conda tos accept --override-channels --channel "${CONDA_MAIN_CHANNEL}"; \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    set -eux; \
+    if [ -n "${UV_PYTHON_INSTALL_MIRROR}" ]; then \
+        export UV_PYTHON_INSTALL_MIRROR; \
     fi; \
-    if [[ "${CONDA_R_CHANNEL}" == https://repo.anaconda.com/* ]]; then \
-        /opt/conda/bin/conda tos accept --override-channels --channel "${CONDA_R_CHANNEL}"; \
-    fi; \
-    ln -sf /opt/conda/etc/profile.d/conda.sh /etc/profile.d/conda.sh; \
-    echo ". /opt/conda/etc/profile.d/conda.sh" >> /root/.bashrc; \
-    /opt/conda/bin/conda create -y --override-channels -c "${CONDA_MAIN_CHANNEL}" -c "${CONDA_R_CHANNEL}" -n vllm python=3.12 pip; \
-    /opt/conda/bin/conda create -y --override-channels -c "${CONDA_MAIN_CHANNEL}" -c "${CONDA_R_CHANNEL}" -n sglang python=3.12 pip; \
-    /opt/conda/bin/conda clean -afy
-
-ENV PATH=/opt/conda/bin:${PATH}
+    uv python install "${PYTHON_VERSION}"; \
+    uv venv --python "${PYTHON_VERSION}" --seed "${VLLM_VENV}"; \
+    uv venv --python "${PYTHON_VERSION}" --seed "${SGLANG_VENV}"; \
+    test -x "${VLLM_VENV}/bin/python"; \
+    test -x "${SGLANG_VENV}/bin/python"
 
 RUN set -eux; \
     case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
@@ -167,89 +152,96 @@ RUN set -eux; \
 ENV CMAKE_PREFIX_PATH=/opt/nvcomp:${CMAKE_PREFIX_PATH} \
     LD_LIBRARY_PATH=/opt/nvcomp/lib:${LD_LIBRARY_PATH}
 
-RUN --mount=type=cache,target=/root/.cache/pip \
-    conda run -n vllm python -m pip install --upgrade pip setuptools wheel \
-    && conda run -n vllm python -m pip install \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python "${VLLM_PYTHON}" --upgrade setuptools wheel \
+    && uv pip install --python "${VLLM_PYTHON}" \
         "vllm==${VLLM_VERSION}" \
         "datasets==${DATASETS_VERSION}" \
         "fsspec[http]==${FSSPEC_VERSION}" \
-        --only-binary=vllm \
-        --extra-index-url "${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}" \
-        --extra-index-url "${NVIDIA_PYPI_INDEX_URL}"
+        --only-binary=vllm
 
-RUN --mount=type=cache,target=/root/.cache/pip \
-    conda run -n sglang python -m pip install --upgrade pip setuptools wheel html5lib six \
-    && conda run -n sglang python -m pip install \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python "${SGLANG_PYTHON}" --upgrade setuptools wheel html5lib six \
+    && uv pip install --python "${SGLANG_PYTHON}" \
         "sglang[all]==${SGLANG_VERSION}" \
         "datasets==${DATASETS_VERSION}" \
         "fsspec[http]==${FSSPEC_VERSION}" \
-        --only-binary=sglang \
-        --extra-index-url "${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}" \
-        --extra-index-url "${NVIDIA_PYPI_INDEX_URL}"
+        --only-binary=sglang
 
-COPY src/tensor_cucomp /opt/cdc/tensor_cucomp
-WORKDIR /opt/cdc/tensor_cucomp/python
-RUN --mount=type=cache,target=/root/.cache/pip \
-    conda run -n vllm python -m pip install \
+COPY src/tensor_cucomp /opt/tensorcucomp/tensor_cucomp
+WORKDIR /opt/tensorcucomp/tensor_cucomp/python
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python "${VLLM_PYTHON}" \
         "cmake>=3.24" \
         ninja \
         "pybind11>=2.12" \
         "scikit-build-core>=0.10" \
     && TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
-       conda run -n vllm python -m pip install -v --no-build-isolation --no-deps \
+       uv pip install --python "${VLLM_PYTHON}" --no-cache -v --no-build-isolation --no-deps \
         --config-settings=cmake.define.TENSOR_CUCOMP_CUDA_ARCHITECTURES="${TENSOR_CUCOMP_CUDA_ARCHS}" \
         . \
     && rm -rf build
 
-RUN --mount=type=cache,target=/root/.cache/pip \
-    conda run -n sglang python -m pip install \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python "${SGLANG_PYTHON}" \
         "cmake>=3.24" \
         ninja \
         "pybind11>=2.12" \
         "scikit-build-core>=0.10" \
     && TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
-       conda run -n sglang python -m pip install -v --no-build-isolation --no-deps \
+       uv pip install --python "${SGLANG_PYTHON}" --no-cache -v --no-build-isolation --no-deps \
         --config-settings=cmake.define.TENSOR_CUCOMP_CUDA_ARCHITECTURES="${TENSOR_CUCOMP_CUDA_ARCHS}" \
         . \
     && rm -rf build
 
-COPY src/LMCache-v0.5.0 /opt/cdc/LMCache-v0.5.0
-WORKDIR /opt/cdc/LMCache-v0.5.0
+COPY src/LMCache-v0.5.0 /opt/tensorcucomp/LMCache-v0.5.0
+WORKDIR /opt/tensorcucomp/LMCache-v0.5.0
 RUN grep -vE '^[[:space:]]*torch([[:space:]]*(#.*)?)?$' requirements/common.txt \
         > /tmp/lmcache-common-no-torch.txt \
-    && printf 'fsspec==%s\n' "${FSSPEC_VERSION}" > /tmp/cdc-pip-constraints.txt \
-    && conda run -n vllm python -m pip install -r requirements/build.txt \
-    && conda run -n vllm python -m pip install \
-        --extra-index-url "${NVIDIA_PYPI_INDEX_URL}" \
-        -c /tmp/cdc-pip-constraints.txt \
+    && printf 'fsspec==%s\n' "${FSSPEC_VERSION}" > /tmp/tensorcucomp-constraints.txt \
+    && uv pip install --python "${VLLM_PYTHON}" -r requirements/build.txt \
+    && uv pip install --python "${VLLM_PYTHON}" \
+        -c /tmp/tensorcucomp-constraints.txt \
         -r requirements/cuda13_core.txt \
         -r /tmp/lmcache-common-no-torch.txt \
     && SETUPTOOLS_SCM_PRETEND_VERSION="${LMCACHE_VERSION_OVERRIDE}" \
        SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${LMCACHE_VERSION_OVERRIDE}" \
        TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
-       conda run -n vllm python -m pip install --no-build-isolation --no-deps . \
-    && conda run -n sglang python -m pip install -r requirements/build.txt \
-    && conda run -n sglang python -m pip install \
-        --extra-index-url "${NVIDIA_PYPI_INDEX_URL}" \
-        -c /tmp/cdc-pip-constraints.txt \
+       uv pip install --python "${VLLM_PYTHON}" --no-cache --no-build-isolation --no-deps . \
+    && rm -rf build \
+    && uv pip install --python "${SGLANG_PYTHON}" -r requirements/build.txt \
+    && uv pip install --python "${SGLANG_PYTHON}" \
+        -c /tmp/tensorcucomp-constraints.txt \
         -r requirements/cuda13_core.txt \
         -r /tmp/lmcache-common-no-torch.txt \
     && SETUPTOOLS_SCM_PRETEND_VERSION="${LMCACHE_VERSION_OVERRIDE}" \
        SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${LMCACHE_VERSION_OVERRIDE}" \
        TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
-       conda run -n sglang python -m pip install --no-build-isolation --no-deps . \
-    && rm /tmp/lmcache-common-no-torch.txt /tmp/cdc-pip-constraints.txt
+       uv pip install --python "${SGLANG_PYTHON}" --no-cache --no-build-isolation --no-deps . \
+    && rm -rf build \
+    && rm /tmp/lmcache-common-no-torch.txt /tmp/tensorcucomp-constraints.txt
+
+RUN uv pip check --python "${VLLM_PYTHON}" \
+    && uv pip check --python "${SGLANG_PYTHON}" \
+    && "${VLLM_PYTHON}" -c "import lmcache, tensor_cucomp, vllm" \
+    && "${SGLANG_PYTHON}" -c "import lmcache, sglang, tensor_cucomp"
 
 RUN <<'EOF'
-cat >/usr/local/bin/cdc-vllm <<'SCRIPT'
+cat >/usr/local/bin/tensorcucomp-vllm <<'SCRIPT'
 #!/usr/bin/env bash
-exec /opt/conda/bin/conda run --no-capture-output -n vllm "$@"
+set -e
+export VIRTUAL_ENV=/opt/venvs/vllm
+export PATH="${VIRTUAL_ENV}/bin:${PATH}"
+exec "$@"
 SCRIPT
-cat >/usr/local/bin/cdc-sglang <<'SCRIPT'
+cat >/usr/local/bin/tensorcucomp-sglang <<'SCRIPT'
 #!/usr/bin/env bash
-exec /opt/conda/bin/conda run --no-capture-output -n sglang "$@"
+set -e
+export VIRTUAL_ENV=/opt/venvs/sglang
+export PATH="${VIRTUAL_ENV}/bin:${PATH}"
+exec "$@"
 SCRIPT
-chmod +x /usr/local/bin/cdc-vllm /usr/local/bin/cdc-sglang
+chmod +x /usr/local/bin/tensorcucomp-vllm /usr/local/bin/tensorcucomp-sglang
 EOF
 
 WORKDIR /workspace

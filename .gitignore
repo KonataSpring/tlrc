@@ -12,6 +12,7 @@
 
 # Local environments and secrets
 /.venv/
+/.venvs/
 /venv/
 .env
 .env.*

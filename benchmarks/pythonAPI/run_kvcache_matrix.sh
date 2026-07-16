@@ -7,7 +7,8 @@ SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
 PROJECT_ROOT=$(CDPATH= cd "$SCRIPT_DIR/../.." && pwd)
 cd "$SCRIPT_DIR"
 
-PYTHON_BIN=${PYTHON_BIN:-python}
+VLLM_VENV=${VLLM_VENV:-/opt/venvs/vllm}
+PYTHON_BIN=${PYTHON_BIN:-${VLLM_PYTHON:-"$VLLM_VENV/bin/python"}}
 MODEL_NAME=${MODEL_NAME:-"Qwen/Qwen3-4B-Instruct-2507"}
 CONTEXT_TOKENS=${CONTEXT_TOKENS:-32768}
 SAMPLE_LIMIT=${SAMPLE_LIMIT:-1}

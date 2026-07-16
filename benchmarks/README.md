@@ -62,67 +62,90 @@ For non-Docker runs, install the serving packages with the pinned versions used 
 - local TensorCuComp
 
 Using separate environments for vLLM and SGLang is strongly recommended because their dependency stacks are not identical.
+Install the pinned uv release from the
+[official uv installation guide](https://docs.astral.sh/uv/getting-started/installation/)
+before running the following commands.
 
-Example vLLM environment:
+Create both environments with a fixed Python release:
 
 ```bash
 cd <workspace>
-conda create -y -n vllm python=3.12 pip
-conda activate vllm
+uv python install 3.12.13
+uv venv --python 3.12.13 --seed .venvs/vllm
+uv venv --python 3.12.13 --seed .venvs/sglang
 
-pip install \
+export VLLM_PYTHON="<workspace>/.venvs/vllm/bin/python"
+export SGLANG_PYTHON="<workspace>/.venvs/sglang/bin/python"
+export UV_DEFAULT_INDEX=https://pypi.org/simple
+export UV_INDEX="https://download.pytorch.org/whl/cu130 https://pypi.ngc.nvidia.com"
+export UV_INDEX_STRATEGY=unsafe-best-match
+```
+
+Install the vLLM stack:
+
+```bash
+uv pip install --python "$VLLM_PYTHON" \
   "vllm==0.24.0" \
   "datasets==4.8.5" \
   "fsspec==2026.2.0" \
-  "aiohttp" \
-  --extra-index-url https://download.pytorch.org/whl/cu130 \
-  --extra-index-url https://pypi.ngc.nvidia.com
+  "aiohttp"
 ```
 
-Example SGLang environment:
+Install the SGLang stack:
 
 ```bash
-cd <workspace>
-conda create -y -n sglang python=3.12 pip
-conda activate sglang
-
-pip install \
+uv pip install --python "$SGLANG_PYTHON" \
   "sglang[all]==0.5.14" \
   "datasets==4.8.5" \
   "fsspec==2026.2.0" \
-  "aiohttp" \
-  --extra-index-url https://download.pytorch.org/whl/cu130 \
-  --extra-index-url https://pypi.ngc.nvidia.com
+  "aiohttp"
 ```
 
 Install TensorCuComp inside each environment that will run benchmarks. Set the architecture values for your GPU; `86` / `8.6` are appropriate for RTX 3090 and RTX A6000:
 
 ```bash
 cd <workspace>/src/tensor_cucomp/python
-TORCH_CUDA_ARCH_LIST="8.6" \
-pip install -v --no-build-isolation --no-deps \
-  --config-settings=cmake.define.TENSOR_CUCOMP_CUDA_ARCHITECTURES="86" \
-  .
+for PYTHON in "$VLLM_PYTHON" "$SGLANG_PYTHON"; do
+  uv pip install --python "$PYTHON" \
+    "cmake>=3.24" ninja "pybind11>=2.12" "scikit-build-core>=0.10"
+  TORCH_CUDA_ARCH_LIST="8.6" \
+  uv pip install --python "$PYTHON" --no-cache -v --no-build-isolation --no-deps \
+    --config-settings=cmake.define.TENSOR_CUCOMP_CUDA_ARCHITECTURES="86" \
+    .
+  rm -rf build
+done
 ```
 
 Install the local LMCache tree inside each serving environment:
 
 ```bash
 cd <workspace>/src/LMCache-v0.5.0
-pip install -r requirements/build.txt
 grep -vE '^[[:space:]]*torch([[:space:]]*(#.*)?)?$' requirements/common.txt > /tmp/lmcache-common-no-torch.txt
-pip install \
-  --extra-index-url https://pypi.ngc.nvidia.com \
-  -r requirements/cuda13_core.txt \
-  -r /tmp/lmcache-common-no-torch.txt
-SETUPTOOLS_SCM_PRETEND_VERSION="0.5.0+tensorcucomp.local" \
-SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="0.5.0+tensorcucomp.local" \
-TORCH_CUDA_ARCH_LIST="8.6" \
-pip install --no-build-isolation --no-deps .
-rm /tmp/lmcache-common-no-torch.txt
+printf 'fsspec==2026.2.0\n' > /tmp/tensorcucomp-constraints.txt
+for PYTHON in "$VLLM_PYTHON" "$SGLANG_PYTHON"; do
+  uv pip install --python "$PYTHON" -r requirements/build.txt
+  uv pip install --python "$PYTHON" \
+    -c /tmp/tensorcucomp-constraints.txt \
+    -r requirements/cuda13_core.txt \
+    -r /tmp/lmcache-common-no-torch.txt
+  SETUPTOOLS_SCM_PRETEND_VERSION="0.5.0+tensorcucomp.local" \
+  SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="0.5.0+tensorcucomp.local" \
+  TORCH_CUDA_ARCH_LIST="8.6" \
+  uv pip install --python "$PYTHON" --no-cache --no-build-isolation --no-deps .
+  rm -rf build
+done
+rm /tmp/lmcache-common-no-torch.txt /tmp/tensorcucomp-constraints.txt
+
+uv pip check --python "$VLLM_PYTHON"
+uv pip check --python "$SGLANG_PYTHON"
+"$VLLM_PYTHON" -c "import lmcache, tensor_cucomp, vllm"
+"$SGLANG_PYTHON" -c "import lmcache, sglang, tensor_cucomp"
 ```
 
-Repeat the TensorCuComp and LMCache install steps in both `vllm` and `sglang` environments if you plan to run both engines.
+The explicit interpreter paths keep both installations isolated without shell
+activation. Disabling the uv cache only for local native source installs forces
+each environment to build against its own Torch. The E2E matrix scripts consume
+the same `VLLM_PYTHON` and `SGLANG_PYTHON` variables.
 
 ## Models
 
@@ -171,7 +194,7 @@ Run the integrated TensorCuComp weight benchmark:
 
 ```bash
 cd <workspace>/benchmarks/pythonAPI
-python benchmark_weight.py \
+"$VLLM_PYTHON" benchmark_weight.py \
   --model-name Qwen/Qwen3-1.7B \
   --representations raw tensor_cucomp \
   --algorithms ans bitcomp zstd \
@@ -185,7 +208,7 @@ Run the integrated TensorCuComp KV-cache benchmark:
 
 ```bash
 cd <workspace>/benchmarks/pythonAPI
-python benchmark_kvcache.py \
+"$VLLM_PYTHON" benchmark_kvcache.py \
   --model-name Qwen/Qwen3-1.7B \
   --context-tokens 32768 \
   --sample-limit 1 \
@@ -203,7 +226,7 @@ Run online E2E benchmarks:
 
 ```bash
 cd <workspace>/benchmarks/LMCache_e2e
-python benchmark_vllm_lmcache_tensor_cucomp.py \
+"$VLLM_PYTHON" benchmark_vllm_lmcache_tensor_cucomp.py \
   --model-name Qwen/Qwen3-4B-Instruct-2507
 ```
 

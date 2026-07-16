@@ -8,6 +8,16 @@ cd <workspace>/benchmarks/pythonAPI
 
 Relative paths passed on the command line are resolved from `<workspace>/`. Models are expected under `<workspace>/model`.
 
+Commands below use `PYTHON_BIN` for the selected environment. In the project
+Docker image the default is the vLLM environment:
+
+```bash
+PYTHON_BIN=${PYTHON_BIN:-/opt/venvs/vllm/bin/python}
+```
+
+For a non-Docker environment, set `PYTHON_BIN` to that environment's Python
+interpreter before running a command.
+
 ## Files
 
 - `benchmark_weight.py`: paired raw/TensorCuComp weight restore benchmark. It compares selected raw `safetensors` tensors with a scope-matched temporary TensorCuComp package, restores both into the same fresh GPU layout, records offline and online timings separately, then deletes the package for that flow.
@@ -73,7 +83,7 @@ are isolated under `.../<model_name>/<scope>/runs/<run_id>/`. Passing
 Basic example:
 
 ```bash
-python benchmark_weight.py \
+"$PYTHON_BIN" benchmark_weight.py \
   --model-name Qwen/Qwen3-1.7B \
   --representations raw tensor_cucomp \
   --algorithms ans bitcomp zstd \
@@ -86,7 +96,7 @@ python benchmark_weight.py \
 Useful sweeps:
 
 ```bash
-python benchmark_weight.py \
+"$PYTHON_BIN" benchmark_weight.py \
   --model-name Qwen/Qwen3-1.7B \
   --algorithms ans bitcomp zstd \
   --chunk-size 32768 65536 \
@@ -182,7 +192,7 @@ Basic example:
 ```bash
 cd <workspace>/benchmarks/pythonAPI
 
-python benchmark_kvcache.py \
+"$PYTHON_BIN" benchmark_kvcache.py \
   --model-name Qwen/Qwen3-1.7B \
   --context-tokens 32768 \
   --sample-limit 1 \
@@ -199,7 +209,7 @@ python benchmark_kvcache.py \
 Useful sweep:
 
 ```bash
-python benchmark_kvcache.py \
+"$PYTHON_BIN" benchmark_kvcache.py \
   --model-name Qwen/Qwen3-1.7B \
   --context-tokens 32768 \
   --sample-limit 1 \
@@ -261,7 +271,7 @@ TensorCuComp's exact byte split, verifies bit-exact reconstruction, and reports
 pooled byte-wise Shannon entropy. It does not call nvCOMP or create a package.
 
 ```bash
-python benchmark_tlr_entropy.py \
+"$PYTHON_BIN" benchmark_tlr_entropy.py \
   --model-name Qwen/Qwen3-1.7B \
   --context-tokens 4096 \
   --sample-limit 3 \

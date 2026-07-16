@@ -3,25 +3,8 @@ set -euo pipefail
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
 cd "$SCRIPT_DIR"
 
-VLLM_CONDA_ENV=${VLLM_CONDA_ENV:-vllm}
-SGLANG_CONDA_ENV=${SGLANG_CONDA_ENV:-sglang}
-
-engine_python_cmd() {
-  local engine="$1"
-  ENGINE_PYTHON_CMD=()
-  case "$engine" in
-    vllm)
-      ENGINE_PYTHON_CMD=(conda run --no-capture-output -n "$VLLM_CONDA_ENV" python)
-      ;;
-    sglang)
-      ENGINE_PYTHON_CMD=(conda run --no-capture-output -n "$SGLANG_CONDA_ENV" python)
-      ;;
-    *)
-      echo "Unsupported engine: $engine" >&2
-      return 2
-      ;;
-  esac
-}
+# shellcheck source=engine_python.sh
+source "$SCRIPT_DIR/engine_python.sh"
 
 MODEL_NAME=${MODEL_NAME:-Qwen/Qwen3-4B-Instruct-2507}
 ENGINES=${ENGINES:-"vllm sglang"}

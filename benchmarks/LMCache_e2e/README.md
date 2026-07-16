@@ -13,19 +13,20 @@ cd <workspace>/benchmarks/LMCache_e2e
 
 Relative paths are resolved from `<workspace>/`.
 
-Matrix scripts launch each engine through its conda environment:
+Matrix scripts launch each engine through its dedicated Python interpreter:
 
 ```bash
-conda run --no-capture-output -n vllm python ...
-conda run --no-capture-output -n sglang python ...
+/opt/venvs/vllm/bin/python ...
+/opt/venvs/sglang/bin/python ...
 ```
 
-`conda run` applies the same activation hooks as `conda activate` for the
-benchmark subprocess. Default env names are `vllm` and `sglang`; override when
-needed:
+The Docker image provides these uv-managed environments. Override the interpreter
+paths for a non-Docker installation:
 
 ```bash
-VLLM_CONDA_ENV=vllm SGLANG_CONDA_ENV=sglang ENGINES="vllm" \
+VLLM_PYTHON=/path/to/vllm/bin/python \
+SGLANG_PYTHON=/path/to/sglang/bin/python \
+ENGINES="vllm" \
 ./run_qwen3_4b_2507_matrix.sh
 ```
 
@@ -40,6 +41,7 @@ DRY_RUN=1 ENGINES="vllm" ./run_qwen3_4b_2507_matrix.sh
 - `benchmark_vllm_lmcache_tensor_cucomp.py`: vLLM entrypoint.
 - `benchmark_sglang_lmcache_tensor_cucomp.py`: SGLang entrypoint.
 - `benchmark_lmcache_tensor_cucomp_common.py`: shared runner, workload generation, metrics.
+- `engine_python.sh`: shared vLLM/SGLang interpreter resolution for shell entrypoints.
 - `run_qwen3_4b_2507_matrix.sh`: primary Qwen3-4B matrix.
 - `run_gemma4_e4b_it_matrix.sh`: supplementary Gemma matrix.
 - `run_synthetic.sh`, `run_scbench.sh`, `run_longbench_v2.sh`, `run_sharegpt.sh`: smaller stage-specific sweeps.
@@ -158,9 +160,9 @@ stages. Stage names match the script headers; short aliases are accepted:
 | `multi-round-chat_sharegpt` | `sharegpt` |
 
 `PYTHON_BIN` is only used by matrix scripts for lightweight helper calculations
-such as synthetic KV-cache sizing. Engine benchmarks always run through
-`conda run -n <env> python`; override `VLLM_CONDA_ENV` / `SGLANG_CONDA_ENV` when
-your environment names differ.
+such as synthetic KV-cache sizing. Engine benchmarks use `VLLM_PYTHON` or
+`SGLANG_PYTHON`; their Docker defaults are `/opt/venvs/vllm/bin/python` and
+`/opt/venvs/sglang/bin/python`.
 
 The Qwen script estimates synthetic working-set size with:
 
@@ -198,7 +200,7 @@ MRC_SESSION_COUNTS="4 8 16" MRC_SCHEDULE_POLICY=round_robin ./run_sharegpt.sh
 ## Direct Entrypoint Example
 
 ```bash
-conda run --no-capture-output -n vllm python benchmark_vllm_lmcache_tensor_cucomp.py \
+/opt/venvs/vllm/bin/python benchmark_vllm_lmcache_tensor_cucomp.py \
   --model-name Qwen/Qwen3-4B-Instruct-2507 \
   --workload long-doc-qa \
   --data-source synthetic \
@@ -209,7 +211,7 @@ conda run --no-capture-output -n vllm python benchmark_vllm_lmcache_tensor_cucom
   --scenarios baseline tensor_cucomp
 ```
 
-Use `conda run --no-capture-output -n sglang python benchmark_sglang_lmcache_tensor_cucomp.py`
+Use `/opt/venvs/sglang/bin/python benchmark_sglang_lmcache_tensor_cucomp.py`
 for SGLang with the same common arguments. The runner starts the LMCache MP
 server for SGLang as well and passes `--lmcache-config-file` to the SGLang
 server.
@@ -291,9 +293,9 @@ benchmark failure. First check that the released SGLang wheel imports and that
 `sglang.launch_server` exposes `--enable-lmcache` and `--lmcache-config-file`:
 
 ```bash
-conda activate sglang
-python -c "import sglang; print('sglang ok')"
-python -m sglang.launch_server --help | grep -E 'enable-lmcache|lmcache-config-file'
+tensorcucomp-sglang python -c "import sglang; print('sglang ok')"
+tensorcucomp-sglang python -m sglang.launch_server --help |
+  grep -E 'enable-lmcache|lmcache-config-file'
 ```
 
 If you need to continue the matrix while fixing SGLang:

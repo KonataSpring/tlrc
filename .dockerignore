@@ -33,6 +33,9 @@ tmp/
 **/.pytest_cache/
 **/.ruff_cache/
 **/.tox/
+**/.venv/
+**/.venvs/
+**/venv/
 **/*.egg-info/
 htmlcov/
 

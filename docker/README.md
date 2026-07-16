@@ -4,10 +4,11 @@ This directory uses one project-owned deployment image:
 
 - `docker/Dockerfile.tensor_cucomp_e2e`
 
-The image contains two isolated conda environments in the same container:
+The image contains two isolated uv-managed Python environments in the same
+container:
 
-- `vllm`: vLLM + LMCache + TensorCuComp
-- `sglang`: SGLang + LMCache + TensorCuComp
+- `/opt/venvs/vllm`: vLLM + LMCache + TensorCuComp
+- `/opt/venvs/sglang`: SGLang + LMCache + TensorCuComp
 
 Do not use upstream vLLM/SGLang Dockerfiles for this deployment path. The
 reproducible build entry point is the workspace-level Dockerfile above.
@@ -16,8 +17,10 @@ reproducible build entry point is the workspace-level Dockerfile above.
 
 vLLM and SGLang both need CUDA 13 compatible PyTorch stacks in this workspace,
 but their Python dependency stacks are not identical. Installing them into
-separate conda environments avoids silent dependency replacement while still
-keeping one portable container image for experiments and deployment.
+separate virtual environments avoids silent dependency replacement while still
+keeping one portable container image for experiments and deployment. uv manages
+the pinned Python runtime and installs packages into each environment; it does
+not replace apt for native libraries or the project-owned nvCOMP archive.
 
 This also avoids upstream Dockerfile assumptions that are inconvenient for a
 copied source tree, such as BuildKit `.git` bind mounts or helper scripts that
@@ -32,16 +35,20 @@ images, pinned installer versions, and explicit version overrides.
 This Dockerfile uses:
 
 - a CUDA base image selected by `BASE_IMAGE`;
-- fixed Miniconda installer URLs and SHA-256 values selected by Docker
-  `TARGETARCH`;
-- explicit non-interactive acceptance of the default Miniconda
-  `repo.anaconda.com/pkgs/main` and `repo.anaconda.com/pkgs/r` channel terms
-  before creating the serving environments when the official channels are used;
+- a fixed uv release copied from Astral's official multi-architecture image;
+- a fixed uv-managed CPython patch release shared by two isolated virtual
+  environments;
 - fixed nvCOMP archive URLs and SHA-256 values selected by Docker
   `TARGETARCH`;
 - released vLLM and SGLang wheels installed from Python package indexes;
 - local LMCache and TensorCuComp source trees copied from this workspace;
 - explicit source-tree version override for LMCache.
+
+Local CUDA/C++ packages are built independently in each environment with the
+uv wheel cache disabled for that source-install step. This prevents the SGLang
+environment from reusing an extension wheel compiled against the vLLM
+environment's Torch installation. Cached downloads and ordinary wheel installs
+remain enabled.
 
 The expected source layout is:
 
@@ -86,10 +93,13 @@ DOCKER_BUILDKIT=1 docker build \
   .
 ```
 
-The Dockerfile currently maps:
+The Dockerfile currently maps nvCOMP archives as follows:
 
-- `linux/amd64` -> Miniconda `Linux-x86_64` and nvCOMP `linux-x86_64`
-- `linux/arm64` -> Miniconda `Linux-aarch64` and nvCOMP `linux-sbsa`
+- `linux/amd64` -> nvCOMP `linux-x86_64`
+- `linux/arm64` -> nvCOMP `linux-sbsa`
+
+The official uv image and uv-managed Python installation automatically follow
+the Docker target architecture.
 
 For multi-GPU fleets, pass the architecture list explicitly:
 
@@ -137,11 +147,17 @@ DOCKER_BUILDKIT=1 docker build \
   -f docker/Dockerfile.tensor_cucomp_e2e \
   --build-arg TENSOR_CUCOMP_CUDA_ARCHS="86" \
   --build-arg UBUNTU_APT_MIRROR="https://mirrors.tuna.tsinghua.edu.cn/ubuntu" \
-  --build-arg CONDA_MAIN_CHANNEL="https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main" \
-  --build-arg CONDA_R_CHANNEL="https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r" \
-  --build-arg PIP_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple" \
+  --build-arg PYPI_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple" \
   --build-arg NVIDIA_DOWNLOAD_BASE_URL="https://developer.download.nvidia.cn" \
   .
+```
+
+uv-managed Python is downloaded from Astral's
+`python-build-standalone` release endpoint. If that endpoint is unavailable,
+point `UV_PYTHON_INSTALL_MIRROR` at a mirror with the same release layout:
+
+```bash
+--build-arg UV_PYTHON_INSTALL_MIRROR="https://your.mirror.example/python-build-standalone/releases/download"
 ```
 
 If your site provides a dedicated CUDA apt mirror, override only that endpoint:
@@ -162,26 +178,32 @@ DOCKER_BUILDKIT=1 docker build --network=host \
   .
 ```
 
-If pip times out while downloading CUDA Python wheels such as
+If uv times out while downloading CUDA Python wheels such as
 `cuda-toolkit==13.0.2`, the failing host is usually an NVIDIA Python package
-index. Ordinary Python packages use `PIP_INDEX_URL`; PyTorch CUDA wheels use
+index. Ordinary Python packages use `PYPI_INDEX_URL`; PyTorch CUDA wheels use
 `PYTORCH_CUDA_INDEX_BASE_URL`; NVIDIA CUDA Python wheels use
 `NVIDIA_PYPI_INDEX_URL` as an extra index. For example:
 
 ```bash
---build-arg PIP_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"
+--build-arg PYPI_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"
 ```
 
-The Dockerfile adds `NVIDIA_PYPI_INDEX_URL` to pip's extra indexes and defaults
-it to NVIDIA's NGC PyPI endpoint:
+The Dockerfile adds `NVIDIA_PYPI_INDEX_URL` to uv's configured indexes and
+defaults it to NVIDIA's NGC PyPI endpoint:
 
 ```bash
 --build-arg NVIDIA_PYPI_INDEX_URL="https://pypi.ngc.nvidia.com"
 ```
 
 If your cluster has an internal PyPI mirror for NVIDIA wheels, set
-`NVIDIA_PYPI_INDEX_URL` to that mirror. pip uses a fixed 60 second timeout and
-automatically retries transient network failures twice.
+`NVIDIA_PYPI_INDEX_URL` to that mirror. uv uses a fixed 60 second read timeout,
+a 30 second connect timeout, and retries transient HTTP failures twice.
+
+The image explicitly uses uv's `unsafe-best-match` multi-index strategy because
+the existing CUDA stack resolves packages across the trusted PyPI, PyTorch, and
+NVIDIA indexes. This preserves the former pip resolution behavior instead of
+silently changing the selected CUDA wheel set during the environment-manager
+migration.
 
 ## Run
 
@@ -199,16 +221,33 @@ docker run --rm -it --gpus all --ipc=host \
 The `BM_results` bind mount persists all benchmark result files and logs after
 the disposable container exits.
 
-Inside the container, choose the serving stack:
+Inside the container, run commands through the environment wrappers:
 
 ```bash
-conda activate vllm
-python -c "import vllm, lmcache, tensor_cucomp; print('vllm env ok')"
+tensorcucomp-vllm python -c \
+  "import vllm, lmcache, tensor_cucomp; print('vllm env ok')"
 ```
 
 ```bash
-conda activate sglang
-python -c "import sglang, lmcache, tensor_cucomp; print('sglang env ok')"
+tensorcucomp-sglang python -c \
+  "import sglang, lmcache, tensor_cucomp; print('sglang env ok')"
+```
+
+The wrappers set `VIRTUAL_ENV` and `PATH` only for the launched command. Direct
+interpreter paths are also available as `/opt/venvs/vllm/bin/python` and
+`/opt/venvs/sglang/bin/python`.
+
+For an interactive shell whose unqualified `python`, `vllm`, and related
+commands come from one environment:
+
+```bash
+tensorcucomp-vllm bash
+```
+
+or:
+
+```bash
+tensorcucomp-sglang bash
 ```
 
 ## Example Entrypoints
@@ -237,9 +276,8 @@ passed to the MP server with `--tensor-cucomp-mode`.
 Start the LMCache MP server:
 
 ```bash
-conda activate vllm
 export LMCACHE_CONFIG_FILE=/workspace/lmcache_tensor_cucomp.yaml
-python -m lmcache.v1.multiprocess.http_server \
+tensorcucomp-vllm python -m lmcache.v1.multiprocess.http_server \
   --http-host 127.0.0.1 \
   --http-port 8080 \
   --host 127.0.0.1 \
@@ -254,8 +292,7 @@ python -m lmcache.v1.multiprocess.http_server \
 vLLM with LMCache + TensorCuComp:
 
 ```bash
-conda activate vllm
-vllm serve /workspace/model/Qwen/Qwen3-4B-Instruct-2507 \
+tensorcucomp-vllm vllm serve /workspace/model/Qwen/Qwen3-4B-Instruct-2507 \
   --kv-transfer-config '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"lmcache.mp.host":"tcp://127.0.0.1","lmcache.mp.port":6555,"lmcache.mp.mq_timeout":300.0}}'
 ```
 
@@ -267,8 +304,7 @@ SGLang with LMCache + TensorCuComp uses SGLang's LMCache MP connector. Reuse
 the LMCache MP server above, then point SGLang at the same YAML file:
 
 ```bash
-conda activate sglang
-python -m sglang.launch_server \
+tensorcucomp-sglang python -m sglang.launch_server \
   --model-path /workspace/model/Qwen/Qwen3-4B-Instruct-2507 \
   --enable-lmcache \
   --lmcache-config-file /workspace/lmcache_tensor_cucomp.yaml \
@@ -284,21 +320,18 @@ from the locally built LMCache and TensorCuComp packages.
 | --- | --- | --- |
 | `BASE_IMAGE` | `nvidia/cuda:13.0.2-devel-ubuntu22.04` | CUDA/toolchain base image. |
 | `TARGETARCH` | auto from BuildKit | Selects amd64/x86_64 or arm64/SBSA downloads. |
-| `MINICONDA_AMD64_URL` | pinned Miniconda Python 3.12 x86_64 installer | Conda bootstrap installer for `linux/amd64`. |
-| `MINICONDA_AMD64_SHA256` | pinned digest | Verifies the amd64 Miniconda installer. |
-| `MINICONDA_ARM64_URL` | pinned Miniconda Python 3.12 aarch64 installer | Conda bootstrap installer for `linux/arm64`. |
-| `MINICONDA_ARM64_SHA256` | pinned digest | Verifies the arm64 Miniconda installer. |
-| `CONDA_MAIN_CHANNEL` | `https://repo.anaconda.com/pkgs/main` | Conda channel for Python/pip environment creation. |
-| `CONDA_R_CHANNEL` | `https://repo.anaconda.com/pkgs/r` | Secondary Conda channel used during environment creation. |
+| `UV_VERSION` | `0.11.28` | uv release copied from the official multi-architecture image. |
+| `PYTHON_VERSION` | `3.12.13` | Exact uv-managed CPython version used by both isolated environments. |
+| `UV_PYTHON_INSTALL_MIRROR` | empty | Optional mirror for uv's `python-build-standalone` downloads. |
 | `UBUNTU_APT_MIRROR` | empty | Optional replacement for Ubuntu apt endpoints, useful when `archive.ubuntu.com` or `security.ubuntu.com` is unreachable. |
 | `NVIDIA_DOWNLOAD_BASE_URL` | `https://developer.download.nvidia.com` | Base URL for NVIDIA downloads, including nvCOMP tarballs. Can be set to `https://developer.download.nvidia.cn` on networks where that endpoint is faster. |
 | `NVIDIA_CUDA_APT_BASE_URL` | empty | Optional explicit replacement for the CUDA apt repo prefix. If unset, it follows `NVIDIA_DOWNLOAD_BASE_URL` when that base URL is changed. |
-| `PIP_INDEX_URL` | `https://pypi.org/simple` | Main Python package index used by pip. Override this for ordinary PyPI mirrors. |
+| `PYPI_INDEX_URL` | `https://pypi.org/simple` | Default Python package index used by uv. Override this for ordinary PyPI mirrors. |
 | `PYTORCH_CUDA_INDEX_BASE_URL` | `https://download.pytorch.org/whl` | PyTorch CUDA wheel index root. |
 | `NVIDIA_PYPI_INDEX_URL` | `https://pypi.ngc.nvidia.com` | NVIDIA Python package index used for CUDA Python wheels pulled by PyTorch/vLLM/SGLang dependencies. |
 | `CUDA_SHORT` | `130` | CUDA wheel index suffix. |
-| `VLLM_VERSION` | `0.24.0` | Released vLLM wheel version installed into the `vllm` conda environment. |
-| `SGLANG_VERSION` | `0.5.14` | Released SGLang wheel version installed into the `sglang` conda environment. |
+| `VLLM_VERSION` | `0.24.0` | Released vLLM wheel version installed into `/opt/venvs/vllm`. |
+| `SGLANG_VERSION` | `0.5.14` | Released SGLang wheel version installed into `/opt/venvs/sglang`. |
 | `DATASETS_VERSION` | `4.8.5` | Hugging Face `datasets` version installed for the LongBench-based E2E benchmark scripts. |
 | `FSSPEC_VERSION` | `2026.2.0` | `fsspec` version pinned to satisfy `datasets` while preventing later dependency installs from upgrading it. |
 | `LMCACHE_TORCH_CUDA_ARCH_LIST` | `8.6` | CUDA architectures compiled by LMCache, using PyTorch format such as `8.6` or `8.0;8.6;9.0`. |
@@ -310,9 +343,11 @@ from the locally built LMCache and TensorCuComp packages.
 
 ## Notes
 
-- TensorCuComp is built once inside each conda environment so the extension
+- TensorCuComp is built once inside each uv-managed environment so the extension
   links against that environment's exact Torch installation.
-- Miniconda and nvCOMP downloads are architecture-aware for `linux/amd64` and
+- LMCache is likewise rebuilt for each environment, then `uv pip check` and
+  import smoke checks validate both dependency stacks during the image build.
+- uv, managed Python, and nvCOMP downloads support `linux/amd64` and
   `linux/arm64`. The full vLLM/SGLang dependency stack may still contain
   third-party wheels that are less available on arm64; if an arm64 build fails,
   check the failing Python wheel before changing TensorCuComp.
