@@ -292,27 +292,6 @@ class MemoryObj(metaclass=abc.ABCMeta):
         """
         pass
 
-    # ------------------for lmcache+tensor_cucomp------------------
-    def allow_variable_size_load(self) -> bool:
-        """Opt this object into loads shorter than its logical capacity.
-
-        L2 adapters normally require an object to be filled exactly, so a
-        truncated raw object cannot be mistaken for a successful load. A
-        caller that allocated an upper-bound byte buffer may opt in before
-        submitting the load. Subclasses that support the contract must retain
-        the written prefix through :meth:`set_used_size`.
-
-        Returns:
-            ``True`` when variable-size loading is supported and enabled.
-        """
-        return False
-
-    @property
-    def variable_size_load_allowed(self) -> bool:
-        """Whether a short L2 load is valid for this object instance."""
-        return False
-    # ------------------for lmcache+tensor_cucomp------------------
-
     @abc.abstractmethod
     def pin(self) -> bool:
         """
@@ -653,9 +632,6 @@ class TensorMemoryObj(MemoryObj):
         # paths must reset this to None along with the rest of the
         # per-allocation metadata.
         self._used_size_override: Optional[int] = None
-        # ------------------for lmcache+tensor_cucomp------------------
-        self._variable_size_load_allowed = False
-        # ------------------for lmcache+tensor_cucomp------------------
         # Calculate the prefix sum of the group sizes
         # If there are two groups, the prefix sum will be
         # [0, size_of_group_1, size_of_group_1 + size_of_group_2]
@@ -725,18 +701,6 @@ class TensorMemoryObj(MemoryObj):
             )
         with self.lock:
             self._used_size_override = n
-
-    # ------------------for lmcache+tensor_cucomp------------------
-    def allow_variable_size_load(self) -> bool:
-        with self.lock:
-            self._variable_size_load_allowed = True
-        return True
-
-    @property
-    def variable_size_load_allowed(self) -> bool:
-        with self.lock:
-            return self._variable_size_load_allowed
-    # ------------------for lmcache+tensor_cucomp------------------
 
     # TODO(chunxiaozheng): use get_shapes and get_dtypes to replace
     #  get_shape and get_dtype
@@ -2009,9 +1973,6 @@ class PagedTensorMemoryAllocator(MemoryAllocatorInterface):
         # owner of this block, so get_size() returns the layout-derived
         # size for the fresh allocation.
         free_block._used_size_override = None
-        # ------------------for lmcache+tensor_cucomp------------------
-        free_block._variable_size_load_allowed = False
-        # ------------------for lmcache+tensor_cucomp------------------
 
         if shapes != self.shapes:
             size_in_bytes = get_size_bytes(shapes, dtypes)
@@ -2066,9 +2027,6 @@ class PagedTensorMemoryAllocator(MemoryAllocatorInterface):
             free_block.meta.ref_count = 1
             # Reset narrowed-size override (see notes in ``allocate``).
             free_block._used_size_override = None
-            # ------------------for lmcache+tensor_cucomp------------------
-            free_block._variable_size_load_allowed = False
-            # ------------------for lmcache+tensor_cucomp------------------
 
             if shapes != self.shapes:
                 size_in_bytes = get_size_bytes(shapes, dtypes)

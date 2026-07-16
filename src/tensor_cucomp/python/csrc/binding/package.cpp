@@ -55,6 +55,21 @@ void bind_package(py::module_& m) {
       .def_readwrite("payload_alignment", &CompressionPackageMeta::payload_alignment)
       .def_readwrite("tensors", &CompressionPackageMeta::tensors);
 
+  py::class_<CompressionPackageContainerInfo>(m, "CompressionPackageContainerInfo")
+      .def_property_readonly(
+          "meta",
+          [](CompressionPackageContainerInfo& info) -> CompressionPackageMeta& {
+            return info.meta;
+          },
+          py::return_value_policy::reference_internal)
+      .def_readonly("meta_offset", &CompressionPackageContainerInfo::meta_offset)
+      .def_readonly("meta_bytes", &CompressionPackageContainerInfo::meta_bytes)
+      .def_readonly("exp_offset", &CompressionPackageContainerInfo::exp_offset)
+      .def_readonly("exp_bytes", &CompressionPackageContainerInfo::exp_bytes)
+      .def_readonly("sm_offset", &CompressionPackageContainerInfo::sm_offset)
+      .def_readonly("sm_bytes", &CompressionPackageContainerInfo::sm_bytes)
+      .def_readonly("total_bytes", &CompressionPackageContainerInfo::total_bytes);
+
   py::class_<PyCompressionPackage>(m, "CompressionPackage")
       .def(py::init<>())
       .def_readwrite("exp_payload", &PyCompressionPackage::exp_payload)

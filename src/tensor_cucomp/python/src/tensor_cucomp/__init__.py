@@ -15,9 +15,12 @@ else:
 from . import _C
 
 from .torch_api import (
+    compression_package_container_declared_size,
     deserialize_compression_package_meta_binary,
+    inspect_compression_package_container,
     load_compression_package_from_file,
     save_compression_package_to_file,
+    serialize_compression_package_container_prefix,
     serialize_compression_package_meta_binary,
     tensors_decompress_merge,
     tensors_split_compress,
@@ -47,6 +50,7 @@ PackageLoadStagingMemory = _C.PackageLoadStagingMemory
 DecompressSelection = _C.DecompressSelection
 CompressionPackage = _C.CompressionPackage
 CompressionPackageMeta = _C.CompressionPackageMeta
+CompressionPackageContainerInfo = _C.CompressionPackageContainerInfo
 TensorPartDescriptor = _C.TensorPartDescriptor
 TensorTaskMetrics = _C.TensorTaskMetrics
 RunMetrics = _C.RunMetrics
@@ -69,8 +73,10 @@ __all__ = [
     "CodecOptions",
     "CodecRuntimeInfo",
     "CompressionPackage",
+    "CompressionPackageContainerInfo",
     "CompressionPackageMeta",
     "CompressionResult",
+    "compression_package_container_declared_size",
     "DataType",
     "DecompressSelection",
     "DecompressionResult",
@@ -85,6 +91,7 @@ __all__ = [
     "RunMetrics",
     "SchedulerOptions",
     "serialize_compression_package_meta_binary",
+    "serialize_compression_package_container_prefix",
     "save_compression_package_to_file",
     "StoredPartKind",
     "TensorEntry",
@@ -94,6 +101,7 @@ __all__ = [
     "TensorTaskMetrics",
     "VerifyStatus",
     "deserialize_compression_package_meta_binary",
+    "inspect_compression_package_container",
     "load_compression_package_from_file",
     "tensors_decompress_merge",
     "tensors_split_compress",

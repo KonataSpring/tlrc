@@ -16,12 +16,9 @@ agents/
 BM_results/
 benchmarks/
 dataset/
-docs/
 model/
-papers/
 ref/
 tmp/
-*.pdf
 
 # Python and test caches
 **/__pycache__/

@@ -92,13 +92,6 @@ class CompressedMemoryObj(MemoryObj):
     def set_used_size(self, n: int) -> None:
         self._storage.set_used_size(n)
 
-    @property
-    def variable_size_load_allowed(self) -> bool:
-        return self._storage.variable_size_load_allowed
-
-    def allow_variable_size_load(self) -> bool:
-        return self._storage.allow_variable_size_load()
-
     def pin(self) -> bool:
         return self._storage.pin()
 

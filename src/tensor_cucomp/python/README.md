@@ -11,7 +11,9 @@ The Python package is built from the [`python/`](./) subdirectory only. The repo
 LMCache compressed-at-rest objects. When TensorCuComp mode is enabled, LMCache
 MP mode gathers and restores through GPU staging slots so raw KV stays on the
 GPU side of the integration boundary while LMCache stores compact, lossless CPU
-blobs.
+blobs. Every blob is a canonical `TCCPKG01` package, identical in physical
+layout to the package accepted by the file loader; LMCache merely uses a
+per-cache-key object granularity and an in-memory transport.
 <!-- ------------------for lmcache+tensor_cucomp------------------ -->
 
 ## What It Exposes
@@ -24,6 +26,9 @@ High-level functions:
 - `save_compression_package_to_file(package, package_path, *, staging_chunk_bytes=536870912, use_default_stream=False, collect_io_metrics=False, return_result=False)`
 - `serialize_compression_package_meta_binary(meta)`
 - `deserialize_compression_package_meta_binary(payload)`
+- `serialize_compression_package_container_prefix(meta)`
+- `compression_package_container_declared_size(container)`
+- `inspect_compression_package_container(container)`
 
 High-level input/output helpers:
 
@@ -37,6 +42,12 @@ Low-level package object kept public:
   - `exp_payload: torch.Tensor`
   - `sm_payload: torch.Tensor`
   - `meta: CompressionPackageMeta`
+- `CompressionPackageContainerInfo`
+  - parsed `meta`
+  - `meta_offset / meta_bytes`
+  - `exp_offset / exp_bytes`
+  - `sm_offset / sm_bytes`
+  - `total_bytes`
 - `PackageLoadResult`
   - `package: CompressionPackage`
   - `total_wall_ms`
@@ -97,6 +108,26 @@ The low-level package metadata includes:
 When `outputs` is not supplied, reconstructed tensors are allocated on CUDA.
 CPU output is only available by passing caller-owned CPU tensors through
 `outputs=...`.
+
+### In-memory `TCCPKG01` containers
+
+`serialize_compression_package_container_prefix(meta)` returns the canonical
+64-byte header plus binary metadata. The EXP and SM payload tensors can then be
+copied immediately after that prefix without materializing one giant Python
+`bytes` object.
+
+`inspect_compression_package_container(container)` accepts a contiguous CPU
+`torch.uint8` tensor and returns `CompressionPackageContainerInfo`. It validates
+the header, canonical section ordering, metadata, payload lengths, and declared
+total size without copying EXP or SM. A capacity buffer may contain trailing
+unused bytes; consumers should use `total_bytes` and the returned offsets when
+forming payload views.
+
+`compression_package_container_declared_size(container)` is the header-only
+counterpart used by capacity-buffer compaction. It validates the magic,
+version, canonical offsets, and declared total size without deserializing
+tensor metadata; retrieve paths should still call the full inspector before
+using payload views.
 
 ### `load_compression_package_from_file(...)`
 
@@ -419,7 +450,7 @@ The Python package preserves the underlying C++ package layout semantics:
 
 High-level Python APIs already handle this correctly. This matters only if you:
 
-- consume package bytes outside the single-file container APIs
+- consume package bytes outside the canonical file/in-memory container APIs
 - rebuild a `CompressionPackage` manually
 - or consume package payloads outside `tensor_cucomp`
 

@@ -57,7 +57,7 @@ and `ref/` so the build context stays small and reproducible.
 
 ## Build
 
-Run from the `cdc/` workspace root:
+Run from the repository root, referred to as `<workspace>` in this documentation:
 
 ```bash
 DOCKER_BUILDKIT=1 docker build \
@@ -211,13 +211,6 @@ conda activate sglang
 python -c "import sglang, lmcache, tensor_cucomp; print('sglang env ok')"
 ```
 
-Convenience wrappers are also installed:
-
-```bash
-cdc-vllm python -c "import vllm, lmcache, tensor_cucomp"
-cdc-sglang python -c "import sglang, lmcache, tensor_cucomp"
-```
-
 ## Example Entrypoints
 
 The import checks above only prove that the packages are installed. To route KV
@@ -313,7 +306,7 @@ from the locally built LMCache and TensorCuComp packages.
 | `NVCOMP_VERSION` | `5.2.0.10` | nvCOMP CUDA 13 archive version. |
 | `NVCOMP_SHA256_AMD64` | pinned digest | Verifies nvCOMP `linux-x86_64` archive. |
 | `NVCOMP_SHA256_ARM64` | pinned digest | Verifies nvCOMP `linux-sbsa` archive. |
-| `LMCACHE_VERSION_OVERRIDE` | `0.5.0+cdc.local` | Source-tree version for copied LMCache checkout. |
+| `LMCACHE_VERSION_OVERRIDE` | `0.5.0+tensorcucomp.local` | Source-tree version for copied LMCache checkout. |
 
 ## Notes
 

@@ -537,6 +537,82 @@ class L1Manager:
         )
         return ret
 
+    # ------------------for lmcache+tensor_cucomp------------------
+    @l1_mgr_synchronized
+    def reserve_write_new_with_layouts(
+        self,
+        keys: list[ObjectKey],
+        is_temporary: list[bool],
+        layout_descs: list[MemoryLayoutDesc],
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Atomically reserve new objects with one layout per key.
+
+        Existing keys are reported as ``KEY_NOT_WRITABLE``. All absent keys
+        are inserted only after every per-key allocation succeeds; otherwise
+        every allocation from this call is released and every absent key is
+        reported as ``OUT_OF_MEMORY``. This preserves request-level atomicity
+        while allowing exact-size compressed objects.
+        """
+        if not (len(keys) == len(is_temporary) == len(layout_descs)):
+            raise ValueError(
+                "keys, is_temporary, and layout_descs must have equal lengths"
+            )
+        if len(set(keys)) != len(keys):
+            raise ValueError("reserve_write_new_with_layouts requires unique keys")
+
+        ret: dict[ObjectKey, L1OperationResult] = {}
+        pending: list[tuple[ObjectKey, bool, MemoryLayoutDesc]] = []
+        for key, is_temp, layout_desc in zip(
+            keys, is_temporary, layout_descs, strict=True
+        ):
+            if key in self._objects:
+                ret[key] = (L1Error.KEY_NOT_WRITABLE, None)
+            else:
+                pending.append((key, is_temp, layout_desc))
+
+        allocated: list[MemoryObj] = []
+        allocation_failed = False
+        try:
+            for _, _, layout_desc in pending:
+                err, objects = self._memory_manager.allocate(layout_desc, 1)
+                allocated.extend(objects)
+                if err != L1Error.SUCCESS or len(objects) != 1:
+                    allocation_failed = True
+                    break
+        except BaseException:
+            if allocated:
+                try:
+                    self._memory_manager.free(allocated)
+                except Exception:
+                    logger.exception(
+                        "Failed to roll back exact-size L1 allocations"
+                    )
+            raise
+
+        if allocation_failed:
+            if allocated:
+                self._memory_manager.free(allocated)
+            for key, _, _ in pending:
+                ret[key] = (L1Error.OUT_OF_MEMORY, None)
+            return ret
+
+        successful_keys: list[ObjectKey] = []
+        for (key, is_temp, _), mem_obj in zip(pending, allocated, strict=True):
+            state = L1ObjectState(
+                memory_obj=mem_obj,
+                write_lock=TTLLock(self._write_ttl_seconds),
+                read_lock=TTLLock(self._read_ttl_seconds),
+                is_temporary=is_temp,
+            )
+            state.write_lock.lock()
+            self._objects[key] = state
+            ret[key] = (L1Error.SUCCESS, mem_obj)
+            successful_keys.append(key)
+
+        self._notify_l1_keys_reserved_write(successful_keys)
+        return ret
+    # ------------------for lmcache+tensor_cucomp------------------
+
     @l1_mgr_synchronized
     def finish_write(
         self,
@@ -972,15 +1048,15 @@ class L1Manager:
             self._memory_manager.free(need_to_free)
         return discarded_keys
 
+    # ------------------for lmcache+tensor_cucomp------------------
     @l1_mgr_synchronized
     def replace_write_locked_object(
         self,
         key: ObjectKey,
         expected_storage_obj: MemoryObj,
         replacement_obj: MemoryObj,
-        free_expected_storage: bool,
     ) -> bool:
-        """Replace a write-locked object with a ready object wrapper."""
+        """Replace a write-locked object's logical wrapper in place."""
         entry = self._objects.get(key)
         if (
             entry is None
@@ -989,17 +1065,9 @@ class L1Manager:
             or entry.read_lock.is_locked()
         ):
             return False
-        if free_expected_storage:
-            free_result = self._memory_manager.free([expected_storage_obj])
-            if free_result != L1Error.SUCCESS:
-                logger.error(
-                    "Failed to release capacity-sized L2 prefetch buffer for %s: %s",
-                    key,
-                    free_result,
-                )
-                return False
         entry.memory_obj = replacement_obj
         return True
+    # ------------------for lmcache+tensor_cucomp------------------
 
     def get_memory_usage(self) -> tuple[int, int]:
         """Get the current memory usage of L1 cache.

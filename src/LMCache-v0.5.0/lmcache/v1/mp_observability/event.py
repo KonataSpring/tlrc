@@ -62,7 +62,6 @@ class EventType(Enum):
     TENSOR_CUCOMP_STORE = "tensor_cucomp.store"
     TENSOR_CUCOMP_RETRIEVE = "tensor_cucomp.retrieve"
     TENSOR_CUCOMP_STORE_GATHER = "tensor_cucomp.store_gather"
-    TENSOR_CUCOMP_PREFETCH_COMPACT = "tensor_cucomp.prefetch_compact"
 
     # MP Server request-level events (start/end pairs)
     MP_STORE_START = "mp.store.start"

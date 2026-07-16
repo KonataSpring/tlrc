@@ -129,13 +129,6 @@ TENSOR_CUCOMP_NUMERIC_METRIC_KEYS = (
     "retrieve_error_cuda_count",
     "retrieve_error_nvcomp_count",
     "retrieve_error_other_count",
-    "prefetch_compact_attempt_count",
-    "prefetch_compact_success_count",
-    "prefetch_compact_fallback_count",
-    "prefetch_compact_failure_count",
-    "prefetch_compact_raw_capacity_bytes_total",
-    "prefetch_compact_blob_bytes_total",
-    "prefetch_compact_blob_copy_ms_sum",
 )
 TENSOR_CUCOMP_TEXT_METRIC_KEYS = (
     "retrieve_last_error_type",
@@ -194,13 +187,6 @@ TENSOR_CUCOMP_COUNTER_DELTA_KEYS = (
     "retrieve_error_cuda_count",
     "retrieve_error_nvcomp_count",
     "retrieve_error_other_count",
-    "prefetch_compact_attempt_count",
-    "prefetch_compact_success_count",
-    "prefetch_compact_fallback_count",
-    "prefetch_compact_failure_count",
-    "prefetch_compact_raw_capacity_bytes_total",
-    "prefetch_compact_blob_bytes_total",
-    "prefetch_compact_blob_copy_ms_sum",
 )
 PREFETCH_NUMERIC_METRIC_KEYS = (
     "submitted_count",
@@ -539,13 +525,6 @@ class IterationMetric:
     lmcache_tensor_cucomp_retrieve_error_other_count: int | float | None
     lmcache_tensor_cucomp_retrieve_last_error_type: str
     lmcache_tensor_cucomp_retrieve_last_error_message: str
-    lmcache_tensor_cucomp_prefetch_compact_attempt_count: int | float | None
-    lmcache_tensor_cucomp_prefetch_compact_success_count: int | float | None
-    lmcache_tensor_cucomp_prefetch_compact_fallback_count: int | float | None
-    lmcache_tensor_cucomp_prefetch_compact_failure_count: int | float | None
-    lmcache_tensor_cucomp_prefetch_compact_raw_capacity_bytes_total: int | float | None
-    lmcache_tensor_cucomp_prefetch_compact_blob_bytes_total: int | float | None
-    lmcache_tensor_cucomp_prefetch_compact_blob_copy_ms_sum: int | float | None
     lmcache_tensor_cucomp_store_attempt_count_delta: int | float | None
     lmcache_tensor_cucomp_store_success_count_delta: int | float | None
     lmcache_tensor_cucomp_store_existing_key_count_delta: int | float | None
@@ -629,17 +608,6 @@ class IterationMetric:
     lmcache_tensor_cucomp_retrieve_error_cuda_count_delta: int | float | None
     lmcache_tensor_cucomp_retrieve_error_nvcomp_count_delta: int | float | None
     lmcache_tensor_cucomp_retrieve_error_other_count_delta: int | float | None
-    lmcache_tensor_cucomp_prefetch_compact_attempt_count_delta: int | float | None
-    lmcache_tensor_cucomp_prefetch_compact_success_count_delta: int | float | None
-    lmcache_tensor_cucomp_prefetch_compact_fallback_count_delta: int | float | None
-    lmcache_tensor_cucomp_prefetch_compact_failure_count_delta: int | float | None
-    lmcache_tensor_cucomp_prefetch_compact_raw_capacity_bytes_total_delta: (
-        int | float | None
-    )
-    lmcache_tensor_cucomp_prefetch_compact_blob_bytes_total_delta: (
-        int | float | None
-    )
-    lmcache_tensor_cucomp_prefetch_compact_blob_copy_ms_sum_delta: int | float | None
     l2_disk_bytes: int | None
     engine_rss_bytes: int | None
     lmcache_rss_bytes: int | None
@@ -3706,27 +3674,6 @@ def aggregate_iteration(
         lmcache_tensor_cucomp_retrieve_last_error_message=lmcache[
             "lmcache_tensor_cucomp_retrieve_last_error_message"
         ],
-        lmcache_tensor_cucomp_prefetch_compact_attempt_count=lmcache[
-            "lmcache_tensor_cucomp_prefetch_compact_attempt_count"
-        ],
-        lmcache_tensor_cucomp_prefetch_compact_success_count=lmcache[
-            "lmcache_tensor_cucomp_prefetch_compact_success_count"
-        ],
-        lmcache_tensor_cucomp_prefetch_compact_fallback_count=lmcache[
-            "lmcache_tensor_cucomp_prefetch_compact_fallback_count"
-        ],
-        lmcache_tensor_cucomp_prefetch_compact_failure_count=lmcache[
-            "lmcache_tensor_cucomp_prefetch_compact_failure_count"
-        ],
-        lmcache_tensor_cucomp_prefetch_compact_raw_capacity_bytes_total=lmcache[
-            "lmcache_tensor_cucomp_prefetch_compact_raw_capacity_bytes_total"
-        ],
-        lmcache_tensor_cucomp_prefetch_compact_blob_bytes_total=lmcache[
-            "lmcache_tensor_cucomp_prefetch_compact_blob_bytes_total"
-        ],
-        lmcache_tensor_cucomp_prefetch_compact_blob_copy_ms_sum=lmcache[
-            "lmcache_tensor_cucomp_prefetch_compact_blob_copy_ms_sum"
-        ],
         lmcache_tensor_cucomp_store_attempt_count_delta=tensor_cucomp_delta[
             "store_attempt_count"
         ],
@@ -3873,27 +3820,6 @@ def aggregate_iteration(
         ),
         lmcache_tensor_cucomp_retrieve_error_other_count_delta=(
             tensor_cucomp_delta["retrieve_error_other_count"]
-        ),
-        lmcache_tensor_cucomp_prefetch_compact_attempt_count_delta=(
-            tensor_cucomp_delta["prefetch_compact_attempt_count"]
-        ),
-        lmcache_tensor_cucomp_prefetch_compact_success_count_delta=(
-            tensor_cucomp_delta["prefetch_compact_success_count"]
-        ),
-        lmcache_tensor_cucomp_prefetch_compact_fallback_count_delta=(
-            tensor_cucomp_delta["prefetch_compact_fallback_count"]
-        ),
-        lmcache_tensor_cucomp_prefetch_compact_failure_count_delta=(
-            tensor_cucomp_delta["prefetch_compact_failure_count"]
-        ),
-        lmcache_tensor_cucomp_prefetch_compact_raw_capacity_bytes_total_delta=(
-            tensor_cucomp_delta["prefetch_compact_raw_capacity_bytes_total"]
-        ),
-        lmcache_tensor_cucomp_prefetch_compact_blob_bytes_total_delta=(
-            tensor_cucomp_delta["prefetch_compact_blob_bytes_total"]
-        ),
-        lmcache_tensor_cucomp_prefetch_compact_blob_copy_ms_sum_delta=(
-            tensor_cucomp_delta["prefetch_compact_blob_copy_ms_sum"]
         ),
         l2_disk_bytes=bytes_in_dir(l2_path),
         engine_rss_bytes=process_rss_bytes(engine_pid),

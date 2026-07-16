@@ -30,6 +30,7 @@ using tensor_cucomp::CodecExecutionKind;
 using tensor_cucomp::CodecOptions;
 using tensor_cucomp::CodecRuntimeInfo;
 using tensor_cucomp::CompressionPackageMeta;
+using tensor_cucomp::CompressionPackageContainerInfo;
 using tensor_cucomp::DecompressSelection;
 using tensor_cucomp::DataType;
 using tensor_cucomp::ExecutionMode;

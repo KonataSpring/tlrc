@@ -75,6 +75,22 @@ class AdapterUsage:
         return self.total_bytes_used / self.total_capacity_bytes
 
 
+# ------------------for lmcache+tensor_cucomp------------------
+@dataclass(frozen=True)
+class L2LookupResult:
+    """Completed lookup result with optional per-object stored byte lengths.
+
+    ``object_sizes`` is aligned with the submitted key list. Adapters that can
+    obtain exact sizes as part of lookup may populate it without adding a
+    second metadata query to the load path. ``None`` preserves the original
+    bitmap-only contract for every other adapter.
+    """
+
+    bitmap: Bitmap
+    object_sizes: tuple[int | None, ...] | None = None
+# ------------------for lmcache+tensor_cucomp------------------
+
+
 class L2AdapterInterface(ABC):
     """
     The abstracted interface for L2 I/O adapters.
@@ -275,6 +291,22 @@ class L2AdapterInterface(ABC):
             None is returned when the lookup and lock task is not completed.
         """
         pass
+
+    # ------------------for lmcache+tensor_cucomp------------------
+    def query_lookup_and_lock_result_info(
+        self, task_id: L2TaskId
+    ) -> L2LookupResult | None:
+        """Query lookup completion together with optional object sizes.
+
+        The default implementation preserves the bitmap-only adapter API.
+        Implementations that override this method must retain the same
+        one-shot result semantics as :meth:`query_lookup_and_lock_result`.
+        """
+        bitmap = self.query_lookup_and_lock_result(task_id)
+        if bitmap is None:
+            return None
+        return L2LookupResult(bitmap=bitmap)
+    # ------------------for lmcache+tensor_cucomp------------------
 
     @abstractmethod
     def submit_unlock(

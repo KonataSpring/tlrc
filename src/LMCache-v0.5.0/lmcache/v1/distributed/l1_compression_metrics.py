@@ -70,13 +70,6 @@ class TensorCuCompMetrics:
             "retrieve_error_cuda_count": 0,
             "retrieve_error_nvcomp_count": 0,
             "retrieve_error_other_count": 0,
-            "prefetch_compact_attempt_count": 0,
-            "prefetch_compact_success_count": 0,
-            "prefetch_compact_fallback_count": 0,
-            "prefetch_compact_failure_count": 0,
-            "prefetch_compact_raw_capacity_bytes_total": 0,
-            "prefetch_compact_blob_bytes_total": 0,
-            "prefetch_compact_blob_copy_ms_sum": 0.0,
         }
         self._last_retrieve_error_type = ""
         self._last_retrieve_error_message = ""
@@ -260,27 +253,6 @@ class TensorCuCompMetrics:
             updates,
             maxima={"retrieve_compressed_max_total_ms": total_ms},
             last_error=last_error,
-        )
-
-    def record_prefetch_compact(
-        self,
-        *,
-        success: bool,
-        fallback: bool,
-        capacity_bytes: int,
-        blob_bytes: int,
-        copy_ms: float,
-    ) -> None:
-        self._update(
-            {
-                "prefetch_compact_attempt_count": 1,
-                "prefetch_compact_success_count": 1 if success else 0,
-                "prefetch_compact_fallback_count": 1 if fallback else 0,
-                "prefetch_compact_failure_count": 0 if success else 1,
-                "prefetch_compact_raw_capacity_bytes_total": capacity_bytes,
-                "prefetch_compact_blob_bytes_total": blob_bytes,
-                "prefetch_compact_blob_copy_ms_sum": copy_ms,
-            }
         )
 
     def snapshot(self) -> dict[str, Any]:

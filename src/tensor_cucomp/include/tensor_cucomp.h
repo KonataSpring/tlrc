@@ -182,6 +182,21 @@ struct CompressionPackage {
   CompressionPackageMeta meta;
 };
 
+// Canonical TCCPKG01 container layout. The container is always laid out as
+// [fixed header][binary metadata][EXP payload][SM payload]. Inspectors accept
+// backing storage larger than total_bytes so capacity-sized cache buffers can
+// be validated without first compacting them.
+struct CompressionPackageContainerInfo {
+  CompressionPackageMeta meta;
+  std::size_t meta_offset = 0;
+  std::size_t meta_bytes = 0;
+  std::size_t exp_offset = 0;
+  std::size_t exp_bytes = 0;
+  std::size_t sm_offset = 0;
+  std::size_t sm_bytes = 0;
+  std::size_t total_bytes = 0;
+};
+
 struct PackageLoadOptions {
   PackageLoadTarget target = PackageLoadTarget::DEVICE_STAGED;
   int gpu = 0;
@@ -464,6 +479,20 @@ std::vector<std::uint8_t> serialize_compression_package_meta_binary(
 CompressionPackageMeta deserialize_compression_package_meta_binary(
     const void* data,
     std::size_t size);
+// Serialize the canonical TCCPKG01 fixed header and binary metadata. Payloads
+// are deliberately excluded so callers can stream or view them independently.
+std::vector<std::uint8_t> serialize_compression_package_container_prefix(
+    const CompressionPackageMeta& meta);
+// host_data must be CPU-readable and span available_bytes. This header-only
+// path validates the canonical section layout without decoding metadata.
+std::size_t compression_package_container_declared_size(
+    const void* host_data,
+    std::size_t available_bytes);
+// Full CPU-side inspection. Metadata is decoded and validated, while EXP and
+// SM remain in caller-owned storage and are addressed through returned offsets.
+CompressionPackageContainerInfo inspect_compression_package_container(
+    const void* host_data,
+    std::size_t available_bytes);
 
 void free_owned_buffer(OwnedBuffer& buf) noexcept;
 void free_compression_package(CompressionPackage& pkg) noexcept;

@@ -64,6 +64,38 @@ inline std::size_t u64_to_size_checked(std::uint64_t value, const char* field) {
   return static_cast<std::size_t>(value);
 }
 
+inline PackageContainerHeader parse_package_container_header(
+    const void* data,
+    std::size_t bytes) {
+  if (data == nullptr) {
+    common::throw_invalid("package container header data must not be null");
+  }
+  if (bytes < kPackageContainerHeaderBytes) {
+    common::throw_invalid("package container is smaller than its fixed header");
+  }
+  const auto* raw = static_cast<const std::uint8_t*>(data);
+  if (std::memcmp(raw, kPackageContainerMagic, sizeof(kPackageContainerMagic)) != 0) {
+    common::throw_invalid("package container magic does not match tensor_cucomp format");
+  }
+  const std::uint32_t version = read_le_u32(raw + 8);
+  const std::uint32_t header_bytes = read_le_u32(raw + 12);
+  if (version != kPackageContainerVersion) {
+    common::throw_invalid("package container version is unsupported");
+  }
+  if (header_bytes != kPackageContainerHeaderBytes) {
+    common::throw_invalid("package container header size is unsupported");
+  }
+
+  PackageContainerHeader header;
+  header.meta_offset = u64_to_size_checked(read_le_u64(raw + 16), "container meta offset");
+  header.meta_bytes = u64_to_size_checked(read_le_u64(raw + 24), "container meta bytes");
+  header.exp_offset = u64_to_size_checked(read_le_u64(raw + 32), "container EXP offset");
+  header.exp_bytes = u64_to_size_checked(read_le_u64(raw + 40), "container EXP bytes");
+  header.sm_offset = u64_to_size_checked(read_le_u64(raw + 48), "container SM offset");
+  header.sm_bytes = u64_to_size_checked(read_le_u64(raw + 56), "container SM bytes");
+  return header;
+}
+
 inline std::size_t checked_file_size(const std::filesystem::path& path) {
   std::error_code ec;
   const auto size = std::filesystem::file_size(path, ec);
@@ -80,9 +112,9 @@ inline std::size_t checked_file_size(const std::filesystem::path& path) {
 inline void validate_container_range(
     std::size_t offset,
     std::size_t bytes,
-    std::size_t file_bytes,
+    std::size_t container_bytes,
     const char* field) {
-  common::validate_range_within(offset, bytes, file_bytes, field);
+  common::validate_range_within(offset, bytes, container_bytes, field);
 }
 
 inline PackageContainerHeader read_package_container_header(
@@ -108,26 +140,7 @@ inline PackageContainerHeader read_package_container_header(
     elapsed_ms += common::wall_elapsed_ms(start, std::chrono::steady_clock::now());
   }
 
-  if (std::memcmp(raw, kPackageContainerMagic, sizeof(kPackageContainerMagic)) != 0) {
-    common::throw_invalid("package container magic does not match tensor_cucomp format");
-  }
-  const std::uint32_t version = read_le_u32(raw + 8);
-  const std::uint32_t header_bytes = read_le_u32(raw + 12);
-  if (version != kPackageContainerVersion) {
-    common::throw_invalid("package container version is unsupported");
-  }
-  if (header_bytes != kPackageContainerHeaderBytes) {
-    common::throw_invalid("package container header size is unsupported");
-  }
-
-  PackageContainerHeader header;
-  header.meta_offset = u64_to_size_checked(read_le_u64(raw + 16), "container meta offset");
-  header.meta_bytes = u64_to_size_checked(read_le_u64(raw + 24), "container meta bytes");
-  header.exp_offset = u64_to_size_checked(read_le_u64(raw + 32), "container EXP offset");
-  header.exp_bytes = u64_to_size_checked(read_le_u64(raw + 40), "container EXP bytes");
-  header.sm_offset = u64_to_size_checked(read_le_u64(raw + 48), "container SM offset");
-  header.sm_bytes = u64_to_size_checked(read_le_u64(raw + 56), "container SM bytes");
-  return header;
+  return parse_package_container_header(raw, sizeof(raw));
 }
 
 inline std::vector<std::uint8_t> make_package_container_header(

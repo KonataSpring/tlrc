@@ -110,6 +110,25 @@ def deserialize_compression_package_meta_binary(
     return _C.deserialize_compression_package_meta_binary(payload)
 
 
+def serialize_compression_package_container_prefix(
+    meta: _C.CompressionPackageMeta,
+) -> bytes:
+    """Serialize the canonical TCCPKG01 header and binary metadata prefix."""
+    return bytes(_C.serialize_compression_package_container_prefix(meta))
+
+
+def inspect_compression_package_container(
+    container: Any,
+) -> _C.CompressionPackageContainerInfo:
+    """Inspect a contiguous CPU uint8 TCCPKG01 container without copying payloads."""
+    return _C._inspect_compression_package_container(container)
+
+
+def compression_package_container_declared_size(container: Any) -> int:
+    """Read and validate a TCCPKG01 header without decoding its metadata."""
+    return int(_C._compression_package_container_declared_size(container))
+
+
 def load_compression_package_from_file(
     package_path: str | Any,
     *,

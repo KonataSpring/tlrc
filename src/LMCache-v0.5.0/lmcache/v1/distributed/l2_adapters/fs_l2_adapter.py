@@ -33,6 +33,7 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.internal_api import L2StoreResult
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
+    L2LookupResult,
     L2TaskId,
 )
 from lmcache.v1.distributed.l2_adapters.config import (
@@ -290,6 +291,11 @@ class FSL2Adapter(L2AdapterInterface):
         self._next_task_id: L2TaskId = 0
         self._completed_store_tasks: dict[L2TaskId, L2StoreResult] = {}
         self._completed_lookup_tasks: dict[L2TaskId, Bitmap] = {}
+        # ------------------for lmcache+tensor_cucomp------------------
+        self._completed_lookup_object_sizes: dict[
+            L2TaskId, tuple[int | None, ...]
+        ] = {}
+        # ------------------for lmcache+tensor_cucomp------------------
         self._completed_load_tasks: dict[L2TaskId, Bitmap] = {}
         self._lock = threading.Lock()
 
@@ -372,7 +378,23 @@ class FSL2Adapter(L2AdapterInterface):
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
         with self._lock:
-            return self._completed_lookup_tasks.pop(task_id, None)
+            bitmap = self._completed_lookup_tasks.pop(task_id, None)
+            if bitmap is not None:
+                self._completed_lookup_object_sizes.pop(task_id, None)
+            return bitmap
+
+    # ------------------for lmcache+tensor_cucomp------------------
+    def query_lookup_and_lock_result_info(
+        self, task_id: L2TaskId
+    ) -> L2LookupResult | None:
+        """Return the lookup bitmap and sizes captured by the same stat calls."""
+        with self._lock:
+            bitmap = self._completed_lookup_tasks.pop(task_id, None)
+            if bitmap is None:
+                return None
+            sizes = self._completed_lookup_object_sizes.pop(task_id, None)
+        return L2LookupResult(bitmap=bitmap, object_sizes=sizes)
+    # ------------------for lmcache+tensor_cucomp------------------
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         # No-op: FS adapter has no eviction, so locking
@@ -477,18 +499,26 @@ class FSL2Adapter(L2AdapterInterface):
     def _key_to_path(self, key: ObjectKey) -> Path:
         return self._base_path / _object_key_to_filename(key)
 
-    async def _key_exists_on_disk(
+    # ------------------for lmcache+tensor_cucomp------------------
+    async def _key_size_on_disk(
         self,
         key: ObjectKey,
-    ) -> bool:
-        """Check whether the file for *key* exists on disk.
+    ) -> int | None:
+        """Return the current file size for *key*, or ``None`` if absent.
 
-        Uses ``aiofiles.os.path.exists`` so the check is
-        non-blocking and always reflects the real FS state,
-        which is critical for multi-node shared-FS setups.
+        One asynchronous ``stat`` supplies both existence and exact object
+        length, so compressed prefetch does not require another metadata I/O
+        after L1 allocation.
         """
         path = self._key_to_path(key)
-        return await aiofiles.os.path.exists(path)
+        try:
+            return int((await aiofiles.os.stat(path)).st_size)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            logger.warning("Failed to stat L2 object %s", path, exc_info=True)
+            return None
+    # ------------------for lmcache+tensor_cucomp------------------
 
     def _key_to_file_and_tmp_path(self, key: ObjectKey) -> tuple[Path, Path]:
         """Return ``(final_path, tmp_path)``.
@@ -651,13 +681,23 @@ class FSL2Adapter(L2AdapterInterface):
         task_id: L2TaskId,
     ) -> None:
         bitmap = Bitmap(len(keys))
+        # ------------------for lmcache+tensor_cucomp------------------
+        object_sizes: list[int | None] = [None] * len(keys)
+        # ------------------for lmcache+tensor_cucomp------------------
         for i, key in enumerate(keys):
-            if not await self._key_exists_on_disk(key):
+            size = await self._key_size_on_disk(key)
+            if size is None:
                 continue
             bitmap.set(i)
+            # ------------------for lmcache+tensor_cucomp------------------
+            object_sizes[i] = size
+            # ------------------for lmcache+tensor_cucomp------------------
 
         with self._lock:
             self._completed_lookup_tasks[task_id] = bitmap
+            # ------------------for lmcache+tensor_cucomp------------------
+            self._completed_lookup_object_sizes[task_id] = tuple(object_sizes)
+            # ------------------for lmcache+tensor_cucomp------------------
         self._lookup_efd.notify()
 
     # ---- load -----------------------------------------------------------
@@ -685,28 +725,7 @@ class FSL2Adapter(L2AdapterInterface):
             file_path = self._key_to_path(key)
             try:
                 dst_buf = obj.byte_array
-                capacity = len(dst_buf)
-                variable_size = obj.variable_size_load_allowed
-                if variable_size:
-                    # Only compressed-at-rest objects need an exact file-size
-                    # probe. Fixed-size objects retain the original LMCache
-                    # read path and its single I/O operation.
-                    file_size = int((await aiofiles.os.stat(file_path)).st_size)
-                    if file_size <= 0 or file_size > capacity:
-                        logger.warning(
-                            "Invalid object size for %s: file has %d bytes, "
-                            "destination capacity is %d",
-                            file_path.name,
-                            file_size,
-                            capacity,
-                        )
-                        continue
-                    if not isinstance(dst_buf, memoryview):
-                        dst_buf = memoryview(dst_buf)
-                    dst_buf = dst_buf[:file_size]
-                    expected = file_size
-                else:
-                    expected = capacity
+                expected = len(dst_buf)
                 num_read: Optional[int]
                 read_mode = "standard"
 
@@ -744,13 +763,6 @@ class FSL2Adapter(L2AdapterInterface):
                     )
                     continue
 
-                if variable_size:
-                    obj.set_used_size(num_read)
-                    if obj.get_size() != num_read:
-                        raise RuntimeError(
-                            "variable-size destination did not retain its "
-                            f"loaded size: expected {num_read}, got {obj.get_size()}"
-                        )
                 bitmap.set(i)
                 logger.debug(
                     "FSL2Adapter loaded key %s (%d bytes, %s)",

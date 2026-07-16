@@ -115,3 +115,89 @@ def test_single_file_package_host_mmap_load_roundtrip(tmp_path: Path) -> None:
 
     restored = tensor_cucomp.tensors_decompress_merge(loaded_package)
     assert_selected_equal(expected, restored.entries)
+
+
+def test_memory_container_inspection_matches_file_container(tmp_path: Path) -> None:
+    package, _ = _make_cuda_package()
+    package_path = tmp_path / "canonical-container.tccp"
+    save_result = tensor_cucomp.save_compression_package_to_file(
+        package,
+        package_path,
+        return_result=True,
+    )
+
+    file_bytes = bytearray(package_path.read_bytes())
+    container = torch.frombuffer(file_bytes, dtype=torch.uint8)
+    info = tensor_cucomp.inspect_compression_package_container(container)
+    prefix = tensor_cucomp.serialize_compression_package_container_prefix(
+        package.meta
+    )
+
+    assert bytes(file_bytes[:8]) == b"TCCPKG01"
+    assert isinstance(info, tensor_cucomp.CompressionPackageContainerInfo)
+    assert bytes(file_bytes[: len(prefix)]) == prefix
+    assert info.meta_offset == 64
+    assert info.exp_offset == len(prefix)
+    assert info.sm_offset == info.exp_offset + info.exp_bytes
+    assert info.total_bytes == len(file_bytes) == save_result.file_bytes
+    assert info.meta_bytes == save_result.meta_bytes
+    assert info.exp_bytes == package.meta.exp_payload_bytes
+    assert info.sm_bytes == package.meta.sm_payload_bytes
+    assert info.meta.tensor_count == package.meta.tensor_count
+
+    capacity_buffer = torch.cat(
+        [container, torch.zeros(127, dtype=torch.uint8)]
+    )
+    capacity_info = tensor_cucomp.inspect_compression_package_container(
+        capacity_buffer
+    )
+    assert capacity_info.total_bytes == len(file_bytes)
+    assert (
+        tensor_cucomp.compression_package_container_declared_size(capacity_buffer)
+        == len(file_bytes)
+    )
+
+
+def test_memory_container_inspection_rejects_invalid_header(tmp_path: Path) -> None:
+    package, _ = _make_cuda_package()
+    package_path = tmp_path / "invalid-container.tccp"
+    tensor_cucomp.save_compression_package_to_file(package, package_path)
+    container = torch.frombuffer(bytearray(package_path.read_bytes()), dtype=torch.uint8)
+
+    bad_magic = container.clone()
+    bad_magic[0] = 0
+    with pytest.raises(ValueError, match="magic"):
+        tensor_cucomp.inspect_compression_package_container(bad_magic)
+
+    with pytest.raises(ValueError, match="fixed header"):
+        tensor_cucomp.inspect_compression_package_container(container[:63])
+
+    with pytest.raises(ValueError, match="backing storage"):
+        tensor_cucomp.compression_package_container_declared_size(container[:-1])
+
+    bad_offsets = container.clone()
+    bad_offsets[32:40] = 0
+    with pytest.raises(ValueError, match="contiguous"):
+        tensor_cucomp.compression_package_container_declared_size(bad_offsets)
+
+    bad_metadata = container.clone()
+    bad_metadata[64] = 0
+    assert (
+        tensor_cucomp.compression_package_container_declared_size(bad_metadata)
+        == container.numel()
+    )
+    with pytest.raises(ValueError, match="metadata"):
+        tensor_cucomp.inspect_compression_package_container(bad_metadata)
+
+
+def test_file_loader_rejects_trailing_container_bytes(tmp_path: Path) -> None:
+    package, _ = _make_cuda_package()
+    package_path = tmp_path / "trailing-container.tccp"
+    tensor_cucomp.save_compression_package_to_file(package, package_path)
+    package_path.write_bytes(package_path.read_bytes() + b"\x00")
+
+    with pytest.raises(ValueError, match="exactly"):
+        tensor_cucomp.load_compression_package_from_file(
+            package_path,
+            target="host_mmap",
+        )

@@ -168,15 +168,13 @@ class L1CompressionController:
                         f"{serialized_size} for {key}"
                     )
                 blob_bytes_by_key[index] = serialized_size
-                # L2 prefetch reserves one raw-sized byte buffer before the L2
-                # adapter starts its load. The current L2 lookup contract does
-                # not return each stored object's byte length, so publishing an
-                # expanded blob would make a later L2 -> L1 load target too small.
-                # Skip that cache object instead of admitting an unreloadable blob.
+                # Preserve the existing admission policy: a representation
+                # that is larger than the raw KV object provides no capacity
+                # benefit and is left uncached for later recomputation.
                 if serialized_size > raw_bytes:
                     logger.warning(
                         "Skipping expanded tensor_cucomp KV blob for %s: "
-                        "%d serialized bytes exceed the %d-byte raw capacity",
+                        "%d serialized bytes exceed the %d-byte raw object",
                         key,
                         serialized_size,
                         raw_bytes,
@@ -438,11 +436,23 @@ class L1CompressionController:
             restored[index] = True
         return restored
 
-    def estimate_serialized_layout(
-        self, raw_layout_desc: MemoryLayoutDesc
+    def max_serialized_size(self, raw_layout_desc: MemoryLayoutDesc) -> int:
+        """Largest blob admitted by the existing compressed-store policy."""
+        return _logical_bytes(raw_layout_desc)
+
+    def serialized_layout(
+        self,
+        serialized_size: int,
+        raw_layout_desc: MemoryLayoutDesc,
     ) -> MemoryLayoutDesc:
-        # Prefetch L1 reserve sizing: same per-chunk raw KV footprint as baseline.
-        return _byte_layout_desc(_logical_bytes(raw_layout_desc))
+        """Build the exact byte layout reported by the selected L2 object."""
+        max_size = self.max_serialized_size(raw_layout_desc)
+        if serialized_size <= 0 or serialized_size > max_size:
+            raise ValueError(
+                "tensor_cucomp serialized size must be in "
+                f"[1, {max_size}], got {serialized_size}"
+            )
+        return _byte_layout_desc(serialized_size)
 
     def _allocate_one_untracked(
         self,
@@ -527,124 +537,26 @@ class L1CompressionController:
             rollback_objects.append(storage)
             raise
 
-    def compact_prefetched_blob(
+    def wrap_prefetched_blob(
         self,
         storage: MemoryObj,
         raw_layout_desc: MemoryLayoutDesc,
-    ) -> tuple[CompressedMemoryObj, bool]:
-        """Validate an L2 blob and compact its capacity buffer when possible.
-
-        Returns the compressed object and whether the caller should release
-        the original capacity-sized storage after replacing the L1 entry.
-        """
-        capacity_bytes = int(storage.get_physical_size())
-        blob_bytes = 0
-        copy_ms = 0.0
-        success = False
-        fallback = False
-        try:
-            declared_size = int(self._codec.declared_blob_size(storage))
-            blob_bytes = declared_size
-            if declared_size <= 0 or declared_size > capacity_bytes:
-                raise ValueError(
-                    "prefetched tensor_cucomp blob declares an invalid size: "
-                    f"{declared_size} for capacity {capacity_bytes}"
-                )
-            if declared_size == capacity_bytes:
-                success = True
-                return (
-                    CompressedMemoryObj(storage, raw_layout_desc, declared_size),
-                    False,
-                )
-
-            try:
-                compact_storage = self._allocate_one_untracked(
-                    _byte_layout_desc(declared_size),
-                    error_message=(
-                        "not enough L1 memory to compact prefetched KV blob"
-                    ),
-                )
-            except MemoryError:
-                logger.warning(
-                    "Not enough L1 memory to compact prefetched KV blob; "
-                    "keeping its capacity-sized storage"
-                )
-                success = True
-                fallback = True
-                return (
-                    CompressedMemoryObj(storage, raw_layout_desc, declared_size),
-                    False,
-                )
-
-            compact_storage_owned = True
-            try:
-                if int(compact_storage.get_physical_size()) >= capacity_bytes:
-                    retained_obj = CompressedMemoryObj(
-                        storage, raw_layout_desc, declared_size
-                    )
-                    free_result = self._l1_manager.free_untracked(
-                        [compact_storage]
-                    )
-                    if free_result != L1Error.SUCCESS:
-                        raise RuntimeError(
-                            "failed to release non-beneficial compact buffer: "
-                            f"{free_result}"
-                        )
-                    compact_storage_owned = False
-                    success = True
-                    return retained_obj, False
-                source = storage.tensor
-                target = compact_storage.tensor
-                if source is None or target is None:
-                    raise ValueError("compressed KV storage must be tensor-backed")
-                copy_t0 = time.perf_counter()
-                target.flatten().copy_(source.flatten()[:declared_size])
-                copy_ms = (time.perf_counter() - copy_t0) * 1000.0
-                compact_obj = CompressedMemoryObj(
-                    compact_storage, raw_layout_desc, declared_size
-                )
-                compact_storage_owned = False
-                success = True
-                return compact_obj, True
-            except BaseException:
-                if compact_storage_owned:
-                    self._release_untracked_noexcept(
-                        [compact_storage],
-                        context="failed tensor_cucomp prefetch compaction",
-                    )
-                raise
-        finally:
-            self._metrics.record_prefetch_compact(
-                success=success,
-                fallback=fallback,
-                capacity_bytes=capacity_bytes,
-                blob_bytes=blob_bytes if success else 0,
-                copy_ms=copy_ms,
+    ) -> CompressedMemoryObj:
+        """Validate and wrap an exact-size L2 blob without copying it."""
+        loaded_size = int(storage.get_size())
+        if loaded_size <= 0:
+            raise ValueError(
+                "prefetched tensor_cucomp blob has a non-positive size: "
+                f"{loaded_size}"
             )
-            self._publish_metrics_event(
-                EventType.TENSOR_CUCOMP_PREFETCH_COMPACT,
-                {
-                    "attempt_count": 1,
-                    "success_count": 1 if success else 0,
-                    "failure_count": 0 if success else 1,
-                    "fallback_count": 1 if fallback else 0,
-                    "capacity_bytes": int(capacity_bytes),
-                    "blob_bytes": int(blob_bytes if success else 0),
-                    "copy_ms": float(copy_ms),
-                },
+        declared_size = int(self._codec.declared_blob_size(storage))
+        if declared_size != loaded_size:
+            raise ValueError(
+                "prefetched tensor_cucomp blob size mismatch: "
+                f"lookup/load reserved {loaded_size} bytes, container declares "
+                f"{declared_size}"
             )
-
-    def discard_compacted_blob(
-        self,
-        compressed_obj: CompressedMemoryObj,
-        owns_new_storage: bool,
-    ) -> None:
-        """Release a compact prefetch candidate that was not installed."""
-        if owns_new_storage:
-            self._release_untracked_noexcept(
-                [compressed_obj],
-                context="discarded tensor_cucomp prefetch candidate",
-            )
+        return CompressedMemoryObj(storage, raw_layout_desc, declared_size)
 
     def close(self) -> None:
         """Nothing to release; kept for the StorageManager close protocol."""

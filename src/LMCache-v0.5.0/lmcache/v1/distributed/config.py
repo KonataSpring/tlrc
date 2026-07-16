@@ -85,22 +85,22 @@ _HYBRID_L1_SINGLE_REGION_L2_ADAPTERS = {
 }
 
 # ------------------for lmcache+tensor_cucomp------------------
-_TENSOR_CUCOMP_VARIABLE_SIZE_L2_ADAPTERS = {"fs"}
+_TENSOR_CUCOMP_EXACT_SIZE_L2_ADAPTERS = {"fs"}
 
 
 def validate_tensor_cucomp_l2_adapter_config(
     adapter_config: L2AdapterConfigBase,
 ) -> None:
-    """Validate one L2 adapter for compressed variable-size objects."""
+    """Validate one L2 adapter for exact-size compressed-object lookup."""
     type_name = get_type_name_for_config(adapter_config)
     if adapter_config.serde_config is not None:
         raise ValueError(
             "tensor_cucomp_mode cannot be combined with per-adapter L2 serde"
         )
-    if type_name not in _TENSOR_CUCOMP_VARIABLE_SIZE_L2_ADAPTERS:
-        supported = ", ".join(sorted(_TENSOR_CUCOMP_VARIABLE_SIZE_L2_ADAPTERS))
+    if type_name not in _TENSOR_CUCOMP_EXACT_SIZE_L2_ADAPTERS:
+        supported = ", ".join(sorted(_TENSOR_CUCOMP_EXACT_SIZE_L2_ADAPTERS))
         raise ValueError(
-            "tensor_cucomp_mode requires an L2 adapter with variable-size load "
+            "tensor_cucomp_mode requires an L2 adapter with exact-size lookup "
             f"support; got {type_name!r}, supported adapters: {supported}"
         )
 # ------------------for lmcache+tensor_cucomp------------------

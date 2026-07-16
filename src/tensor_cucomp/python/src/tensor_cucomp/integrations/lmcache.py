@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import struct
 from typing import Any, Sequence
 
 import torch
@@ -12,9 +11,6 @@ from tensor_cucomp.types import TensorEntry
 
 from lmcache.v1.memory_management import MemoryObj
 
-_BLOB_MAGIC = b"TCCLMC01"
-_BLOB_VERSION = 1
-_BLOB_HEADER = struct.Struct("<8sIQQQQ")
 # Stable per-blob tensor naming shared by the batched store and retrieve paths.
 # Every blob is self-contained and its descriptors are renumbered 0..G-1.
 _BLOB_TENSOR_PREFIX = "lmcache.gpu_staging"
@@ -61,18 +57,16 @@ class _TensorCuCompBlobOptions:
 
 @dataclass(frozen=True)
 class TensorCuCompBlobParts:
-    """Compact blob components that can be copied without a giant bytes object."""
+    """Canonical package parts copied without materializing one giant bytes object."""
 
-    header: bytes
-    metadata: bytes
+    prefix: bytes
     exp_payload: torch.Tensor
     sm_payload: torch.Tensor
 
     @property
     def serialized_size(self) -> int:
         return (
-            len(self.header)
-            + len(self.metadata)
+            len(self.prefix)
             + int(self.exp_payload.numel())
             + int(self.sm_payload.numel())
         )
@@ -175,14 +169,6 @@ def _scheduler_with_external_stream(scheduler: Any, external_stream: int) -> Any
     return cloned
 
 
-def _byte_tensor_to_bytes(tensor: torch.Tensor, n: int) -> bytes:
-    if tensor.dtype != torch.uint8:
-        raise ValueError("tensor_cucomp blob buffers must be torch.uint8")
-    if n < 0 or n > tensor.numel():
-        raise ValueError("requested byte slice is outside tensor bounds")
-    return tensor[:n].detach().cpu().contiguous().numpy().tobytes()
-
-
 def _flat_byte_tensor(tensor: torch.Tensor, *, role: str) -> torch.Tensor:
     if tensor.dtype != torch.uint8:
         raise ValueError(f"tensor_cucomp {role} must be torch.uint8")
@@ -215,8 +201,7 @@ def _write_blob_parts_to_flat_tensor(
             f"tensor_cucomp blob requires {parts.serialized_size} bytes, "
             f"but destination has {flat.numel()} bytes"
         )
-    offset = _copy_bytes_to_flat_tensor(flat, 0, parts.header)
-    offset = _copy_bytes_to_flat_tensor(flat, offset, parts.metadata)
+    offset = _copy_bytes_to_flat_tensor(flat, 0, parts.prefix)
     for payload in (parts.exp_payload, parts.sm_payload):
         payload_flat = _flat_byte_tensor(payload, role="blob payload")
         end = offset + payload_flat.numel()
@@ -252,21 +237,7 @@ def _write_blob_parts_to_flat_tensor(
 
 def _declared_blob_size(src_tensor: torch.Tensor) -> int:
     flat = _flat_byte_tensor(src_tensor, role="blob source")
-    if flat.numel() < _BLOB_HEADER.size:
-        raise ValueError("tensor_cucomp blob is smaller than the header")
-    header_bytes = _byte_tensor_to_bytes(flat, _BLOB_HEADER.size)
-    magic, version, meta_len, exp_len, sm_len, _ = _BLOB_HEADER.unpack(header_bytes)
-    if magic != _BLOB_MAGIC:
-        raise ValueError("tensor_cucomp blob has an invalid magic")
-    if version != _BLOB_VERSION:
-        raise ValueError(f"unsupported tensor_cucomp blob version: {version}")
-    total = _BLOB_HEADER.size + meta_len + exp_len + sm_len
-    if total != flat.numel():
-        raise ValueError(
-            f"tensor_cucomp blob declares {total} bytes, "
-            f"but source has {flat.numel()} bytes"
-        )
-    return int(total)
+    return int(_tcc.compression_package_container_declared_size(flat))
 
 
 def _parse_blob_views(
@@ -274,40 +245,10 @@ def _parse_blob_views(
 ) -> tuple[Any, torch.Tensor, torch.Tensor]:
     """Parse one blob into (meta, exp_view, sm_view) without copying payloads."""
     flat = _flat_byte_tensor(src_tensor, role="blob source")
-    if flat.numel() < _BLOB_HEADER.size:
-        raise ValueError("tensor_cucomp blob is smaller than the header")
-
-    header_bytes = _byte_tensor_to_bytes(flat, _BLOB_HEADER.size)
-    magic, version, meta_len, exp_len, sm_len, tensor_count = _BLOB_HEADER.unpack(
-        header_bytes
-    )
-    if magic != _BLOB_MAGIC:
-        raise ValueError("tensor_cucomp blob has an invalid magic")
-    if version != _BLOB_VERSION:
-        raise ValueError(f"unsupported tensor_cucomp blob version: {version}")
-
-    total = _BLOB_HEADER.size + meta_len + exp_len + sm_len
-    if total != flat.numel():
-        raise ValueError(
-            f"tensor_cucomp blob declares {total} bytes, "
-            f"but source has {flat.numel()} bytes"
-        )
-
-    offset = _BLOB_HEADER.size
-    meta_bytes = _byte_tensor_to_bytes(flat[offset : offset + meta_len], meta_len)
-    offset += meta_len
-    exp_payload = flat[offset : offset + exp_len]
-    offset += exp_len
-    sm_payload = flat[offset : offset + sm_len]
-
-    meta = _tcc.deserialize_compression_package_meta_binary(meta_bytes)
-    if int(meta.tensor_count) != int(tensor_count):
-        raise ValueError("tensor_cucomp blob tensor_count does not match metadata")
-    if int(meta.exp_payload_bytes) != int(exp_len):
-        raise ValueError("tensor_cucomp blob EXP length does not match metadata")
-    if int(meta.sm_payload_bytes) != int(sm_len):
-        raise ValueError("tensor_cucomp blob SM length does not match metadata")
-    return meta, exp_payload, sm_payload
+    info = _tcc.inspect_compression_package_container(flat)
+    exp_payload = flat[int(info.exp_offset) : int(info.exp_offset + info.exp_bytes)]
+    sm_payload = flat[int(info.sm_offset) : int(info.sm_offset + info.sm_bytes)]
+    return info.meta, exp_payload, sm_payload
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -572,18 +513,9 @@ def _build_group_blob_parts(
     )
     sub_meta.tensors = sub_descs
 
-    meta_bytes = _tcc.serialize_compression_package_meta_binary(sub_meta)
-    header = _BLOB_HEADER.pack(
-        _BLOB_MAGIC,
-        _BLOB_VERSION,
-        len(meta_bytes),
-        exp_bytes,
-        sm_bytes,
-        len(sub_descs),
-    )
+    prefix = _tcc.serialize_compression_package_container_prefix(sub_meta)
     return TensorCuCompBlobParts(
-        header=header,
-        metadata=meta_bytes,
+        prefix=prefix,
         exp_payload=exp_flat[exp_start:exp_end],
         sm_payload=sm_flat[sm_start:sm_end],
     )

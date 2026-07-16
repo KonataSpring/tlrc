@@ -37,6 +37,9 @@ The main public entry points are:
 - `tensor_cucomp::save_compression_package_to_file`
 - `tensor_cucomp::serialize_compression_package_meta_binary`
 - `tensor_cucomp::deserialize_compression_package_meta_binary`
+- `tensor_cucomp::serialize_compression_package_container_prefix`
+- `tensor_cucomp::compression_package_container_declared_size`
+- `tensor_cucomp::inspect_compression_package_container`
 
 At a high level:
 
@@ -151,7 +154,7 @@ correctness.
 | `tensor_indices` | List of non-negative tensor indices | Empty | Select specific tensors by recorded tensor index. |
 | `decompress_all` | `0`, `1` | `1` | `1` decompresses everything; `0` requires one or more selectors above. |
 
-## Metadata Serialization
+## Package Container And Metadata Serialization
 
 `CompressionPackageMeta` is produced by the core compression path and can be
 serialized independently of `exp_payload` / `sm_payload`.
@@ -162,6 +165,9 @@ The public C++ API exposes:
 - `tensor_cucomp::deserialize_compression_package_meta_binary(...)`
 - `tensor_cucomp::load_compression_package_from_file(...)`
 - `tensor_cucomp::save_compression_package_to_file(...)`
+- `tensor_cucomp::serialize_compression_package_container_prefix(...)`
+- `tensor_cucomp::compression_package_container_declared_size(...)`
+- `tensor_cucomp::inspect_compression_package_container(...)`
 
 The metadata helpers only encode/decode metadata. They do not serialize payload
 buffers by themselves. `load_compression_package_from_file(...)` is the full
@@ -170,6 +176,19 @@ host-mapped or device-staged `CompressionPackage` without changing package
 format. `save_compression_package_to_file(...)` is the matching package writer:
 it stores a fixed container header, binary metadata, EXP payload, and SM payload
 in one file.
+
+`TCCPKG01` is the single physical container format for both file-backed
+packages and in-memory cache objects. The layout is always `[64-byte
+header][binary metadata][EXP payload][SM payload]`.
+`serialize_compression_package_container_prefix(...)` returns the canonical
+header and metadata prefix without copying either payload.
+`compression_package_container_declared_size(...)` validates only the fixed
+header and canonical section layout, allowing cache compaction to discover the
+used byte count without deserializing tensor metadata.
+`inspect_compression_package_container(...)` validates a host-resident
+container and returns its metadata and section offsets without copying EXP or
+SM. Its backing storage may be larger than the declared container, which lets
+capacity-sized cache buffers be inspected before compaction.
 
 For `DEVICE_STAGED`, `PackageLoadOptions.staging_chunk_bytes` is the per-buffer
 CPU staging size. `PackageLoadOptions.staging_memory` selects pinned or pageable
@@ -191,9 +210,11 @@ The intended runtime-facing flow is:
 - compact binary metadata bytes for storage or transport
 - `CompressionPackageMeta` restored from those bytes
 
-The runtime package-file path stores these metadata bytes inside the single-file
-TensorCuComp container. Optional debug metadata dumps are not part of the
-default package layout.
+The runtime package-file path and the LMCache integration store these metadata
+bytes inside the same single-file TensorCuComp container. LMCache keeps one
+independently evictable `TCCPKG01` package per cache key; this changes object
+granularity, not the physical format. Optional debug metadata dumps are not part
+of the default package layout.
 
 ## Optional ATen Adapter
 
@@ -784,8 +805,12 @@ The top-level Python package intentionally exposes a small public surface:
 - `tensor_cucomp.tensors_split_compress(...)`
 - `tensor_cucomp.tensors_decompress_merge(...)`
 - `tensor_cucomp.load_compression_package_from_file(...)`
+- `tensor_cucomp.save_compression_package_to_file(...)`
 - `tensor_cucomp.serialize_compression_package_meta_binary(...)`
 - `tensor_cucomp.deserialize_compression_package_meta_binary(...)`
+- `tensor_cucomp.serialize_compression_package_container_prefix(...)`
+- `tensor_cucomp.compression_package_container_declared_size(...)`
+- `tensor_cucomp.inspect_compression_package_container(...)`
 
 On the Python side, `tensors_decompress_merge(...)` supports both:
 

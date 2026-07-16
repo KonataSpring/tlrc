@@ -2,7 +2,7 @@
 
 This directory contains the benchmark suite around TensorCuComp.
 
-- [`pythonAPI/`](./pythonAPI/README.md): paired raw/TensorCuComp weight and KV-cache storage-restore benchmarks.
+- [`pythonAPI/`](./pythonAPI/README.md): paired raw/TensorCuComp weight and KV-cache storage-restore benchmarks plus the small TLR entropy characterization.
 - [`helper/`](./helper/README.md): dataset preparation helpers.
 - [`LMCache_e2e/`](./LMCache_e2e/README.md): online vLLM/SGLang + LMCache + TensorCuComp end-to-end serving benchmarks.
 - `cppAPI/`: reserved for C++ benchmark entrypoints.
@@ -27,7 +27,7 @@ By default:
 - models are loaded from `<workspace>/model`
 - datasets are loaded from `<workspace>/dataset`
 - all benchmark results and logs are written under `<workspace>/BM_results/...`
-- PythonAPI outputs use `<workspace>/BM_results/pythonAPI/{weight,kvcache}/...`
+- PythonAPI outputs use `<workspace>/BM_results/pythonAPI/{weight,kvcache,tlr_entropy}/...`
 - E2E outputs use `<workspace>/BM_results/LMCache_e2e/...`
 
 Matrix scripts create a separate timestamped run directory. Set
@@ -115,8 +115,8 @@ pip install \
   --extra-index-url https://pypi.ngc.nvidia.com \
   -r requirements/cuda13_core.txt \
   -r /tmp/lmcache-common-no-torch.txt
-SETUPTOOLS_SCM_PRETEND_VERSION="0.5.0+cdc.local" \
-SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="0.5.0+cdc.local" \
+SETUPTOOLS_SCM_PRETEND_VERSION="0.5.0+tensorcucomp.local" \
+SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="0.5.0+tensorcucomp.local" \
 TORCH_CUDA_ARCH_LIST="8.6" \
 pip install --no-build-isolation --no-deps .
 rm /tmp/lmcache-common-no-torch.txt

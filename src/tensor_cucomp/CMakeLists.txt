@@ -142,6 +142,7 @@ set(TENSOR_CUCOMP_CORE_SOURCES
   src/top/planner/summary_metrics.cpp
   src/top/package/package.cpp
   src/top/package/meta_binary.cpp
+  src/top/package/package_container.cpp
   src/top/package/package_loader.cpp
   src/top/package/staging_internal.cpp
   src/top/package/validation.cpp

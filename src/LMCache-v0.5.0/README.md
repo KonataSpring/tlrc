@@ -36,6 +36,13 @@ staging area, stores them as compact TensorCuComp blobs in CPU L1 and FS L2,
 and restores a hit directly into the target GPU staging views before LMCache
 writes the paged KV layout.
 
+Each independently managed LMCache key stores a canonical TensorCuComp
+`TCCPKG01` container: a 64-byte header followed by binary metadata, EXP, and SM.
+The file loader and LMCache therefore share one physical format and one
+validator. LMCache retains its per-key object granularity and writes payloads
+directly into pinned CPU `MemoryObj` storage; it does not invoke package file
+I/O or materialize an additional whole-blob copy.
+
 ```text
 vLLM or SGLang
   -> LMCache MP transfer
@@ -49,6 +56,12 @@ vLLM or SGLang
 The integration is opt-in. The default object ownership, fixed-size FS load,
 prefetch, and raw D2H/H2D paths remain active when the mode is absent.
 
+For compressed prefetch, the FS lookup returns each container's stored byte
+length, L1 reserves that logical size for the corresponding key, and the load
+writes directly into the final allocation. Physical L1 usage still follows the
+configured allocator alignment, and LMCache continues to account and evict by
+that allocator-reported physical usage.
+
 ## Added Files
 
 These files do not exist in the upstream v0.5.0 source tree.
@@ -57,7 +70,7 @@ These files do not exist in the upstream v0.5.0 source tree.
 |---|---|
 | `lmcache/v1/distributed/l1_compression.py` | Stable aggregation point for the compressed L1 implementation. |
 | `lmcache/v1/distributed/l1_compression_blob.py` | Compressed `MemoryObj` wrapper, original-layout metadata, and allocator ownership bridge. |
-| `lmcache/v1/distributed/l1_compression_controller.py` | Batched store, restore, prefetch compaction, rollback, and TensorCuComp lifecycle orchestration. |
+| `lmcache/v1/distributed/l1_compression_controller.py` | Batched store, restore, exact-size prefetch validation, rollback, and TensorCuComp lifecycle orchestration. |
 | `lmcache/v1/distributed/l1_compression_metrics.py` | Low-overhead in-process counters and status snapshots for the compressed path. |
 | `lmcache/v1/mp_observability/subscribers/metrics/tensor_cucomp.py` | OpenTelemetry subscriber for TensorCuComp MP events. |
 
@@ -67,20 +80,21 @@ These files do not exist in the upstream v0.5.0 source tree.
 
 | File | Integration change |
 |---|---|
-| `lmcache/v1/distributed/config.py` | Parses and validates `tensor_cucomp_mode`; restricts compressed variable-size L2 objects to supported adapters. |
+| `lmcache/v1/distributed/config.py` | Parses and validates `tensor_cucomp_mode`; restricts compressed objects to L2 adapters that report exact sizes during lookup. |
 | `lmcache/v1/distributed/storage_manager.py` | Owns the compression controller and exposes compressed store, restore, publication, rollback, status, and shutdown hooks; also reports capacity-driven L1 store admission rejections. |
 | `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py` | Selects compressed GPU-staging store/retrieve while preserving the original raw transfer branch. |
 | `lmcache/v1/platform/cuda/cache_context.py` | Provides a dedicated, stream-owned GPU staging buffer for batched compressed stores. |
-| `lmcache/v1/distributed/l1_manager.py` | Adds untracked allocation, unpublished writes, atomic prefix publication, replacement, and failure rollback. |
-| `lmcache/v1/memory_management.py` | Adds allocator-owner resolution and explicit variable-size load state, including allocator-reuse reset. |
+| `lmcache/v1/distributed/l1_manager.py` | Adds untracked allocation, exact per-key write reservation, unpublished writes, atomic prefix publication, wrapper replacement, and failure rollback. |
+| `lmcache/v1/memory_management.py` | Adds allocator-owner resolution so logical compressed wrappers return their concrete blocks to the original allocator. |
 | `lmcache/v1/distributed/memory_manager/l1_memory_manager.py` | Returns the concrete allocator-owned object rather than a logical compressed wrapper. |
-| `lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py` | Reads the exact stored length only for objects that explicitly opt into variable-size loading. |
-| `lmcache/v1/distributed/storage_controllers/prefetch_controller.py` | Reserves an upper-bound buffer, loads a variable-size blob, compacts it, and atomically replaces or discards the reservation; reports pending and in-flight high-watermarks. |
+| `lmcache/v1/distributed/l2_adapters/base.py` | Adds an optional enriched lookup result carrying each key's exact stored byte length while retaining the original bitmap-only adapter contract. |
+| `lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py` | Captures existence and exact stored length in one asynchronous lookup stat, then reads into the fixed exact-size destination. |
+| `lmcache/v1/distributed/storage_controllers/prefetch_controller.py` | Filters compressed hits without valid sizes, reserves exact per-key buffers, loads directly into them, and installs validated wrappers without a compact-copy stage; reports pending and in-flight high-watermarks. |
 
 ### Observability Extensions
 
 These changes are not required for compression correctness; they expose the
-store, retrieve, gather, and prefetch-compaction path through LMCache's existing
+store, retrieve, and gather paths through LMCache's existing
 event and OpenTelemetry infrastructure.
 
 | File | Integration change |
@@ -109,9 +123,9 @@ subtraction has a well-defined meaning.
 ## Supported Storage Boundary
 
 The current compressed-at-rest mode requires tensor-backed CPU L1 memory and
-the standard FS L2 adapter. GDS L1, per-adapter serde, and other variable-size
-L2 adapters are rejected during configuration instead of falling back to an
-ambiguous or partially supported path.
+the standard FS L2 adapter. GDS L1, per-adapter serde, and adapters without
+exact-size lookup are rejected during configuration instead of falling back to
+an ambiguous or partially supported path.
 
 ## Source Installation
 
@@ -127,3 +141,8 @@ SETUPTOOLS_SCM_PRETEND_VERSION=0.5.0+tensorcucomp.local \
 
 TensorCuComp must be installed in the same Python environment before enabling
 `tensor_cucomp_mode`.
+
+`TCCLMC01` blobs produced by older TensorCuComp integration builds are not
+accepted. Clear persistent LMCache L2 storage once when upgrading to this
+version; CPU L1 objects disappear with the old process and require no separate
+migration.

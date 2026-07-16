@@ -10,6 +10,27 @@
 
 namespace tensor_cucomp_pybind {
 
+namespace {
+
+std::size_t validate_cpu_container_tensor(const torch::Tensor& container) {
+  if (!container.defined()) {
+    throw std::runtime_error("package container tensor must be defined");
+  }
+  if (container.scalar_type() != torch::kUInt8) {
+    throw std::runtime_error("package container must be a torch.uint8 tensor");
+  }
+  if (!container.device().is_cpu()) {
+    throw std::runtime_error(
+        "package container inspection requires a CPU tensor");
+  }
+  if (!container.is_contiguous()) {
+    throw std::runtime_error("package container must be contiguous");
+  }
+  return static_cast<std::size_t>(container.numel());
+}
+
+} // namespace
+
 void bind_io(py::module_& m) {
   m.def(
       "serialize_compression_package_meta_binary",
@@ -28,6 +49,36 @@ void bind_io(py::module_& m) {
         return tensor_cucomp::deserialize_compression_package_meta_binary(
             bytes.data(),
             bytes.size());
+      });
+
+  m.def(
+      "serialize_compression_package_container_prefix",
+      [](const CompressionPackageMeta& meta) {
+        const auto bytes =
+            tensor_cucomp::serialize_compression_package_container_prefix(meta);
+        return py::bytes(
+            reinterpret_cast<const char*>(bytes.data()),
+            static_cast<py::ssize_t>(bytes.size()));
+      });
+
+  m.def(
+      "_compression_package_container_declared_size",
+      [](const torch::Tensor& container) {
+        const std::size_t available_bytes =
+            validate_cpu_container_tensor(container);
+        return tensor_cucomp::compression_package_container_declared_size(
+            container.data_ptr(),
+            available_bytes);
+      });
+
+  m.def(
+      "_inspect_compression_package_container",
+      [](const torch::Tensor& container) {
+        const std::size_t available_bytes =
+            validate_cpu_container_tensor(container);
+        return tensor_cucomp::inspect_compression_package_container(
+            container.data_ptr(),
+            available_bytes);
       });
 
   m.def(
@@ -60,7 +111,8 @@ void bind_io(py::module_& m) {
           throw std::runtime_error("exp_payload and sm_payload must be torch.uint8 tensors.");
         }
         if (!package.exp_payload.is_contiguous() || !package.sm_payload.is_contiguous()) {
-          throw std::runtime_error("exp_payload and sm_payload must be contiguous torch.uint8 tensors.");
+          throw std::runtime_error(
+              "exp_payload and sm_payload must be contiguous torch.uint8 tensors.");
         }
 
         const auto gpu = shared_package_gpu(package.exp_payload, package.sm_payload);

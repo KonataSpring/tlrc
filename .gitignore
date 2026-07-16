@@ -6,12 +6,9 @@
 /.vscode/
 /BM_results/
 /dataset/
-/docs/
 /model/
-/papers/
 /ref/
 /tmp/
-/*.pdf
 
 # Local environments and secrets
 /.venv/

@@ -145,6 +145,12 @@ class InFlightPrefetchRequest:
     pending_lookup_tasks: dict[int, L2TaskId] = field(default_factory=dict)
     # Lookup phase: adapter_idx -> bitmap (populated as results arrive)
     lookup_results: dict[int, Bitmap] = field(default_factory=dict)
+    # ------------------for lmcache+tensor_cucomp------------------
+    # Lookup phase: adapter_idx -> exact object sizes aligned with request keys.
+    lookup_object_sizes: dict[int, tuple[int | None, ...]] = field(
+        default_factory=dict
+    )
+    # ------------------for lmcache+tensor_cucomp------------------
 
     # Load phase: adapter_idx -> bitmap of key indices to load
     load_plan: dict[int, Bitmap] = field(default_factory=dict)
@@ -852,11 +858,62 @@ class PrefetchController(StorageControllerInterface):
             for adapter_id, desc in self._adapter_descriptors.items()
             if adapter_id not in self._draining
         ]
+        lookup_results = request.lookup_results
+        # ------------------for lmcache+tensor_cucomp------------------
+        # A compressed object is loadable only when lookup supplied its exact
+        # stored length. Filter before policy selection so unavailable sizes
+        # have ordinary miss semantics and cannot enter the load plan.
+        if self._tensor_cucomp_controller is not None:
+            exact_lookup_results: dict[int, Bitmap] = {}
+            max_serialized_size = (
+                self._tensor_cucomp_controller.max_serialized_size(
+                    request.layout_desc
+                )
+            )
+            for adapter_idx, bitmap in request.lookup_results.items():
+                sizes = request.lookup_object_sizes.get(adapter_idx)
+                exact_bitmap = Bitmap(len(request.keys))
+                if sizes is None or len(sizes) != len(request.keys):
+                    logger.error(
+                        "Prefetch request %d: adapter %d did not return exact "
+                        "object sizes for %d lookup keys",
+                        request.request_id,
+                        adapter_idx,
+                        len(request.keys),
+                    )
+                else:
+                    for index in bitmap.get_indices_list():
+                        size = sizes[index]
+                        if (
+                            size is not None
+                            and size > 0
+                            and size <= max_serialized_size
+                        ):
+                            exact_bitmap.set(index)
+                exact_lookup_results[adapter_idx] = exact_bitmap
+            lookup_results = exact_lookup_results
+        # ------------------for lmcache+tensor_cucomp------------------
+
         load_plan = self._policy.select_load_plan(
             request.keys,
-            request.lookup_results,
+            lookup_results,
             routing_descriptors,
         )
+
+        # ------------------for lmcache+tensor_cucomp------------------
+        serialized_sizes_by_key: dict[ObjectKey, int] = {}
+        if self._tensor_cucomp_controller is not None:
+            for adapter_idx, bitmap in load_plan.items():
+                sizes = request.lookup_object_sizes[adapter_idx]
+                for index in bitmap.get_indices_list():
+                    size = sizes[index]
+                    if size is None or size <= 0:
+                        raise RuntimeError(
+                            "tensor_cucomp load plan contains an object without "
+                            "a valid serialized size"
+                        )
+                    serialized_sizes_by_key[request.keys[index]] = size
+        # ------------------for lmcache+tensor_cucomp------------------
 
         # Step 2: trim the load plan to the policy's retained subset
         num_keys = len(request.keys)
@@ -889,36 +946,30 @@ class PrefetchController(StorageControllerInterface):
         retentions = self._policy.select_l1_retentions(
             keys_to_reserve,
         )
-        write_results = l1_mgr.reserve_write(
-            keys=keys_to_reserve,
-            is_temporary=[not r for r in retentions],
-            layout_desc=(
-                self._tensor_cucomp_controller.estimate_serialized_layout(
-                    request.layout_desc
-                )
-                if self._tensor_cucomp_controller is not None
-                else request.layout_desc
-            ),
-            mode="new",
-        )
+        if self._tensor_cucomp_controller is not None:
+            write_results = l1_mgr.reserve_write_new_with_layouts(
+                keys=keys_to_reserve,
+                is_temporary=[not r for r in retentions],
+                layout_descs=[
+                    self._tensor_cucomp_controller.serialized_layout(
+                        serialized_sizes_by_key[key], request.layout_desc
+                    )
+                    for key in keys_to_reserve
+                ],
+            )
+        else:
+            write_results = l1_mgr.reserve_write(
+                keys=keys_to_reserve,
+                is_temporary=[not r for r in retentions],
+                layout_desc=request.layout_desc,
+                mode="new",
+            )
 
         # Step 4: filter to successfully reserved keys
         reserved_key_set: set[ObjectKey] = set()
         oom_keys: list[ObjectKey] = []
         for key, (err, mem_obj) in write_results.items():
             if err == L1Error.SUCCESS and mem_obj is not None:
-                if (
-                    self._tensor_cucomp_controller is not None
-                    and not mem_obj.allow_variable_size_load()
-                ):
-                    logger.error(
-                        "Prefetch request %d: reserved object for %s does not "
-                        "support variable-size L2 loads",
-                        request.request_id,
-                        key,
-                    )
-                    l1_mgr.discard_new_write_reservations([key])
-                    continue
                 request.write_reserved_keys.append(key)
                 request.write_reserved_objs[key] = mem_obj
                 reserved_key_set.add(key)
@@ -992,13 +1043,9 @@ class PrefetchController(StorageControllerInterface):
                 per_adapter_keys, per_adapter_objs
             )
             request.pending_load_tasks[adapter_idx] = task_id
-            # Per-adapter byte accounting for L2_LOAD_TASK_* throughput
-            # events.  Uniform layout per chunk -> size * count.
-            total_bytes = (
-                per_adapter_objs[0].get_size() * len(per_adapter_objs)
-                if per_adapter_objs
-                else 0
-            )
+            # Per-adapter byte accounting for L2_LOAD_TASK_* throughput events.
+            # Exact compressed object sizes may differ from key to key.
+            total_bytes = sum(obj.get_size() for obj in per_adapter_objs)
             request.load_bytes_by_adapter[adapter_idx] = total_bytes
 
             self._event_bus.publish(
@@ -1085,12 +1132,14 @@ class PrefetchController(StorageControllerInterface):
             if adapter_idx not in signaled_adapters:
                 continue
             task_id = request.pending_lookup_tasks[adapter_idx]
-            result = self._l2_adapters[adapter_idx].query_lookup_and_lock_result(
-                task_id
-            )
+            result = self._l2_adapters[
+                adapter_idx
+            ].query_lookup_and_lock_result_info(task_id)
             if result is None:
                 continue
-            request.lookup_results[adapter_idx] = result
+            request.lookup_results[adapter_idx] = result.bitmap
+            if result.object_sizes is not None:
+                request.lookup_object_sizes[adapter_idx] = result.object_sizes
             del request.pending_lookup_tasks[adapter_idx]
 
     def _poll_load_results(
@@ -1152,6 +1201,7 @@ class PrefetchController(StorageControllerInterface):
         failed_keys = [k for k in request.write_reserved_keys if k not in loaded_set]
         l1_mgr = self._l1_manager
 
+        # ------------------for lmcache+tensor_cucomp------------------
         if loaded_keys and self._tensor_cucomp_controller is not None:
             compressed_loaded_keys: list[ObjectKey] = []
             compressed_result_bitmap = Bitmap(num_keys)
@@ -1162,43 +1212,29 @@ class PrefetchController(StorageControllerInterface):
                 if storage_obj is None:
                     failed_keys.append(key)
                     continue
-                compressed_obj = None
-                owns_new_storage = False
                 try:
-                    compressed_obj, owns_new_storage = (
-                        self._tensor_cucomp_controller.compact_prefetched_blob(
-                            storage_obj,
-                            request.layout_desc,
+                    compressed_obj = (
+                        self._tensor_cucomp_controller.wrap_prefetched_blob(
+                            storage_obj, request.layout_desc
                         )
                     )
                     if not l1_mgr.replace_write_locked_object(
                         key,
                         storage_obj,
                         compressed_obj,
-                        owns_new_storage,
                     ):
                         raise RuntimeError(
                             f"failed to replace prefetched compressed blob for {key}"
                         )
-                    # Ownership has transferred to the write-locked L1 entry.
-                    # A later host allocation failure while updating the
-                    # result bookkeeping must not free the installed object.
-                    compressed_obj = None
-                    owns_new_storage = False
                     compressed_loaded_keys.append(key)
                     compressed_result_bitmap.set(global_i)
                 except Exception:
                     logger.exception(
-                        "Prefetch request %d: failed to compact tensor_cucomp "
+                        "Prefetch request %d: failed to validate tensor_cucomp "
                         "blob for %s",
                         request.request_id,
                         key,
                     )
-                    if compressed_obj is not None:
-                        self._tensor_cucomp_controller.discard_compacted_blob(
-                            compressed_obj,
-                            owns_new_storage,
-                        )
                     failed_keys.append(key)
             result_bitmap = compressed_result_bitmap
             loaded_keys = compressed_loaded_keys
@@ -1206,6 +1242,7 @@ class PrefetchController(StorageControllerInterface):
             failed_keys = [
                 k for k in request.write_reserved_keys if k not in loaded_set
             ]
+        # ------------------for lmcache+tensor_cucomp------------------
 
         # Phase 2 unlock: release L2 locks for all keys in the load plan
         self._unlock_all_plan_keys(request)

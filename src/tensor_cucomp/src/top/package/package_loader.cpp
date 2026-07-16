@@ -4,7 +4,7 @@
 #include "top/execution/execution_internal.h"
 #include "top/package/container_format.h"
 #include "top/package/loader_options.h"
-#include "top/package/meta_binary.h"
+#include "top/package/package_container.h"
 #include "top/package/validation.h"
 #include "top/tensor_view_ops.h"
 
@@ -481,51 +481,15 @@ void load_payload_to_device(
       payload_specific_host_to_device_ms);
 }
 
-CompressionPackageMeta read_container_meta(
+CompressionPackageContainerInfo read_container_info(
     const std::filesystem::path& path,
     const PackageContainerHeader& header,
     std::size_t file_bytes,
     double& meta_read_ms,
     std::size_t& meta_bytes,
     bool collect_io_metrics) {
-  if (header.meta_offset != kPackageContainerHeaderBytes) {
-    common::throw_invalid(
-        "package container metadata must begin immediately after the header");
-  }
-  const std::size_t expected_exp_offset = common::checked_add(
-      header.meta_offset,
-      header.meta_bytes,
-      "package container canonical EXP offset");
-  const std::size_t expected_sm_offset = common::checked_add(
-      expected_exp_offset,
-      header.exp_bytes,
-      "package container canonical SM offset");
-  const std::size_t expected_file_bytes = common::checked_add(
-      expected_sm_offset,
-      header.sm_bytes,
-      "package container canonical file bytes");
-  if (header.exp_offset != expected_exp_offset ||
-      header.sm_offset != expected_sm_offset ||
-      file_bytes != expected_file_bytes) {
-    common::throw_invalid(
-        "package container sections must be contiguous, ordered, and cover the file exactly");
-  }
-  validate_container_range(
-      header.meta_offset,
-      header.meta_bytes,
-      file_bytes,
-      "package container metadata range");
-  validate_container_range(
-      header.exp_offset,
-      header.exp_bytes,
-      file_bytes,
-      "package container EXP range");
-  validate_container_range(
-      header.sm_offset,
-      header.sm_bytes,
-      file_bytes,
-      "package container SM range");
-
+  const std::size_t total_bytes =
+      validate_package_container_layout_impl(header, file_bytes, true);
   auto bytes = read_file_range(
       path,
       header.meta_offset,
@@ -533,21 +497,11 @@ CompressionPackageMeta read_container_meta(
       meta_read_ms,
       collect_io_metrics);
   meta_bytes = bytes.size();
-  auto meta = deserialize_compression_package_meta_binary_impl(bytes.data(), bytes.size());
-  validate_compression_package_meta(meta);
-  if (meta.exp_payload_bytes != header.exp_bytes) {
-    common::throw_invalid(
-        "package container EXP payload size does not match metadata: file=" +
-        std::to_string(header.exp_bytes) +
-        " meta=" + std::to_string(meta.exp_payload_bytes));
-  }
-  if (meta.sm_payload_bytes != header.sm_bytes) {
-    common::throw_invalid(
-        "package container SM payload size does not match metadata: file=" +
-        std::to_string(header.sm_bytes) +
-        " meta=" + std::to_string(meta.sm_payload_bytes));
-  }
-  return meta;
+  return inspect_package_container_metadata_impl(
+      header,
+      bytes.data(),
+      bytes.size(),
+      total_bytes);
 }
 
 void write_file_bytes(
@@ -589,7 +543,6 @@ void validate_package_payloads_for_save(
     MemoryLocation& exp_location,
     MemoryLocation& sm_location,
     int gpu) {
-  validate_compression_package_meta(package.meta);
   if (package.exp_payload.bytes != package.meta.exp_payload_bytes) {
     common::throw_invalid("package EXP payload size does not match metadata before save");
   }
@@ -682,29 +635,11 @@ PackageSaveResult save_package_container(
   MemoryLocation sm_location = MemoryLocation::HOST;
   validate_package_payloads_for_save(package, exp_location, sm_location, opts.gpu);
 
-  const auto meta_bytes = serialize_compression_package_meta_binary_impl(package.meta);
-  result.meta_bytes = meta_bytes.size();
-  result.exp_bytes = package.exp_payload.bytes;
-  result.sm_bytes = package.sm_payload.bytes;
-
-  PackageContainerHeader header;
-  header.meta_offset = kPackageContainerHeaderBytes;
-  header.meta_bytes = meta_bytes.size();
-  header.exp_offset = common::checked_add(
-      header.meta_offset,
-      header.meta_bytes,
-      "package container EXP offset");
-  header.exp_bytes = result.exp_bytes;
-  header.sm_offset = common::checked_add(
-      header.exp_offset,
-      header.exp_bytes,
-      "package container SM offset");
-  header.sm_bytes = result.sm_bytes;
-  result.file_bytes = common::checked_add(
-      header.sm_offset,
-      header.sm_bytes,
-      "package container file bytes");
-  const auto header_bytes = make_package_container_header(header);
+  const auto prefix = serialize_package_container_prefix_impl(package.meta);
+  result.meta_bytes = prefix.header.meta_bytes;
+  result.exp_bytes = prefix.header.exp_bytes;
+  result.sm_bytes = prefix.header.sm_bytes;
+  result.file_bytes = prefix.total_bytes;
 
   const bool needs_cuda = exp_location == MemoryLocation::DEVICE ||
                           sm_location == MemoryLocation::DEVICE;
@@ -725,14 +660,8 @@ PackageSaveResult save_package_container(
 
     write_file_bytes(
         output,
-        header_bytes.data(),
-        header_bytes.size(),
-        result.meta_write_ms,
-        collect_io_metrics);
-    write_file_bytes(
-        output,
-        meta_bytes.data(),
-        meta_bytes.size(),
+        prefix.bytes.data(),
+        prefix.bytes.size(),
         result.meta_write_ms,
         collect_io_metrics);
 
@@ -802,17 +731,17 @@ PackageLoadResult load_host_mmap_container(
   const std::size_t file_bytes = checked_file_size(path);
   const auto header =
       read_package_container_header(path, result.meta_read_ms, collect_io_metrics);
+  auto info = read_container_info(
+      path,
+      header,
+      file_bytes,
+      result.meta_read_ms,
+      result.meta_bytes,
+      collect_io_metrics);
   auto& package = package_owner.get();
-  package.meta =
-      read_container_meta(
-          path,
-          header,
-          file_bytes,
-          result.meta_read_ms,
-          result.meta_bytes,
-          collect_io_metrics);
-  result.exp_bytes = header.exp_bytes;
-  result.sm_bytes = header.sm_bytes;
+  package.meta = std::move(info.meta);
+  result.exp_bytes = info.exp_bytes;
+  result.sm_bytes = info.sm_bytes;
 
   const auto map_start = collect_io_metrics
                              ? std::chrono::steady_clock::now()
@@ -824,9 +753,9 @@ PackageLoadResult load_host_mmap_container(
     result.payload_read_ms += map_ms;
   }
   package.exp_payload =
-      make_mmap_view_buffer(mapping, header.exp_offset, header.exp_bytes);
+      make_mmap_view_buffer(mapping, info.exp_offset, info.exp_bytes);
   package.sm_payload =
-      make_mmap_view_buffer(mapping, header.sm_offset, header.sm_bytes);
+      make_mmap_view_buffer(mapping, info.sm_offset, info.sm_bytes);
 
   if (collect_io_metrics) {
     result.total_wall_ms =
@@ -863,17 +792,17 @@ PackageLoadResult load_device_staged_container(
   const std::size_t file_bytes = checked_file_size(path);
   const auto header =
       read_package_container_header(path, result.meta_read_ms, collect_io_metrics);
+  auto info = read_container_info(
+      path,
+      header,
+      file_bytes,
+      result.meta_read_ms,
+      result.meta_bytes,
+      collect_io_metrics);
   auto& package = package_owner.get();
-  package.meta =
-      read_container_meta(
-          path,
-          header,
-          file_bytes,
-          result.meta_read_ms,
-          result.meta_bytes,
-          collect_io_metrics);
-  result.exp_bytes = header.exp_bytes;
-  result.sm_bytes = header.sm_bytes;
+  package.meta = std::move(info.meta);
+  result.exp_bytes = info.exp_bytes;
+  result.sm_bytes = info.sm_bytes;
 
   try {
     const auto device_alloc_start = collect_io_metrics
@@ -920,7 +849,7 @@ PackageLoadResult load_device_staged_container(
 
     load_payload_to_device(
         path,
-        header.exp_offset,
+        info.exp_offset,
         package.exp_payload,
         staging,
         opts.staging_chunk_bytes,
@@ -935,7 +864,7 @@ PackageLoadResult load_device_staged_container(
         collect_io_metrics);
     load_payload_to_device(
         path,
-        header.sm_offset,
+        info.sm_offset,
         package.sm_payload,
         staging,
         opts.staging_chunk_bytes,

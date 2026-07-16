@@ -12,6 +12,7 @@ Relative paths passed on the command line are resolved from `<workspace>/`. Mode
 
 - `benchmark_weight.py`: paired raw/TensorCuComp weight restore benchmark. It compares selected raw `safetensors` tensors with a scope-matched temporary TensorCuComp package, restores both into the same fresh GPU layout, records offline and online timings separately, then deletes the package for that flow.
 - `benchmark_kvcache.py`: paired raw/TensorCuComp KV-cache restore benchmark. It generates real KV cache from a local model and LongBench-v2, measures L0/L1/L2/L4 restore paths, restores a fresh GPU target layout, records offline and online timing separately, then removes temporary artifacts.
+- `benchmark_tlr_entropy.py`: small deterministic characterization of byte-wise Shannon entropy in the raw, EXP, and SM streams for native model weights and real LongBench-v2 KV cache.
 - `benchmark_common.py`: shared codec, scheduler, report, and model-tensor helpers used by the benchmark entry points.
 - `benchmark_paths.py`: shared path and token-sanitizing helpers used by both weight and KV-cache benchmarks.
 - `run_weight_matrix.sh`: convenience sweep for the weight benchmark with per-run logs.
@@ -250,6 +251,41 @@ This sweeps `Qwen/Qwen3-4B-Instruct-2507`, LongBench-v2 32K KV generation, `chun
 ```text
 <workspace>/BM_results/pythonAPI/kvcache/logs/<run_id>/
 ```
+
+## TLR Entropy Characterization
+
+This is a small representation experiment, not a performance benchmark. It
+reads native checkpoint weights, generates real KV cache with the same
+LongBench-v2 prompts under the requested floating-point precisions, reproduces
+TensorCuComp's exact byte split, verifies bit-exact reconstruction, and reports
+pooled byte-wise Shannon entropy. It does not call nvCOMP or create a package.
+
+```bash
+python benchmark_tlr_entropy.py \
+  --model-name Qwen/Qwen3-1.7B \
+  --context-tokens 4096 \
+  --sample-limit 3 \
+  --kv-precisions bf16 fp16 fp32 \
+  --gpu 0
+```
+
+The script loads one KV precision at a time and releases the model before the
+next precision. Native checkpoint tensors are never cast to manufacture
+FP16/FP32 weight statistics. Before model loading, the script validates the
+safetensors index against the available shard headers; an inconsistent index is
+replaced only inside a temporary linked checkpoint view, leaving the source
+model directory unchanged. Results are isolated under:
+
+```text
+<workspace>/BM_results/pythonAPI/tlr_entropy/results/<model_name>/runs/<timestamp>/
+  tlr_entropy.csv
+  tlr_entropy_summary.json
+  tlr_entropy_meta.json
+```
+
+The reported split is `BF16=1+1`, `FP16=1+2`, and `FP32=1+3` bytes per
+element. `sm_lane*` fields are diagnostic; in particular, the second FP16 SM
+byte contains only three meaningful bits in the current byte-aligned layout.
 
 ## Notes
 
