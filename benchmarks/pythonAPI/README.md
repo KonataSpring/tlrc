@@ -193,7 +193,7 @@ Basic example:
 cd <workspace>/benchmarks/pythonAPI
 
 "$PYTHON_BIN" benchmark_kvcache.py \
-  --model-name Qwen/Qwen3-1.7B \
+  --model-name Qwen/Qwen3-4B-Instruct-2507 \
   --context-tokens 32768 \
   --sample-limit 1 \
   --iters 3 \
@@ -210,7 +210,7 @@ Useful sweep:
 
 ```bash
 "$PYTHON_BIN" benchmark_kvcache.py \
-  --model-name Qwen/Qwen3-1.7B \
+  --model-name Qwen/Qwen3-4B-Instruct-2507 \
   --context-tokens 32768 \
   --sample-limit 1 \
   --iters 3 \

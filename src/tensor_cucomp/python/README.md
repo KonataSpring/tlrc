@@ -2,7 +2,8 @@
 
 This package provides PyTorch bindings for the C++ `tensor_cucomp` core library. It keeps the same top-level workflow as the C++ API, but exposes a Python-friendly interface that directly accepts and returns `torch.Tensor`.
 
-The Python package is built from the [`python/`](./) subdirectory only. The repository root is not a Python packaging entry point.
+The Python package is built from the [`python/`](./) subdirectory only. The
+TensorCuComp core directory is not a Python packaging entry point.
 
 <!-- ------------------for lmcache+tensor_cucomp------------------ -->
 ## LMCache Integration
@@ -275,7 +276,8 @@ At build time you need:
 - CUDA Toolkit
 - NVIDIA nvCOMP available to CMake
 
-The package builds a native extension and links the existing C++ core from the repository root.
+The package builds a native extension and links the adjacent TensorCuComp C++
+core.
 
 This package is intentionally set up so that you choose and install your own PyTorch build first. In particular:
 
@@ -303,7 +305,12 @@ If you want to run tests, preinstall `pytest` yourself as well.
 
 ### Docker
 
-If you would rather not manage CUDA Toolkit / nvCOMP / PyTorch installs on the host, the repository root provides a [`Dockerfile`](../Dockerfile) that builds the C++ core and these Python bindings on top of NVIDIA's NGC PyTorch container. See the **Docker Install** section in the [top-level README](../README.md) for details, including build arguments, the GPU-enabled run command, and a smoke test.
+If you would rather not manage CUDA Toolkit / nvCOMP / PyTorch installs on the
+host, the TensorCuComp core directory provides a
+[`Dockerfile`](../Dockerfile) that builds the C++ core and these Python bindings
+on top of NVIDIA's NGC PyTorch container. See the **Docker Install** section in
+the [core README](../README.md) for build arguments, the GPU-enabled run
+command, and a smoke test.
 
 ## Uninstall
 
@@ -604,4 +611,5 @@ Specifically:
 
 This package is a thin wrapper around the C++ top-level API declared in [`include/tensor_cucomp.h`](../include/tensor_cucomp.h). It does not replace the core C++ implementation; it reuses it.
 
-If you want to use the project directly from C++, see the repository root [`README.md`](../README.md).
+If you want to use the project directly from C++, see the
+[core README](../README.md).

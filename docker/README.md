@@ -60,7 +60,7 @@ src/
 
 Only `src/LMCache-v0.5.0` and `src/tensor_cucomp` are copied into the
 image. The root `.dockerignore` excludes `model/`, `dataset/`, `benchmarks/`,
-and `ref/` so the build context stays small and reproducible.
+and generated outputs so the build context stays small and reproducible.
 
 ## Build
 
@@ -266,7 +266,6 @@ chunk_size: 256
 local_cpu: true
 use_layerwise: true
 max_local_cpu_size: 20
-remote_serde: naive
 YAML
 ```
 
@@ -308,7 +307,7 @@ tensorcucomp-sglang python -m sglang.launch_server \
   --model-path /workspace/model/Qwen/Qwen3-4B-Instruct-2507 \
   --enable-lmcache \
   --lmcache-config-file /workspace/lmcache_tensor_cucomp.yaml \
-  --page-size 1
+  --page-size 32
 ```
 
 This Dockerfile installs released vLLM/SGLang wheels. The custom behavior comes
@@ -354,6 +353,6 @@ from the locally built LMCache and TensorCuComp packages.
 - LMCache is installed without the unpinned `torch` line from
   `requirements/common.txt`; the serving framework's Torch remains the source
   of truth.
-- `model/`, `dataset/`, `benchmarks/`, `ref/`, and generated benchmark outputs
-  are intentionally not copied into the image. Mount the runtime inputs you need
+- `model/`, `dataset/`, `benchmarks/`, and generated benchmark outputs are
+  intentionally not copied into the image. Mount the runtime inputs you need
   explicitly.

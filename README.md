@@ -8,37 +8,53 @@ LMCache integration path for compressed-at-rest cache objects.
 The project focuses on three use cases:
 
 - offline model-weight package generation and restore;
-- KV cache package fetch from GPU, CPU memory, remote CPU memory, or SSD tiers;
+- KV cache package fetch from GPU memory, CPU memory, or SSD tiers;
 - end-to-end vLLM/SGLang + LMCache serving experiments with TensorCuComp
   compressed cache storage.
 
 ## Repository Layout
 
+The Git repository contains the buildable source, benchmark drivers, and
+deployment configuration:
+
 ```text
 .
-  src/
-    tensor_cucomp/       # TensorCuComp C++ core and Python bindings
-    LMCache-v0.5.0/      # LMCache runtime with TensorCuComp integration
-  benchmarks/
-    pythonAPI/           # direct TensorCuComp weight/KV benchmarks
-    LMCache_e2e/         # vLLM/SGLang + LMCache E2E benchmarks
-    helper/              # dataset preparation helpers
-  docker/
-    Dockerfile.tensor_cucomp_e2e
-  papers/
-    overleaf-*/          # paper draft working tree
+|-- src/
+|   |-- tensor_cucomp/
+|   |   |-- include/              # public C++ API
+|   |   |-- src/
+|   |   |   |-- common/           # CUDA, memory, metrics, and workspace utilities
+|   |   |   |-- split_merge/      # tensor split/merge CUDA primitives
+|   |   |   |-- nvcomp_codec/     # high-level and low-level nvCOMP backends
+|   |   |   `-- top/              # execution, planning, and package orchestration
+|   |   |-- python/               # pybind bindings, Python package, and tests
+|   |   `-- cmake/                # CMake package configuration
+|   `-- LMCache-v0.5.0/           # LMCache v0.5.0 runtime with TensorCuComp integration
+|-- benchmarks/
+|   |-- pythonAPI/                # direct weight and KV-cache package benchmarks
+|   |-- LMCache_e2e/              # vLLM/SGLang + LMCache online benchmarks
+|   `-- helper/                   # dataset preparation helpers
+|-- docker/
+|   |-- Dockerfile.tensor_cucomp_e2e
+|   `-- README.md                 # image build and deployment guide
+|-- LICENSE
+`-- README.md
 ```
 
-Local model and dataset directories are intentionally not part of the source
-tree. The benchmark scripts expect this workspace shape:
+Models, datasets, benchmark outputs, and local Python environments are
+intentionally excluded from version control. A populated runtime workspace can
+have the following additional directories:
 
 ```text
 <workspace>/
-  src/
-  benchmarks/
-  model/
-  dataset/
+|-- model/                        # locally supplied model repositories
+|-- dataset/                      # locally prepared benchmark datasets
+|-- BM_results/                   # generated benchmark results and logs
+`-- .venvs/                       # optional non-Docker uv environments
 ```
+
+Benchmark scripts create `BM_results/` as needed. `model/` and `dataset/` must
+be supplied before the corresponding workloads run.
 
 ## Core Library
 
@@ -72,8 +88,8 @@ docker/Dockerfile.tensor_cucomp_e2e
 
 It builds two isolated uv-managed Python environments in one container:
 
-- `vllm`: vLLM + LMCache + TensorCuComp
-- `sglang`: SGLang + LMCache + TensorCuComp
+- `/opt/venvs/vllm`: vLLM + LMCache + TensorCuComp
+- `/opt/venvs/sglang`: SGLang + LMCache + TensorCuComp
 
 See `docker/README.md` for build arguments, architecture notes, and runtime
 commands.

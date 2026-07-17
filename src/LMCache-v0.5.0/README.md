@@ -130,17 +130,34 @@ an ambiguous or partially supported path.
 ## Source Installation
 
 The project Dockerfile installs this tree in both serving environments. A
-manual source installation follows the same dependency order:
+manual source installation should preserve the serving framework's existing
+Torch build and follows the same dependency order:
 
 ```bash
-python -m pip install -r requirements/build.txt
-python -m pip install -r requirements/cuda13_core.txt -r requirements/common.txt
+export PYTHON=/path/to/serving-environment/bin/python
+
+grep -vE '^[[:space:]]*torch([[:space:]]*(#.*)?)?$' \
+  requirements/common.txt > /tmp/lmcache-common-no-torch.txt
+printf 'fsspec==2026.2.0\n' > /tmp/tensorcucomp-constraints.txt
+
+uv pip install --python "$PYTHON" -r requirements/build.txt
+uv pip install --python "$PYTHON" \
+  -c /tmp/tensorcucomp-constraints.txt \
+  -r requirements/cuda13_core.txt \
+  -r /tmp/lmcache-common-no-torch.txt
+
 SETUPTOOLS_SCM_PRETEND_VERSION=0.5.0+tensorcucomp.local \
-  python -m pip install --no-build-isolation --no-deps .
+SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE=0.5.0+tensorcucomp.local \
+TORCH_CUDA_ARCH_LIST=8.6 \
+  uv pip install --python "$PYTHON" --no-cache \
+    --no-build-isolation --no-deps .
+
+rm /tmp/lmcache-common-no-torch.txt /tmp/tensorcucomp-constraints.txt
 ```
 
 TensorCuComp must be installed in the same Python environment before enabling
-`tensor_cucomp_mode`.
+`tensor_cucomp_mode`. Replace `TORCH_CUDA_ARCH_LIST=8.6` with the compute
+capability of the target GPU.
 
 `TCCLMC01` blobs produced by older TensorCuComp integration builds are not
 accepted. Clear persistent LMCache L2 storage once when upgrading to this

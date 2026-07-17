@@ -22,10 +22,32 @@ The repository currently provides:
 
 ## Repository Layout
 
-- [`include/`](include/): public C++ headers
-- [`src/`](src/): core implementation
-- [`python/`](python/): Python/Torch bindings
-- [`CMakeLists.txt`](CMakeLists.txt): C++ build and install entry
+```text
+tensor_cucomp/
+|-- include/                     Public C++ and optional ATen headers
+|-- src/
+|   |-- common/                  CUDA, memory, metrics, and workspace utilities
+|   |-- split_merge/             Tensor split/merge CUDA primitives
+|   |-- nvcomp_codec/
+|   |   |-- common/              Shared codec options and buffer helpers
+|   |   |-- high_level/          nvCOMP high-level manager implementation
+|   |   `-- low_level/           Low-level batched codec and packed sidecars
+|   `-- top/
+|       |-- execution/           Sequential and stream execution strategies
+|       |-- planner/             Compression/decompression memory planners
+|       `-- package/             Container, metadata, loading, and validation
+|-- python/
+|   |-- csrc/                    Pybind and ATen bridge
+|   |-- src/tensor_cucomp/       Python API and integrations
+|   `-- tests/                   Python and CUDA-facing tests
+|-- cmake/                       CMake package configuration
+|-- CMakeLists.txt               C++ build and install entry
+`-- Dockerfile                   Standalone core development image
+```
+
+The `top/` layer owns orchestration. Codec backends and split/merge primitives
+do not depend on it, while `common/` contains only infrastructure shared across
+those layers.
 
 ## C++ API
 
@@ -722,6 +744,7 @@ target_link_libraries(demo PRIVATE tensor_cucomp::tensor_cucomp)
 #include <tensor_cucomp.h>
 
 #include <iostream>
+#include <utility>
 #include <vector>
 
 int main() {
@@ -742,6 +765,7 @@ int main() {
   compress_req.output_location = MemoryLocation::HOST;
 
   auto compressed = tensors_split_compress(compress_req);
+  CompressionPackageOwner package(std::move(compressed.package));
 
   std::vector<uint16_t> restored_values(bf16_values.size(), 0);
   TensorOutputView output;
@@ -754,17 +778,16 @@ int main() {
   output.tensor_index = 0;
 
   DecompressIntoTensorViewsRequest decompress_req;
-  decompress_req.package = compressed.package;
+  decompress_req.package = package.get();
   decompress_req.outputs.push_back(output);
   decompress_req.selection.decompress_all = 1;
 
   auto restored = tensors_decompress_merge(decompress_req);
 
-  std::cout << "exp bytes: " << compressed.package.exp_payload.bytes << "\n";
-  std::cout << "sm bytes: " << compressed.package.sm_payload.bytes << "\n";
+  std::cout << "exp bytes: " << package->exp_payload.bytes << "\n";
+  std::cout << "sm bytes: " << package->sm_payload.bytes << "\n";
   std::cout << "restored elems: " << restored_values.size() << "\n";
 
-  free_compression_package(compressed.package);
   return 0;
 }
 ```
@@ -777,8 +800,9 @@ int main() {
 - For the direct-view API, `TensorInputView.ptr` and `TensorOutputView.ptr` must point to the backing storage base that matches `TensorLayout.storage_offset`, not merely the first logical element pointer of a view tensor.
 - `CompressionPackage` consumers must respect `exp_payload_offset`, `sm_payload_offset`, `payload_holes`, and `payload_alignment`; newer packages may include aligned holes in `EXP`.
 - `tensors_decompress_merge` writes directly into caller-provided `TensorOutputView`s; automatic decompression-output allocation is provided by higher-level adapters such as the ATen adapter and Python bindings.
-- Returned library-owned buffers should be released with:
-  - `free_compression_package`
+- Prefer `CompressionPackageOwner` for scope-bound C++ ownership. Plain
+  `CompressionPackage` values that cross FFI or otherwise require explicit
+  lifetime control can still be released with `free_compression_package`.
 - `SchedulerOptions.execution_mode`, `batched_codec_backend`, and `workspace_reuse` can materially affect peak memory and throughput.
 - When `ReportOptions.generate_report=1`, `report.summary` also includes
   safe-path management costs such as:
@@ -819,12 +843,14 @@ On the Python side, `tensors_decompress_merge(...)` supports both:
 
 ## Benchmarks
 
-Benchmark scripts that use this library live in the sibling `benchmarks/pythonAPI/` directory in the surrounding workspace layout. The current benchmark flow is documented in:
-
-- `benchmarks/README.md`
+Benchmark scripts that use this library live in
+[`benchmarks/pythonAPI/`](../../benchmarks/pythonAPI/) in the surrounding
+workspace. The current benchmark flow is documented in the
+[benchmark overview](../../benchmarks/README.md).
 
 That benchmark README covers:
 
-- generating compressed artifacts with the Python API
-- the first-layer-ready benchmark semantics
-- required directory layout and model location
+- paired raw/TensorCuComp full-model package restore
+- real LongBench-v2 KV-cache restore from GPU, CPU memory, and SSD tiers
+- separation of offline encode/write costs from online restore latency
+- required runtime workspace, model, dataset, and output locations

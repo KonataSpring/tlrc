@@ -87,8 +87,7 @@ Install the vLLM stack:
 uv pip install --python "$VLLM_PYTHON" \
   "vllm==0.24.0" \
   "datasets==4.8.5" \
-  "fsspec==2026.2.0" \
-  "aiohttp"
+  "fsspec[http]==2026.2.0"
 ```
 
 Install the SGLang stack:
@@ -97,8 +96,7 @@ Install the SGLang stack:
 uv pip install --python "$SGLANG_PYTHON" \
   "sglang[all]==0.5.14" \
   "datasets==4.8.5" \
-  "fsspec==2026.2.0" \
-  "aiohttp"
+  "fsspec[http]==2026.2.0"
 ```
 
 Install TensorCuComp inside each environment that will run benchmarks. Set the architecture values for your GPU; `86` / `8.6` are appropriate for RTX 3090 and RTX A6000:
@@ -209,7 +207,7 @@ Run the integrated TensorCuComp KV-cache benchmark:
 ```bash
 cd <workspace>/benchmarks/pythonAPI
 "$VLLM_PYTHON" benchmark_kvcache.py \
-  --model-name Qwen/Qwen3-1.7B \
+  --model-name Qwen/Qwen3-4B-Instruct-2507 \
   --context-tokens 32768 \
   --sample-limit 1 \
   --iters 3 \
