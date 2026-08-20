@@ -1,4 +1,5 @@
 #include "tensor_split_merge_codec.h"
+#include "split_merge/vectorized_io.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -131,23 +132,36 @@ __global__ void pack_bf16_kernel(
   sm_out[idx] = static_cast<uint8_t>((((bits >> 15) & 0x1u) << 7) | (bits & 0x7Fu));
 }
 
-template <int N>
-__global__ void pack_bf16_kernel_vec2(
+__global__ void pack_bf16_kernel_vec8(
     const uint16_t* __restrict__ in,
-    StridedIndex<N> ix,
+    int64_t storage_offset,
     uint8_t* __restrict__ exp_out,
     uint8_t* __restrict__ sm_out,
     int64_t numel) {
-  const int64_t idx = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 2;
+  constexpr int64_t kWidth = split_merge::kBf16VectorWidth;
+  const int64_t pack_idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t idx = pack_idx * kWidth;
   if (idx >= numel) return;
-  const int64_t off0 = ix.offset(idx);
-  const uint16_t bits0 = __ldg(&in[off0]);
-  exp_out[idx] = static_cast<uint8_t>((bits0 >> 7) & 0xFFu);
-  sm_out[idx] = static_cast<uint8_t>((((bits0 >> 15) & 0x1u) << 7) | (bits0 & 0x7Fu));
-  if (idx + 1 < numel) {
-    const uint16_t bits1 = __ldg(&in[off0 + 1]);
-    exp_out[idx + 1] = static_cast<uint8_t>((bits1 >> 7) & 0xFFu);
-    sm_out[idx + 1] = static_cast<uint8_t>((((bits1 >> 15) & 0x1u) << 7) | (bits1 & 0x7Fu));
+
+  if (idx <= numel - kWidth) {
+    const auto input = split_merge::load_u128_aligned(
+        in + storage_offset + idx);
+    const auto result = split_merge::split_bf16_pack8(input);
+    split_merge::store_u64_aligned(exp_out + idx, result.exp);
+    split_merge::store_u64_aligned(sm_out + idx, result.sm);
+    return;
+  }
+
+#pragma unroll
+  for (int64_t lane = 0; lane < kWidth; ++lane) {
+    const int64_t tail_idx = idx + lane;
+    if (tail_idx < numel) {
+      const uint16_t bits = __ldg(&in[storage_offset + tail_idx]);
+      exp_out[tail_idx] = static_cast<uint8_t>((bits >> 7) & 0xFFu);
+      sm_out[tail_idx] = static_cast<uint8_t>(
+          (((bits >> 15) & 0x1u) << 7) | (bits & 0x7Fu));
+    }
   }
 }
 
@@ -167,27 +181,38 @@ __global__ void unpack_bf16_kernel(
   out[ix.offset(idx)] = static_cast<uint16_t>((sign << 15) | (exp << 7) | mant);
 }
 
-template <int N>
-__global__ void unpack_bf16_kernel_vec2(
+__global__ void unpack_bf16_kernel_vec8(
     const uint8_t* __restrict__ exp_in,
     const uint8_t* __restrict__ sm_in,
-    StridedIndex<N> ix,
+    int64_t storage_offset,
     uint16_t* __restrict__ out,
     int64_t numel) {
-  const int64_t idx = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 2;
+  constexpr int64_t kWidth = split_merge::kBf16VectorWidth;
+  const int64_t pack_idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t idx = pack_idx * kWidth;
   if (idx >= numel) return;
-  const uint8_t sm0 = __ldg(&sm_in[idx]);
-  const uint16_t sign0 = static_cast<uint16_t>((sm0 >> 7) & 0x1u);
-  const uint16_t mant0 = static_cast<uint16_t>(sm0 & 0x7Fu);
-  const uint16_t exp0 = static_cast<uint16_t>(__ldg(&exp_in[idx]));
-  const int64_t off0 = ix.offset(idx);
-  out[off0] = static_cast<uint16_t>((sign0 << 15) | (exp0 << 7) | mant0);
-  if (idx + 1 < numel) {
-    const uint8_t sm1 = __ldg(&sm_in[idx + 1]);
-    const uint16_t sign1 = static_cast<uint16_t>((sm1 >> 7) & 0x1u);
-    const uint16_t mant1 = static_cast<uint16_t>(sm1 & 0x7Fu);
-    const uint16_t exp1 = static_cast<uint16_t>(__ldg(&exp_in[idx + 1]));
-    out[off0 + 1] = static_cast<uint16_t>((sign1 << 15) | (exp1 << 7) | mant1);
+
+  if (idx <= numel - kWidth) {
+    const auto exp = split_merge::load_u64_aligned(exp_in + idx);
+    const auto sm = split_merge::load_u64_aligned(sm_in + idx);
+    split_merge::store_u128_aligned(
+        out + storage_offset + idx,
+        split_merge::merge_bf16_pack8(exp, sm));
+    return;
+  }
+
+#pragma unroll
+  for (int64_t lane = 0; lane < kWidth; ++lane) {
+    const int64_t tail_idx = idx + lane;
+    if (tail_idx < numel) {
+      const uint8_t sm = __ldg(&sm_in[tail_idx]);
+      const uint16_t sign = static_cast<uint16_t>((sm >> 7) & 0x1u);
+      const uint16_t mant = static_cast<uint16_t>(sm & 0x7Fu);
+      const uint16_t exp = static_cast<uint16_t>(__ldg(&exp_in[tail_idx]));
+      out[storage_offset + tail_idx] =
+          static_cast<uint16_t>((sign << 15) | (exp << 7) | mant);
+    }
   }
 }
 
@@ -203,6 +228,41 @@ __global__ void pack_fp16_kernel(
   const uint16_t bits = __ldg(&in[ix.offset(idx)]);
   exp_out[idx] = static_cast<uint8_t>((bits >> 10) & 0x1Fu);
   store_u16_le(&sm_out[idx * 2], static_cast<uint16_t>((((bits >> 15) & 0x1u) << 10) | (bits & 0x03FFu)));
+}
+
+__global__ void pack_fp16_kernel_vec8(
+    const uint16_t* __restrict__ in,
+    int64_t storage_offset,
+    uint8_t* __restrict__ exp_out,
+    uint8_t* __restrict__ sm_out,
+    int64_t numel) {
+  constexpr int64_t kWidth = split_merge::kFp16VectorWidth;
+  const int64_t pack_idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t idx = pack_idx * kWidth;
+  if (idx >= numel) return;
+
+  if (idx <= numel - kWidth) {
+    const auto input = split_merge::load_u128_aligned(
+        in + storage_offset + idx);
+    const auto result = split_merge::split_fp16_pack8(input);
+    split_merge::store_u64_aligned(exp_out + idx, result.exp);
+    split_merge::store_u128_aligned(sm_out + idx * 2, result.sm);
+    return;
+  }
+
+#pragma unroll
+  for (int64_t lane = 0; lane < kWidth; ++lane) {
+    const int64_t tail_idx = idx + lane;
+    if (tail_idx < numel) {
+      const uint16_t bits = __ldg(&in[storage_offset + tail_idx]);
+      exp_out[tail_idx] = static_cast<uint8_t>((bits >> 10) & 0x1Fu);
+      store_u16_le(
+          &sm_out[tail_idx * 2],
+          static_cast<uint16_t>(
+              (((bits >> 15) & 0x1u) << 10) | (bits & 0x03FFu)));
+    }
+  }
 }
 
 template <int N>
@@ -221,6 +281,42 @@ __global__ void unpack_fp16_kernel(
   out[ix.offset(idx)] = static_cast<uint16_t>((sign << 15) | (exp << 10) | mant);
 }
 
+__global__ void unpack_fp16_kernel_vec8(
+    const uint8_t* __restrict__ exp_in,
+    const uint8_t* __restrict__ sm_in,
+    int64_t storage_offset,
+    uint16_t* __restrict__ out,
+    int64_t numel) {
+  constexpr int64_t kWidth = split_merge::kFp16VectorWidth;
+  const int64_t pack_idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t idx = pack_idx * kWidth;
+  if (idx >= numel) return;
+
+  if (idx <= numel - kWidth) {
+    const auto exp = split_merge::load_u64_aligned(exp_in + idx);
+    const auto sm = split_merge::load_u128_aligned(sm_in + idx * 2);
+    split_merge::store_u128_aligned(
+        out + storage_offset + idx,
+        split_merge::merge_fp16_pack8(exp, sm));
+    return;
+  }
+
+#pragma unroll
+  for (int64_t lane = 0; lane < kWidth; ++lane) {
+    const int64_t tail_idx = idx + lane;
+    if (tail_idx < numel) {
+      const uint16_t sm = load_u16_le(&sm_in[tail_idx * 2]);
+      const uint16_t sign = static_cast<uint16_t>((sm >> 10) & 0x1u);
+      const uint16_t mant = static_cast<uint16_t>(sm & 0x03FFu);
+      const uint16_t exp =
+          static_cast<uint16_t>(__ldg(&exp_in[tail_idx]) & 0x1Fu);
+      out[storage_offset + tail_idx] =
+          static_cast<uint16_t>((sign << 15) | (exp << 10) | mant);
+    }
+  }
+}
+
 template <int N>
 __global__ void pack_fp32_kernel(
     const float* __restrict__ in,
@@ -236,6 +332,49 @@ __global__ void pack_fp32_kernel(
   sm_out[idx * 3 + 0] = static_cast<uint8_t>(sm24 & 0xFFu);
   sm_out[idx * 3 + 1] = static_cast<uint8_t>((sm24 >> 8) & 0xFFu);
   sm_out[idx * 3 + 2] = static_cast<uint8_t>((sm24 >> 16) & 0xFFu);
+}
+
+__global__ void pack_fp32_kernel_vec4(
+    const float* __restrict__ in,
+    int64_t storage_offset,
+    uint8_t* __restrict__ exp_out,
+    uint8_t* __restrict__ sm_out,
+    int64_t numel) {
+  constexpr int64_t kWidth = split_merge::kFp32VectorWidth;
+  const int64_t pack_idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t idx = pack_idx * kWidth;
+  if (idx >= numel) return;
+
+  if (idx <= numel - kWidth) {
+    const auto input = split_merge::load_u128_aligned(
+        in + storage_offset + idx);
+    const auto result = split_merge::split_fp32_pack4(input);
+    reinterpret_cast<uint32_t*>(exp_out)[pack_idx] = result.exp;
+    auto* sm_words = reinterpret_cast<uint32_t*>(sm_out + idx * 3);
+    sm_words[0] = result.sm0;
+    sm_words[1] = result.sm1;
+    sm_words[2] = result.sm2;
+    return;
+  }
+
+#pragma unroll
+  for (int64_t lane = 0; lane < kWidth; ++lane) {
+    const int64_t tail_idx = idx + lane;
+    if (tail_idx < numel) {
+      const uint32_t bits = __ldg(
+          reinterpret_cast<const uint32_t*>(
+              &in[storage_offset + tail_idx]));
+      exp_out[tail_idx] = static_cast<uint8_t>((bits >> 23) & 0xFFu);
+      const uint32_t sm24 =
+          (((bits >> 31) & 0x1u) << 23) | (bits & 0x7FFFFFu);
+      sm_out[tail_idx * 3 + 0] = static_cast<uint8_t>(sm24 & 0xFFu);
+      sm_out[tail_idx * 3 + 1] =
+          static_cast<uint8_t>((sm24 >> 8) & 0xFFu);
+      sm_out[tail_idx * 3 + 2] =
+          static_cast<uint8_t>((sm24 >> 16) & 0xFFu);
+    }
+  }
 }
 
 template <int N>
@@ -257,6 +396,47 @@ __global__ void unpack_fp32_kernel(
   reinterpret_cast<uint32_t*>(out)[ix.offset(idx)] = bits;
 }
 
+__global__ void unpack_fp32_kernel_vec4(
+    const uint8_t* __restrict__ exp_in,
+    const uint8_t* __restrict__ sm_in,
+    int64_t storage_offset,
+    float* __restrict__ out,
+    int64_t numel) {
+  constexpr int64_t kWidth = split_merge::kFp32VectorWidth;
+  const int64_t pack_idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t idx = pack_idx * kWidth;
+  if (idx >= numel) return;
+
+  if (idx <= numel - kWidth) {
+    const uint32_t exp = reinterpret_cast<const uint32_t*>(exp_in)[pack_idx];
+    const auto* sm_words =
+        reinterpret_cast<const uint32_t*>(sm_in + idx * 3);
+    split_merge::store_u128_aligned(
+        out + storage_offset + idx,
+        split_merge::merge_fp32_pack4(
+            exp, sm_words[0], sm_words[1], sm_words[2]));
+    return;
+  }
+
+#pragma unroll
+  for (int64_t lane = 0; lane < kWidth; ++lane) {
+    const int64_t tail_idx = idx + lane;
+    if (tail_idx < numel) {
+      const uint32_t sm24 =
+          static_cast<uint32_t>(__ldg(&sm_in[tail_idx * 3 + 0])) |
+          (static_cast<uint32_t>(__ldg(&sm_in[tail_idx * 3 + 1])) << 8) |
+          (static_cast<uint32_t>(__ldg(&sm_in[tail_idx * 3 + 2])) << 16);
+      const uint32_t sign = (sm24 >> 23) & 0x1u;
+      const uint32_t mant = sm24 & 0x7FFFFFu;
+      const uint32_t exp =
+          static_cast<uint32_t>(__ldg(&exp_in[tail_idx]));
+      const uint32_t bits = (sign << 31) | (exp << 23) | mant;
+      reinterpret_cast<uint32_t*>(out)[storage_offset + tail_idx] = bits;
+    }
+  }
+}
+
 template <int N>
 void split_dispatch(
     const void* d_input,
@@ -268,25 +448,67 @@ void split_dispatch(
   const auto ix = make_indexer<N>(layout);
   const int64_t numel = static_cast<int64_t>(layout.numel());
   const dim3 grid = make_1d_grid(numel, 1);
-  const dim3 grid2 = make_1d_grid(numel, 2);
 
   switch (precision) {
     case TensorPrecision::BF16:
-      if (layout.is_contiguous && numel >= 2) {
-        pack_bf16_kernel_vec2<N><<<grid2, kBlockSize, 0, stream>>>(
-            static_cast<const uint16_t*>(d_input), ix, d_exp, d_sm, numel);
+      if (layout.is_contiguous &&
+          numel >= split_merge::kBf16VectorWidth &&
+          split_merge::can_vectorize_bf16_split(
+              static_cast<const uint16_t*>(d_input) + layout.storage_offset,
+              d_exp,
+              d_sm)) {
+        const dim3 vector_grid =
+            make_1d_grid(numel, split_merge::kBf16VectorWidth);
+        pack_bf16_kernel_vec8<<<vector_grid, kBlockSize, 0, stream>>>(
+            static_cast<const uint16_t*>(d_input),
+            layout.storage_offset,
+            d_exp,
+            d_sm,
+            numel);
       } else {
         pack_bf16_kernel<N><<<grid, kBlockSize, 0, stream>>>(
             static_cast<const uint16_t*>(d_input), ix, d_exp, d_sm, numel);
       }
       break;
     case TensorPrecision::FP16:
-      pack_fp16_kernel<N><<<grid, kBlockSize, 0, stream>>>(
-          static_cast<const uint16_t*>(d_input), ix, d_exp, d_sm, numel);
+      if (layout.is_contiguous &&
+          numel >= split_merge::kFp16VectorWidth &&
+          split_merge::can_vectorize_fp16_split(
+              static_cast<const uint16_t*>(d_input) + layout.storage_offset,
+              d_exp,
+              d_sm)) {
+        const dim3 vector_grid =
+            make_1d_grid(numel, split_merge::kFp16VectorWidth);
+        pack_fp16_kernel_vec8<<<vector_grid, kBlockSize, 0, stream>>>(
+            static_cast<const uint16_t*>(d_input),
+            layout.storage_offset,
+            d_exp,
+            d_sm,
+            numel);
+      } else {
+        pack_fp16_kernel<N><<<grid, kBlockSize, 0, stream>>>(
+            static_cast<const uint16_t*>(d_input), ix, d_exp, d_sm, numel);
+      }
       break;
     case TensorPrecision::FP32:
-      pack_fp32_kernel<N><<<grid, kBlockSize, 0, stream>>>(
-          static_cast<const float*>(d_input), ix, d_exp, d_sm, numel);
+      if (layout.is_contiguous &&
+          numel >= split_merge::kFp32VectorWidth &&
+          split_merge::can_vectorize_fp32_split(
+              static_cast<const float*>(d_input) + layout.storage_offset,
+              d_exp,
+              d_sm)) {
+        const dim3 vector_grid =
+            make_1d_grid(numel, split_merge::kFp32VectorWidth);
+        pack_fp32_kernel_vec4<<<vector_grid, kBlockSize, 0, stream>>>(
+            static_cast<const float*>(d_input),
+            layout.storage_offset,
+            d_exp,
+            d_sm,
+            numel);
+      } else {
+        pack_fp32_kernel<N><<<grid, kBlockSize, 0, stream>>>(
+            static_cast<const float*>(d_input), ix, d_exp, d_sm, numel);
+      }
       break;
   }
 }
@@ -302,25 +524,67 @@ void merge_dispatch(
   const auto ix = make_indexer<N>(layout);
   const int64_t numel = static_cast<int64_t>(layout.numel());
   const dim3 grid = make_1d_grid(numel, 1);
-  const dim3 grid2 = make_1d_grid(numel, 2);
 
   switch (precision) {
     case TensorPrecision::BF16:
-      if (layout.is_contiguous && numel >= 2) {
-        unpack_bf16_kernel_vec2<N><<<grid2, kBlockSize, 0, stream>>>(
-            d_exp, d_sm, ix, static_cast<uint16_t*>(d_output), numel);
+      if (layout.is_contiguous &&
+          numel >= split_merge::kBf16VectorWidth &&
+          split_merge::can_vectorize_bf16_merge(
+              d_exp,
+              d_sm,
+              static_cast<uint16_t*>(d_output) + layout.storage_offset)) {
+        const dim3 vector_grid =
+            make_1d_grid(numel, split_merge::kBf16VectorWidth);
+        unpack_bf16_kernel_vec8<<<vector_grid, kBlockSize, 0, stream>>>(
+            d_exp,
+            d_sm,
+            layout.storage_offset,
+            static_cast<uint16_t*>(d_output),
+            numel);
       } else {
         unpack_bf16_kernel<N><<<grid, kBlockSize, 0, stream>>>(
             d_exp, d_sm, ix, static_cast<uint16_t*>(d_output), numel);
       }
       break;
     case TensorPrecision::FP16:
-      unpack_fp16_kernel<N><<<grid, kBlockSize, 0, stream>>>(
-          d_exp, d_sm, ix, static_cast<uint16_t*>(d_output), numel);
+      if (layout.is_contiguous &&
+          numel >= split_merge::kFp16VectorWidth &&
+          split_merge::can_vectorize_fp16_merge(
+              d_exp,
+              d_sm,
+              static_cast<uint16_t*>(d_output) + layout.storage_offset)) {
+        const dim3 vector_grid =
+            make_1d_grid(numel, split_merge::kFp16VectorWidth);
+        unpack_fp16_kernel_vec8<<<vector_grid, kBlockSize, 0, stream>>>(
+            d_exp,
+            d_sm,
+            layout.storage_offset,
+            static_cast<uint16_t*>(d_output),
+            numel);
+      } else {
+        unpack_fp16_kernel<N><<<grid, kBlockSize, 0, stream>>>(
+            d_exp, d_sm, ix, static_cast<uint16_t*>(d_output), numel);
+      }
       break;
     case TensorPrecision::FP32:
-      unpack_fp32_kernel<N><<<grid, kBlockSize, 0, stream>>>(
-          d_exp, d_sm, ix, static_cast<float*>(d_output), numel);
+      if (layout.is_contiguous &&
+          numel >= split_merge::kFp32VectorWidth &&
+          split_merge::can_vectorize_fp32_merge(
+              d_exp,
+              d_sm,
+              static_cast<float*>(d_output) + layout.storage_offset)) {
+        const dim3 vector_grid =
+            make_1d_grid(numel, split_merge::kFp32VectorWidth);
+        unpack_fp32_kernel_vec4<<<vector_grid, kBlockSize, 0, stream>>>(
+            d_exp,
+            d_sm,
+            layout.storage_offset,
+            static_cast<float*>(d_output),
+            numel);
+      } else {
+        unpack_fp32_kernel<N><<<grid, kBlockSize, 0, stream>>>(
+            d_exp, d_sm, ix, static_cast<float*>(d_output), numel);
+      }
       break;
   }
 }

@@ -69,6 +69,7 @@ endfunction()
 set(TENSOR_SPLIT_MERGE_CODEC_SOURCES
   src/split_merge/split_merge_codec.cu
   src/split_merge/split_merge_batched.cu
+  src/split_merge/vectorized_io.cuh
 )
 
 add_library(tensor_split_merge_codec STATIC ${TENSOR_SPLIT_MERGE_CODEC_SOURCES})

@@ -1,5 +1,6 @@
 #include "tensor_split_merge_codec.h"
 #include "common/common_internal.h"
+#include "split_merge/vectorized_io.cuh"
 
 #include <algorithm>
 #include <cctype>
@@ -45,7 +46,12 @@ struct AsyncDeviceAllocationGuard {
 
 constexpr int kBlockSize = 256;
 constexpr int64_t kScalarTileElements = kBlockSize * 4;
-constexpr int64_t kBf16VectorTileElements = kBlockSize * 8;
+constexpr int64_t kBf16VectorTileElements =
+    kBlockSize * kBf16VectorWidth;
+constexpr int64_t kFp16VectorTileElements =
+    kBlockSize * kFp16VectorWidth;
+constexpr int64_t kFp32VectorTileElements =
+    kBlockSize * kFp32VectorWidth;
 
 __device__ __forceinline__ void store_u16_le(uint8_t* dst, uint16_t v) {
   dst[0] = static_cast<uint8_t>(v & 0xFFu);
@@ -171,7 +177,7 @@ __global__ void split_batched_bf16_tiled_kernel(
   }
 }
 
-__global__ void split_batched_bf16_contig_vec2_tiled_kernel(
+__global__ void split_batched_bf16_contig_pack8_tiled_kernel(
     const DeviceSplitTensorDescriptor* descs,
     const DeviceTileDescriptor* tiles,
     std::size_t tile_count) {
@@ -180,20 +186,103 @@ __global__ void split_batched_bf16_contig_vec2_tiled_kernel(
   const auto tile = tiles[tile_idx];
   const auto d = descs[tile.tensor_index];
   const auto* in = static_cast<const uint16_t*>(d.input);
-  for (int64_t local = static_cast<int64_t>(threadIdx.x) * 2;
-       local < tile.count;
-       local += static_cast<int64_t>(blockDim.x) * 2) {
-    const int64_t idx0 = tile.start + local;
-    const int64_t off0 = d.storage_offset + idx0;
-    const uint16_t bits0 = __ldg(&in[off0]);
-    d.exp[idx0] = static_cast<uint8_t>((bits0 >> 7) & 0xFFu);
-    d.sm[idx0] = static_cast<uint8_t>((((bits0 >> 15) & 0x1u) << 7) | (bits0 & 0x7Fu));
-    if (local + 1 < tile.count) {
-      const int64_t idx1 = idx0 + 1;
-      const uint16_t bits1 = __ldg(&in[off0 + 1]);
-      d.exp[idx1] = static_cast<uint8_t>((bits1 >> 7) & 0xFFu);
-      d.sm[idx1] = static_cast<uint8_t>((((bits1 >> 15) & 0x1u) << 7) | (bits1 & 0x7Fu));
-    }
+  const int64_t pack_count = tile.count / kBf16VectorWidth;
+  const int64_t pack_idx = static_cast<int64_t>(threadIdx.x);
+  if (pack_idx < pack_count) {
+    const int64_t idx =
+        tile.start + pack_idx * static_cast<int64_t>(kBf16VectorWidth);
+    const uint4 input = load_u128_aligned(
+        in + d.storage_offset + idx);
+    const Bf16SplitPack8 split = split_bf16_pack8(input);
+    store_u64_aligned(d.exp + idx, split.exp);
+    store_u64_aligned(d.sm + idx, split.sm);
+  }
+
+  const int64_t tail_local =
+      pack_count * static_cast<int64_t>(kBf16VectorWidth) +
+      static_cast<int64_t>(threadIdx.x);
+  if (tail_local < tile.count) {
+    const int64_t idx = tile.start + tail_local;
+    const uint16_t bits = __ldg(&in[d.storage_offset + idx]);
+    d.exp[idx] = static_cast<uint8_t>((bits >> 7) & 0xFFu);
+    d.sm[idx] = static_cast<uint8_t>(
+        (((bits >> 15) & 0x1u) << 7) | (bits & 0x7Fu));
+  }
+}
+
+__global__ void split_batched_fp16_contig_pack8_tiled_kernel(
+    const DeviceSplitTensorDescriptor* descs,
+    const DeviceTileDescriptor* tiles,
+    std::size_t tile_count) {
+  const std::size_t tile_idx = static_cast<std::size_t>(blockIdx.x);
+  if (tile_idx >= tile_count) return;
+  const auto tile = tiles[tile_idx];
+  const auto d = descs[tile.tensor_index];
+  const auto* in = static_cast<const uint16_t*>(d.input);
+  const int64_t pack_count = tile.count / kFp16VectorWidth;
+  const int64_t pack_idx = static_cast<int64_t>(threadIdx.x);
+  if (pack_idx < pack_count) {
+    const int64_t idx =
+        tile.start + pack_idx * static_cast<int64_t>(kFp16VectorWidth);
+    const uint4 input = load_u128_aligned(
+        in + d.storage_offset + idx);
+    const Fp16SplitPack8 split = split_fp16_pack8(input);
+    store_u64_aligned(d.exp + idx, split.exp);
+    store_u128_aligned(d.sm + idx * 2, split.sm);
+  }
+
+  const int64_t tail_local =
+      pack_count * static_cast<int64_t>(kFp16VectorWidth) +
+      static_cast<int64_t>(threadIdx.x);
+  if (tail_local < tile.count) {
+    const int64_t idx = tile.start + tail_local;
+    const uint16_t bits = __ldg(&in[d.storage_offset + idx]);
+    d.exp[idx] = static_cast<uint8_t>((bits >> 10) & 0x1Fu);
+    store_u16_le(
+        &d.sm[idx * 2],
+        static_cast<uint16_t>(
+            (((bits >> 15) & 0x1u) << 10) | (bits & 0x03FFu)));
+  }
+}
+
+__global__ void split_batched_fp32_contig_pack4_tiled_kernel(
+    const DeviceSplitTensorDescriptor* descs,
+    const DeviceTileDescriptor* tiles,
+    std::size_t tile_count) {
+  const std::size_t tile_idx = static_cast<std::size_t>(blockIdx.x);
+  if (tile_idx >= tile_count) return;
+  const auto tile = tiles[tile_idx];
+  const auto d = descs[tile.tensor_index];
+  const auto* in = static_cast<const float*>(d.input);
+  const int64_t pack_count = tile.count / kFp32VectorWidth;
+  const int64_t pack_idx = static_cast<int64_t>(threadIdx.x);
+  if (pack_idx < pack_count) {
+    const int64_t idx =
+        tile.start + pack_idx * static_cast<int64_t>(kFp32VectorWidth);
+    const uint4 input = load_u128_aligned(
+        in + d.storage_offset + idx);
+    const Fp32SplitPack4 split = split_fp32_pack4(input);
+    *reinterpret_cast<std::uint32_t*>(d.exp + idx) = split.exp;
+    auto* sm_words =
+        reinterpret_cast<std::uint32_t*>(d.sm + idx * 3);
+    sm_words[0] = split.sm0;
+    sm_words[1] = split.sm1;
+    sm_words[2] = split.sm2;
+  }
+
+  const int64_t tail_local =
+      pack_count * static_cast<int64_t>(kFp32VectorWidth) +
+      static_cast<int64_t>(threadIdx.x);
+  if (tail_local < tile.count) {
+    const int64_t idx = tile.start + tail_local;
+    const uint32_t bits = __ldg(
+        reinterpret_cast<const uint32_t*>(&in[d.storage_offset + idx]));
+    d.exp[idx] = static_cast<uint8_t>((bits >> 23) & 0xFFu);
+    const uint32_t sm24 =
+        (((bits >> 31) & 0x1u) << 23) | (bits & 0x7FFFFFu);
+    d.sm[idx * 3 + 0] = static_cast<uint8_t>(sm24 & 0xFFu);
+    d.sm[idx * 3 + 1] = static_cast<uint8_t>((sm24 >> 8) & 0xFFu);
+    d.sm[idx * 3 + 2] = static_cast<uint8_t>((sm24 >> 16) & 0xFFu);
   }
 }
 
@@ -263,7 +352,7 @@ __global__ void merge_batched_bf16_tiled_kernel(
   }
 }
 
-__global__ void merge_batched_bf16_contig_vec2_tiled_kernel(
+__global__ void merge_batched_bf16_contig_pack8_tiled_kernel(
     const DeviceMergeTensorDescriptor* descs,
     const DeviceTileDescriptor* tiles,
     std::size_t tile_count) {
@@ -272,24 +361,103 @@ __global__ void merge_batched_bf16_contig_vec2_tiled_kernel(
   const auto tile = tiles[tile_idx];
   const auto d = descs[tile.tensor_index];
   auto* out = static_cast<uint16_t*>(d.output);
-  for (int64_t local = static_cast<int64_t>(threadIdx.x) * 2;
-       local < tile.count;
-       local += static_cast<int64_t>(blockDim.x) * 2) {
-    const int64_t idx0 = tile.start + local;
-    const int64_t off0 = d.storage_offset + idx0;
-    const uint8_t sm0 = __ldg(&d.sm[idx0]);
-    const uint16_t sign0 = static_cast<uint16_t>((sm0 >> 7) & 0x1u);
-    const uint16_t mant0 = static_cast<uint16_t>(sm0 & 0x7Fu);
-    const uint16_t exp0 = static_cast<uint16_t>(__ldg(&d.exp[idx0]));
-    out[off0] = static_cast<uint16_t>((sign0 << 15) | (exp0 << 7) | mant0);
-    if (local + 1 < tile.count) {
-      const int64_t idx1 = idx0 + 1;
-      const uint8_t sm1 = __ldg(&d.sm[idx1]);
-      const uint16_t sign1 = static_cast<uint16_t>((sm1 >> 7) & 0x1u);
-      const uint16_t mant1 = static_cast<uint16_t>(sm1 & 0x7Fu);
-      const uint16_t exp1 = static_cast<uint16_t>(__ldg(&d.exp[idx1]));
-      out[off0 + 1] = static_cast<uint16_t>((sign1 << 15) | (exp1 << 7) | mant1);
-    }
+  const int64_t pack_count = tile.count / kBf16VectorWidth;
+  const int64_t pack_idx = static_cast<int64_t>(threadIdx.x);
+  if (pack_idx < pack_count) {
+    const int64_t idx =
+        tile.start + pack_idx * static_cast<int64_t>(kBf16VectorWidth);
+    const uint2 exp = load_u64_aligned(d.exp + idx);
+    const uint2 sm = load_u64_aligned(d.sm + idx);
+    const uint4 output = merge_bf16_pack8(exp, sm);
+    store_u128_aligned(out + d.storage_offset + idx, output);
+  }
+
+  const int64_t tail_local =
+      pack_count * static_cast<int64_t>(kBf16VectorWidth) +
+      static_cast<int64_t>(threadIdx.x);
+  if (tail_local < tile.count) {
+    const int64_t idx = tile.start + tail_local;
+    const uint8_t sm = __ldg(&d.sm[idx]);
+    const uint16_t sign = static_cast<uint16_t>((sm >> 7) & 0x1u);
+    const uint16_t mant = static_cast<uint16_t>(sm & 0x7Fu);
+    const uint16_t exp = static_cast<uint16_t>(__ldg(&d.exp[idx]));
+    out[d.storage_offset + idx] =
+        static_cast<uint16_t>((sign << 15) | (exp << 7) | mant);
+  }
+}
+
+__global__ void merge_batched_fp16_contig_pack8_tiled_kernel(
+    const DeviceMergeTensorDescriptor* descs,
+    const DeviceTileDescriptor* tiles,
+    std::size_t tile_count) {
+  const std::size_t tile_idx = static_cast<std::size_t>(blockIdx.x);
+  if (tile_idx >= tile_count) return;
+  const auto tile = tiles[tile_idx];
+  const auto d = descs[tile.tensor_index];
+  auto* out = static_cast<uint16_t*>(d.output);
+  const int64_t pack_count = tile.count / kFp16VectorWidth;
+  const int64_t pack_idx = static_cast<int64_t>(threadIdx.x);
+  if (pack_idx < pack_count) {
+    const int64_t idx =
+        tile.start + pack_idx * static_cast<int64_t>(kFp16VectorWidth);
+    const uint2 exp = load_u64_aligned(d.exp + idx);
+    const uint4 sm = load_u128_aligned(d.sm + idx * 2);
+    const uint4 output = merge_fp16_pack8(exp, sm);
+    store_u128_aligned(out + d.storage_offset + idx, output);
+  }
+
+  const int64_t tail_local =
+      pack_count * static_cast<int64_t>(kFp16VectorWidth) +
+      static_cast<int64_t>(threadIdx.x);
+  if (tail_local < tile.count) {
+    const int64_t idx = tile.start + tail_local;
+    const uint16_t sm = load_u16_le(&d.sm[idx * 2]);
+    const uint16_t sign = static_cast<uint16_t>((sm >> 10) & 0x1u);
+    const uint16_t mant = static_cast<uint16_t>(sm & 0x03FFu);
+    const uint16_t exp =
+        static_cast<uint16_t>(__ldg(&d.exp[idx]) & 0x1Fu);
+    out[d.storage_offset + idx] =
+        static_cast<uint16_t>((sign << 15) | (exp << 10) | mant);
+  }
+}
+
+__global__ void merge_batched_fp32_contig_pack4_tiled_kernel(
+    const DeviceMergeTensorDescriptor* descs,
+    const DeviceTileDescriptor* tiles,
+    std::size_t tile_count) {
+  const std::size_t tile_idx = static_cast<std::size_t>(blockIdx.x);
+  if (tile_idx >= tile_count) return;
+  const auto tile = tiles[tile_idx];
+  const auto d = descs[tile.tensor_index];
+  auto* out = static_cast<float*>(d.output);
+  const int64_t pack_count = tile.count / kFp32VectorWidth;
+  const int64_t pack_idx = static_cast<int64_t>(threadIdx.x);
+  if (pack_idx < pack_count) {
+    const int64_t idx =
+        tile.start + pack_idx * static_cast<int64_t>(kFp32VectorWidth);
+    const std::uint32_t exp =
+        *reinterpret_cast<const std::uint32_t*>(d.exp + idx);
+    const auto* sm_words =
+        reinterpret_cast<const std::uint32_t*>(d.sm + idx * 3);
+    const uint4 output =
+        merge_fp32_pack4(exp, sm_words[0], sm_words[1], sm_words[2]);
+    store_u128_aligned(out + d.storage_offset + idx, output);
+  }
+
+  const int64_t tail_local =
+      pack_count * static_cast<int64_t>(kFp32VectorWidth) +
+      static_cast<int64_t>(threadIdx.x);
+  if (tail_local < tile.count) {
+    const int64_t idx = tile.start + tail_local;
+    const uint32_t sm24 =
+        static_cast<uint32_t>(__ldg(&d.sm[idx * 3 + 0])) |
+        (static_cast<uint32_t>(__ldg(&d.sm[idx * 3 + 1])) << 8) |
+        (static_cast<uint32_t>(__ldg(&d.sm[idx * 3 + 2])) << 16);
+    const uint32_t sign = (sm24 >> 23) & 0x1u;
+    const uint32_t mant = sm24 & 0x7FFFFFu;
+    const uint32_t exp = static_cast<uint32_t>(__ldg(&d.exp[idx]));
+    const uint32_t bits = (sign << 31) | (exp << 23) | mant;
+    reinterpret_cast<uint32_t*>(out)[d.storage_offset + idx] = bits;
   }
 }
 
@@ -327,11 +495,14 @@ std::size_t max_desc_bytes(
     const TiledHostGroup<DescT>& a,
     const TiledHostGroup<DescT>& b,
     const TiledHostGroup<DescT>& c,
-    const TiledHostGroup<DescT>& d) {
+    const TiledHostGroup<DescT>& d,
+    const TiledHostGroup<DescT>& e,
+    const TiledHostGroup<DescT>& f) {
   return common::checked_mul(
       std::max(
-          std::max(a.descs.size(), b.descs.size()),
-          std::max(c.descs.size(), d.descs.size())),
+          std::max(std::max(a.descs.size(), b.descs.size()),
+                   std::max(c.descs.size(), d.descs.size())),
+          std::max(e.descs.size(), f.descs.size())),
       sizeof(DescT),
       "batched split/merge descriptor bytes");
 }
@@ -341,11 +512,14 @@ std::size_t max_tile_bytes(
     const TiledHostGroup<DescT>& a,
     const TiledHostGroup<DescT>& b,
     const TiledHostGroup<DescT>& c,
-    const TiledHostGroup<DescT>& d) {
+    const TiledHostGroup<DescT>& d,
+    const TiledHostGroup<DescT>& e,
+    const TiledHostGroup<DescT>& f) {
   return common::checked_mul(
       std::max(
-          std::max(a.tiles.size(), b.tiles.size()),
-          std::max(c.tiles.size(), d.tiles.size())),
+          std::max(std::max(a.tiles.size(), b.tiles.size()),
+                   std::max(c.tiles.size(), d.tiles.size())),
+          std::max(e.tiles.size(), f.tiles.size())),
       sizeof(DeviceTileDescriptor),
       "batched split/merge tile bytes");
 }
@@ -418,6 +592,7 @@ void launch_split_fp32(
     cudaStream_t s) {
   split_batched_fp32_tiled_kernel<<<g, kBlockSize, 0, s>>>(d, t, c);
 }
+
 void launch_split_fp16(
     const DeviceSplitTensorDescriptor* d,
     const DeviceTileDescriptor* t,
@@ -426,6 +601,7 @@ void launch_split_fp16(
     cudaStream_t s) {
   split_batched_fp16_tiled_kernel<<<g, kBlockSize, 0, s>>>(d, t, c);
 }
+
 void launch_split_bf16(
     const DeviceSplitTensorDescriptor* d,
     const DeviceTileDescriptor* t,
@@ -434,14 +610,37 @@ void launch_split_bf16(
     cudaStream_t s) {
   split_batched_bf16_tiled_kernel<<<g, kBlockSize, 0, s>>>(d, t, c);
 }
-void launch_split_bf16_contig_vec2(
+
+void launch_split_fp32_contig_pack4(
     const DeviceSplitTensorDescriptor* d,
     const DeviceTileDescriptor* t,
     std::size_t c,
     dim3 g,
     cudaStream_t s) {
-  split_batched_bf16_contig_vec2_tiled_kernel<<<g, kBlockSize, 0, s>>>(d, t, c);
+  split_batched_fp32_contig_pack4_tiled_kernel
+      <<<g, kBlockSize, 0, s>>>(d, t, c);
 }
+
+void launch_split_fp16_contig_pack8(
+    const DeviceSplitTensorDescriptor* d,
+    const DeviceTileDescriptor* t,
+    std::size_t c,
+    dim3 g,
+    cudaStream_t s) {
+  split_batched_fp16_contig_pack8_tiled_kernel
+      <<<g, kBlockSize, 0, s>>>(d, t, c);
+}
+
+void launch_split_bf16_contig_pack8(
+    const DeviceSplitTensorDescriptor* d,
+    const DeviceTileDescriptor* t,
+    std::size_t c,
+    dim3 g,
+    cudaStream_t s) {
+  split_batched_bf16_contig_pack8_tiled_kernel
+      <<<g, kBlockSize, 0, s>>>(d, t, c);
+}
+
 void launch_merge_fp32(
     const DeviceMergeTensorDescriptor* d,
     const DeviceTileDescriptor* t,
@@ -450,6 +649,7 @@ void launch_merge_fp32(
     cudaStream_t s) {
   merge_batched_fp32_tiled_kernel<<<g, kBlockSize, 0, s>>>(d, t, c);
 }
+
 void launch_merge_fp16(
     const DeviceMergeTensorDescriptor* d,
     const DeviceTileDescriptor* t,
@@ -458,6 +658,7 @@ void launch_merge_fp16(
     cudaStream_t s) {
   merge_batched_fp16_tiled_kernel<<<g, kBlockSize, 0, s>>>(d, t, c);
 }
+
 void launch_merge_bf16(
     const DeviceMergeTensorDescriptor* d,
     const DeviceTileDescriptor* t,
@@ -466,13 +667,35 @@ void launch_merge_bf16(
     cudaStream_t s) {
   merge_batched_bf16_tiled_kernel<<<g, kBlockSize, 0, s>>>(d, t, c);
 }
-void launch_merge_bf16_contig_vec2(
+
+void launch_merge_fp32_contig_pack4(
     const DeviceMergeTensorDescriptor* d,
     const DeviceTileDescriptor* t,
     std::size_t c,
     dim3 g,
     cudaStream_t s) {
-  merge_batched_bf16_contig_vec2_tiled_kernel<<<g, kBlockSize, 0, s>>>(d, t, c);
+  merge_batched_fp32_contig_pack4_tiled_kernel
+      <<<g, kBlockSize, 0, s>>>(d, t, c);
+}
+
+void launch_merge_fp16_contig_pack8(
+    const DeviceMergeTensorDescriptor* d,
+    const DeviceTileDescriptor* t,
+    std::size_t c,
+    dim3 g,
+    cudaStream_t s) {
+  merge_batched_fp16_contig_pack8_tiled_kernel
+      <<<g, kBlockSize, 0, s>>>(d, t, c);
+}
+
+void launch_merge_bf16_contig_pack8(
+    const DeviceMergeTensorDescriptor* d,
+    const DeviceTileDescriptor* t,
+    std::size_t c,
+    dim3 g,
+    cudaStream_t s) {
+  merge_batched_bf16_contig_pack8_tiled_kernel
+      <<<g, kBlockSize, 0, s>>>(d, t, c);
 }
 
 void split_tensors_cuda_batched_retry_impl(
@@ -535,7 +758,9 @@ void split_tensors_cuda_batched(
   TiledHostGroup<DeviceSplitTensorDescriptor> fp32;
   TiledHostGroup<DeviceSplitTensorDescriptor> fp16;
   TiledHostGroup<DeviceSplitTensorDescriptor> bf16;
-  TiledHostGroup<DeviceSplitTensorDescriptor> bf16_contig;
+  TiledHostGroup<DeviceSplitTensorDescriptor> fp32_contig_pack4;
+  TiledHostGroup<DeviceSplitTensorDescriptor> fp16_contig_pack8;
+  TiledHostGroup<DeviceSplitTensorDescriptor> bf16_contig_pack8;
   for (const auto& t : tensors) {
     const int64_t numel = static_cast<int64_t>(t.layout.numel());
     static_cast<void>(t.layout.required_storage_elems());
@@ -557,14 +782,46 @@ void split_tensors_cuda_batched(
     }
     switch (t.precision) {
       case TensorPrecision::FP32:
-        add_descriptor_to_group(fp32, d, kScalarTileElements);
+        if (d.is_contiguous != 0 &&
+            d.numel >= kFp32VectorWidth &&
+            can_vectorize_fp32_split(
+                static_cast<const float*>(d.input) + d.storage_offset,
+                d.exp,
+                d.sm)) {
+          add_descriptor_to_group(
+              fp32_contig_pack4,
+              d,
+              kFp32VectorTileElements);
+        } else {
+          add_descriptor_to_group(fp32, d, kScalarTileElements);
+        }
         break;
       case TensorPrecision::FP16:
-        add_descriptor_to_group(fp16, d, kScalarTileElements);
+        if (d.is_contiguous != 0 &&
+            d.numel >= kFp16VectorWidth &&
+            can_vectorize_fp16_split(
+                static_cast<const uint16_t*>(d.input) + d.storage_offset,
+                d.exp,
+                d.sm)) {
+          add_descriptor_to_group(
+              fp16_contig_pack8,
+              d,
+              kFp16VectorTileElements);
+        } else {
+          add_descriptor_to_group(fp16, d, kScalarTileElements);
+        }
         break;
       case TensorPrecision::BF16:
-        if (d.is_contiguous != 0) {
-          add_descriptor_to_group(bf16_contig, d, kBf16VectorTileElements);
+        if (d.is_contiguous != 0 &&
+            d.numel >= kBf16VectorWidth &&
+            can_vectorize_bf16_split(
+                static_cast<const uint16_t*>(d.input) + d.storage_offset,
+                d.exp,
+                d.sm)) {
+          add_descriptor_to_group(
+              bf16_contig_pack8,
+              d,
+              kBf16VectorTileElements);
         } else {
           add_descriptor_to_group(bf16, d, kScalarTileElements);
         }
@@ -572,8 +829,20 @@ void split_tensors_cuda_batched(
     }
   }
 
-  const std::size_t desc_bytes = max_desc_bytes(fp32, fp16, bf16, bf16_contig);
-  const std::size_t tile_bytes = max_tile_bytes(fp32, fp16, bf16, bf16_contig);
+  const std::size_t desc_bytes = max_desc_bytes(
+      fp32,
+      fp16,
+      bf16,
+      fp32_contig_pack4,
+      fp16_contig_pack8,
+      bf16_contig_pack8);
+  const std::size_t tile_bytes = max_tile_bytes(
+      fp32,
+      fp16,
+      bf16,
+      fp32_contig_pack4,
+      fp16_contig_pack8,
+      bf16_contig_pack8);
   if (desc_bytes == 0 || tile_bytes == 0) return;
 
   DeviceSplitTensorDescriptor* d_descs = nullptr;
@@ -587,15 +856,38 @@ void split_tensors_cuda_batched(
       "cudaMallocAsync batched split tiles failed");
   AsyncDeviceAllocationGuard tile_guard{d_tiles, stream};
 
-  upload_tiled_group_and_launch(fp32, d_descs, d_tiles, stream, launch_split_fp32);
-  upload_tiled_group_and_launch(fp16, d_descs, d_tiles, stream, launch_split_fp16);
-  upload_tiled_group_and_launch(bf16, d_descs, d_tiles, stream, launch_split_bf16);
   upload_tiled_group_and_launch(
-      bf16_contig, d_descs, d_tiles, stream, launch_split_bf16_contig_vec2);
+      fp32, d_descs, d_tiles, stream, launch_split_fp32);
+  upload_tiled_group_and_launch(
+      fp16, d_descs, d_tiles, stream, launch_split_fp16);
+  upload_tiled_group_and_launch(
+      bf16, d_descs, d_tiles, stream, launch_split_bf16);
+  upload_tiled_group_and_launch(
+      fp32_contig_pack4,
+      d_descs,
+      d_tiles,
+      stream,
+      launch_split_fp32_contig_pack4);
+  upload_tiled_group_and_launch(
+      fp16_contig_pack8,
+      d_descs,
+      d_tiles,
+      stream,
+      launch_split_fp16_contig_pack8);
+  upload_tiled_group_and_launch(
+      bf16_contig_pack8,
+      d_descs,
+      d_tiles,
+      stream,
+      launch_split_bf16_contig_pack8);
 
-  check_cuda(cudaFreeAsync(d_tiles, stream), "cudaFreeAsync batched split tiles failed");
+  check_cuda(
+      cudaFreeAsync(d_tiles, stream),
+      "cudaFreeAsync batched split tiles failed");
   tile_guard.release();
-  check_cuda(cudaFreeAsync(d_descs, stream), "cudaFreeAsync batched split descriptors failed");
+  check_cuda(
+      cudaFreeAsync(d_descs, stream),
+      "cudaFreeAsync batched split descriptors failed");
   desc_guard.release();
 }
 
@@ -605,7 +897,9 @@ void merge_tensors_cuda_batched(
   TiledHostGroup<DeviceMergeTensorDescriptor> fp32;
   TiledHostGroup<DeviceMergeTensorDescriptor> fp16;
   TiledHostGroup<DeviceMergeTensorDescriptor> bf16;
-  TiledHostGroup<DeviceMergeTensorDescriptor> bf16_contig;
+  TiledHostGroup<DeviceMergeTensorDescriptor> fp32_contig_pack4;
+  TiledHostGroup<DeviceMergeTensorDescriptor> fp16_contig_pack8;
+  TiledHostGroup<DeviceMergeTensorDescriptor> bf16_contig_pack8;
   for (const auto& t : tensors) {
     const int64_t numel = static_cast<int64_t>(t.layout.numel());
     static_cast<void>(t.layout.required_storage_elems());
@@ -627,14 +921,46 @@ void merge_tensors_cuda_batched(
     }
     switch (t.precision) {
       case TensorPrecision::FP32:
-        add_descriptor_to_group(fp32, d, kScalarTileElements);
+        if (d.is_contiguous != 0 &&
+            d.numel >= kFp32VectorWidth &&
+            can_vectorize_fp32_merge(
+                d.exp,
+                d.sm,
+                static_cast<float*>(d.output) + d.storage_offset)) {
+          add_descriptor_to_group(
+              fp32_contig_pack4,
+              d,
+              kFp32VectorTileElements);
+        } else {
+          add_descriptor_to_group(fp32, d, kScalarTileElements);
+        }
         break;
       case TensorPrecision::FP16:
-        add_descriptor_to_group(fp16, d, kScalarTileElements);
+        if (d.is_contiguous != 0 &&
+            d.numel >= kFp16VectorWidth &&
+            can_vectorize_fp16_merge(
+                d.exp,
+                d.sm,
+                static_cast<uint16_t*>(d.output) + d.storage_offset)) {
+          add_descriptor_to_group(
+              fp16_contig_pack8,
+              d,
+              kFp16VectorTileElements);
+        } else {
+          add_descriptor_to_group(fp16, d, kScalarTileElements);
+        }
         break;
       case TensorPrecision::BF16:
-        if (d.is_contiguous != 0) {
-          add_descriptor_to_group(bf16_contig, d, kBf16VectorTileElements);
+        if (d.is_contiguous != 0 &&
+            d.numel >= kBf16VectorWidth &&
+            can_vectorize_bf16_merge(
+                d.exp,
+                d.sm,
+                static_cast<uint16_t*>(d.output) + d.storage_offset)) {
+          add_descriptor_to_group(
+              bf16_contig_pack8,
+              d,
+              kBf16VectorTileElements);
         } else {
           add_descriptor_to_group(bf16, d, kScalarTileElements);
         }
@@ -642,8 +968,20 @@ void merge_tensors_cuda_batched(
     }
   }
 
-  const std::size_t desc_bytes = max_desc_bytes(fp32, fp16, bf16, bf16_contig);
-  const std::size_t tile_bytes = max_tile_bytes(fp32, fp16, bf16, bf16_contig);
+  const std::size_t desc_bytes = max_desc_bytes(
+      fp32,
+      fp16,
+      bf16,
+      fp32_contig_pack4,
+      fp16_contig_pack8,
+      bf16_contig_pack8);
+  const std::size_t tile_bytes = max_tile_bytes(
+      fp32,
+      fp16,
+      bf16,
+      fp32_contig_pack4,
+      fp16_contig_pack8,
+      bf16_contig_pack8);
   if (desc_bytes == 0 || tile_bytes == 0) return;
 
   DeviceMergeTensorDescriptor* d_descs = nullptr;
@@ -657,15 +995,38 @@ void merge_tensors_cuda_batched(
       "cudaMallocAsync batched merge tiles failed");
   AsyncDeviceAllocationGuard tile_guard{d_tiles, stream};
 
-  upload_tiled_group_and_launch(fp32, d_descs, d_tiles, stream, launch_merge_fp32);
-  upload_tiled_group_and_launch(fp16, d_descs, d_tiles, stream, launch_merge_fp16);
-  upload_tiled_group_and_launch(bf16, d_descs, d_tiles, stream, launch_merge_bf16);
   upload_tiled_group_and_launch(
-      bf16_contig, d_descs, d_tiles, stream, launch_merge_bf16_contig_vec2);
+      fp32, d_descs, d_tiles, stream, launch_merge_fp32);
+  upload_tiled_group_and_launch(
+      fp16, d_descs, d_tiles, stream, launch_merge_fp16);
+  upload_tiled_group_and_launch(
+      bf16, d_descs, d_tiles, stream, launch_merge_bf16);
+  upload_tiled_group_and_launch(
+      fp32_contig_pack4,
+      d_descs,
+      d_tiles,
+      stream,
+      launch_merge_fp32_contig_pack4);
+  upload_tiled_group_and_launch(
+      fp16_contig_pack8,
+      d_descs,
+      d_tiles,
+      stream,
+      launch_merge_fp16_contig_pack8);
+  upload_tiled_group_and_launch(
+      bf16_contig_pack8,
+      d_descs,
+      d_tiles,
+      stream,
+      launch_merge_bf16_contig_pack8);
 
-  check_cuda(cudaFreeAsync(d_tiles, stream), "cudaFreeAsync batched merge tiles failed");
+  check_cuda(
+      cudaFreeAsync(d_tiles, stream),
+      "cudaFreeAsync batched merge tiles failed");
   tile_guard.release();
-  check_cuda(cudaFreeAsync(d_descs, stream), "cudaFreeAsync batched merge descriptors failed");
+  check_cuda(
+      cudaFreeAsync(d_descs, stream),
+      "cudaFreeAsync batched merge descriptors failed");
   desc_guard.release();
 }
 
