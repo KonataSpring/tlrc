@@ -1,6 +1,6 @@
 # Workspace-local paths not owned by the TensorCuComp source repository
-/agents/
-/.agents/
+/AGENTS.md
+/.agent/
 /.idea/
 /.vs/
 /.vscode/

@@ -4,8 +4,8 @@
 .gitattributes
 .gitignore
 .github/
-.agents/
-agents/
+AGENTS.md
+.agent/
 .idea/
 .vs/
 .vscode/
