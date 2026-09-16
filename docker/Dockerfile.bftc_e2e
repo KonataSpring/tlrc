@@ -22,7 +22,8 @@ ARG NVIDIA_DOWNLOAD_BASE_URL=https://developer.download.nvidia.com
 ARG NVIDIA_CUDA_APT_BASE_URL=""
 ARG PYPI_INDEX_URL=https://pypi.org/simple
 ARG PYTORCH_CUDA_INDEX_BASE_URL=https://download.pytorch.org/whl
-ARG NVIDIA_PYPI_INDEX_URL=https://pypi.ngc.nvidia.com
+# Optional extra index for deployments that need NVIDIA-only Python wheels.
+ARG NVIDIA_PYPI_INDEX_URL=""
 ARG CUDA_SHORT=130
 ARG VLLM_VERSION=0.24.0
 ARG SGLANG_VERSION=0.5.14
@@ -45,8 +46,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
     UV_HTTP_TIMEOUT=60 \
     UV_HTTP_RETRIES=2 \
     UV_DEFAULT_INDEX=${PYPI_INDEX_URL} \
-    UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT} ${NVIDIA_PYPI_INDEX_URL}" \
-    UV_INDEX_STRATEGY=unsafe-best-match \
     VLLM_VENV=/opt/venvs/vllm \
     SGLANG_VENV=/opt/venvs/sglang \
     VLLM_PYTHON=/opt/venvs/vllm/bin/python \
@@ -157,7 +156,9 @@ ENV nvcomp_DIR=/opt/nvcomp/lib/cmake/nvcomp \
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --python "${VLLM_PYTHON}" --upgrade setuptools wheel \
-    && uv pip install --python "${VLLM_PYTHON}" \
+    && UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}}" \
+       UV_INDEX_STRATEGY=unsafe-best-match \
+       uv pip install --python "${VLLM_PYTHON}" \
         "vllm==${VLLM_VERSION}" \
         "datasets==${DATASETS_VERSION}" \
         "fsspec[http]==${FSSPEC_VERSION}" \
@@ -165,7 +166,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --python "${SGLANG_PYTHON}" --upgrade setuptools wheel html5lib six \
-    && uv pip install --python "${SGLANG_PYTHON}" \
+    && UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}}" \
+       UV_INDEX_STRATEGY=unsafe-best-match \
+       uv pip install --python "${SGLANG_PYTHON}" \
         "sglang[all]==${SGLANG_VERSION}" \
         "datasets==${DATASETS_VERSION}" \
         "fsspec[http]==${FSSPEC_VERSION}" \
@@ -203,7 +206,9 @@ RUN grep -vE '^[[:space:]]*torch([[:space:]]*(#.*)?)?$' requirements/common.txt 
         > /tmp/lmcache-common-no-torch.txt \
     && printf 'fsspec==%s\n' "${FSSPEC_VERSION}" > /tmp/bftc-constraints.txt \
     && uv pip install --python "${VLLM_PYTHON}" -r requirements/build.txt \
-    && uv pip install --python "${VLLM_PYTHON}" \
+    && UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}}" \
+       UV_INDEX_STRATEGY=unsafe-best-match \
+       uv pip install --python "${VLLM_PYTHON}" \
         -c /tmp/bftc-constraints.txt \
         -r requirements/cuda13_core.txt \
         -r /tmp/lmcache-common-no-torch.txt \
@@ -213,7 +218,9 @@ RUN grep -vE '^[[:space:]]*torch([[:space:]]*(#.*)?)?$' requirements/common.txt 
        uv pip install --python "${VLLM_PYTHON}" --no-cache --no-build-isolation --no-deps . \
     && rm -rf build \
     && uv pip install --python "${SGLANG_PYTHON}" -r requirements/build.txt \
-    && uv pip install --python "${SGLANG_PYTHON}" \
+    && UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}}" \
+       UV_INDEX_STRATEGY=unsafe-best-match \
+       uv pip install --python "${SGLANG_PYTHON}" \
         -c /tmp/bftc-constraints.txt \
         -r requirements/cuda13_core.txt \
         -r /tmp/lmcache-common-no-torch.txt \

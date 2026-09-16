@@ -178,26 +178,33 @@ DOCKER_BUILDKIT=1 docker build --network=host \
   .
 ```
 
-If uv times out while downloading CUDA Python wheels such as
-`cuda-toolkit==13.0.2`, the failing host is usually an NVIDIA Python package
-index. Ordinary Python packages use `PYPI_INDEX_URL`; PyTorch CUDA wheels use
-`PYTORCH_CUDA_INDEX_BASE_URL`; NVIDIA CUDA Python wheels use
-`NVIDIA_PYPI_INDEX_URL` as an extra index. For example:
+Virtual-environment seed packages (`pip`) and build tools use only
+`PYPI_INDEX_URL`. PyTorch's CUDA index is added only to vLLM, SGLang, and
+LMCache runtime dependency installation commands. The image does not export a
+global `UV_INDEX` or `UV_INDEX_STRATEGY`.
+
+If an ordinary Python package download fails, select a reachable PyPI mirror:
 
 ```bash
 --build-arg PYPI_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"
 ```
 
-The Dockerfile adds `NVIDIA_PYPI_INDEX_URL` to uv's configured indexes and
-defaults it to NVIDIA's NGC PyPI endpoint:
+`NVIDIA_PYPI_INDEX_URL` defaults to empty. Enable it only when a required wheel
+is unavailable from your configured PyPI/PyTorch indexes and the extra endpoint
+is reachable, for example:
 
 ```bash
 --build-arg NVIDIA_PYPI_INDEX_URL="https://pypi.ngc.nvidia.com"
 ```
 
-If your cluster has an internal PyPI mirror for NVIDIA wheels, set
-`NVIDIA_PYPI_INDEX_URL` to that mirror. uv uses a fixed 60 second read timeout,
-a 30 second connect timeout, and retries transient HTTP failures twice.
+The optional NVIDIA index is scoped to those same runtime dependency commands;
+it is never used to seed virtual environments or install build tools. With
+`unsafe-best-match`, uv may query every selected index for a package, so a DNS
+failure on an optional index can still fail those commands. Use a reachable
+internal mirror or leave the argument empty; it is not a network-error fallback.
+uv uses a fixed 60 second read timeout, a 30 second connect timeout, and retries
+transient HTTP failures twice. The nvCOMP C++ archive uses the separate
+`NVIDIA_DOWNLOAD_BASE_URL` and is unaffected by this Python-index setting.
 
 The image explicitly uses uv's `unsafe-best-match` multi-index strategy because
 the existing CUDA stack resolves packages across the trusted PyPI, PyTorch, and
@@ -327,7 +334,7 @@ from the locally built LMCache and BFTC packages.
 | `NVIDIA_CUDA_APT_BASE_URL` | empty | Optional explicit replacement for the CUDA apt repo prefix. If unset, it follows `NVIDIA_DOWNLOAD_BASE_URL` when that base URL is changed. |
 | `PYPI_INDEX_URL` | `https://pypi.org/simple` | Default Python package index used by uv. Override this for ordinary PyPI mirrors. |
 | `PYTORCH_CUDA_INDEX_BASE_URL` | `https://download.pytorch.org/whl` | PyTorch CUDA wheel index root. |
-| `NVIDIA_PYPI_INDEX_URL` | `https://pypi.ngc.nvidia.com` | NVIDIA Python package index used for CUDA Python wheels pulled by PyTorch/vLLM/SGLang dependencies. |
+| `NVIDIA_PYPI_INDEX_URL` | empty | Optional extra Python index, scoped to serving-stack and LMCache runtime dependencies; not used for venv seeds/build tools. |
 | `CUDA_SHORT` | `130` | CUDA wheel index suffix. |
 | `VLLM_VERSION` | `0.24.0` | Released vLLM wheel version installed into `/opt/venvs/vllm`. |
 | `SGLANG_VERSION` | `0.5.14` | Released SGLang wheel version installed into `/opt/venvs/sglang`. |

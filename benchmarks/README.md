@@ -70,20 +70,26 @@ Create both environments with a fixed Python release:
 
 ```bash
 cd <workspace>
+unset UV_INDEX UV_EXTRA_INDEX_URL UV_INDEX_URL UV_INDEX_STRATEGY
+export UV_DEFAULT_INDEX=https://pypi.org/simple
 uv python install 3.12.13
 uv venv --python 3.12.13 --seed .venvs/vllm
 uv venv --python 3.12.13 --seed .venvs/sglang
 
 export VLLM_PYTHON="<workspace>/.venvs/vllm/bin/python"
 export SGLANG_PYTHON="<workspace>/.venvs/sglang/bin/python"
-export UV_DEFAULT_INDEX=https://pypi.org/simple
-export UV_INDEX="https://download.pytorch.org/whl/cu130 https://pypi.ngc.nvidia.com"
-export UV_INDEX_STRATEGY=unsafe-best-match
+CUDA_PACKAGE_INDEXES="https://download.pytorch.org/whl/cu130${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}}"
 ```
+
+Virtual-environment seeds and build tools use the default PyPI index. CUDA
+indexes are passed only to runtime dependency installs below. Leave
+`NVIDIA_PYPI_INDEX_URL` unset unless you need a reachable additional index;
+an unreachable extra index can fail resolution even for packages on PyPI.
 
 Install the vLLM stack:
 
 ```bash
+UV_INDEX="$CUDA_PACKAGE_INDEXES" UV_INDEX_STRATEGY=unsafe-best-match \
 uv pip install --python "$VLLM_PYTHON" \
   "vllm==0.24.0" \
   "datasets==4.8.5" \
@@ -93,6 +99,7 @@ uv pip install --python "$VLLM_PYTHON" \
 Install the SGLang stack:
 
 ```bash
+UV_INDEX="$CUDA_PACKAGE_INDEXES" UV_INDEX_STRATEGY=unsafe-best-match \
 uv pip install --python "$SGLANG_PYTHON" \
   "sglang[all]==0.5.14" \
   "datasets==4.8.5" \
@@ -122,6 +129,7 @@ grep -vE '^[[:space:]]*torch([[:space:]]*(#.*)?)?$' requirements/common.txt > /t
 printf 'fsspec==2026.2.0\n' > /tmp/bftc-constraints.txt
 for PYTHON in "$VLLM_PYTHON" "$SGLANG_PYTHON"; do
   uv pip install --python "$PYTHON" -r requirements/build.txt
+  UV_INDEX="$CUDA_PACKAGE_INDEXES" UV_INDEX_STRATEGY=unsafe-best-match \
   uv pip install --python "$PYTHON" \
     -c /tmp/bftc-constraints.txt \
     -r requirements/cuda13_core.txt \
