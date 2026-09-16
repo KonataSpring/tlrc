@@ -102,9 +102,14 @@ Install the SGLang stack:
 UV_INDEX="$CUDA_PACKAGE_INDEXES" UV_INDEX_STRATEGY=unsafe-best-match \
 uv pip install --python "$SGLANG_PYTHON" \
   "sglang[all]==0.5.14" \
+  "flash-attn-4==4.0.0b15" \
   "datasets==4.8.5" \
   "fsspec[http]==2026.2.0"
 ```
+
+SGLang 0.5.14 requires the prerelease `flash-attn-4==4.0.0b15`. Declaring it
+directly lets uv accept that exact version without globally allowing
+prereleases. Keep this requirement aligned with SGLang when upgrading it.
 
 Install BFTC inside each environment that will run benchmarks. Set the architecture values for your GPU; `86` / `8.6` are appropriate for RTX 3090 and RTX A6000:
 

@@ -119,6 +119,7 @@ vLLM and SGLang are installed from released wheels by default:
 ```text
 vllm==0.24.0
 sglang[all]==0.5.14
+flash-attn-4==4.0.0b15  # SGLang environment only
 datasets==4.8.5
 fsspec==2026.2.0
 aiohttp
@@ -127,6 +128,12 @@ aiohttp
 This Dockerfile intentionally no longer supports compiling vLLM or SGLang from
 the local source trees. LMCache and BFTC are still built from this
 workspace.
+
+SGLang 0.5.14 pins `flash-attn-4==4.0.0b15`. The Dockerfile also declares it
+as a direct requirement because uv 0.11.28 requires explicit opt-in for a
+transitive prerelease when stable versions of that package exist. This keeps
+prerelease acceptance limited to the required package; do not export
+`UV_PRERELEASE=allow` globally. Review this pin when changing `SGLANG_VERSION`.
 
 Keep `LMCACHE_TORCH_CUDA_ARCH_LIST` and `BFTC_CUDA_ARCHS` aligned with
 the same deployment GPU target. `LMCACHE_TORCH_CUDA_ARCH_LIST` is also exported

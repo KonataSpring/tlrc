@@ -164,12 +164,15 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         "fsspec[http]==${FSSPEC_VERSION}" \
         --only-binary=vllm
 
+# SGLang 0.5.14 pins this prerelease; make it a direct requirement so uv opts
+# in for flash-attn-4 without enabling prereleases for the entire environment.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --python "${SGLANG_PYTHON}" --upgrade setuptools wheel html5lib six \
     && UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}}" \
        UV_INDEX_STRATEGY=unsafe-best-match \
        uv pip install --python "${SGLANG_PYTHON}" \
         "sglang[all]==${SGLANG_VERSION}" \
+        "flash-attn-4==4.0.0b15" \
         "datasets==${DATASETS_VERSION}" \
         "fsspec[http]==${FSSPEC_VERSION}" \
         --only-binary=sglang
