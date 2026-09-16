@@ -26,8 +26,8 @@ logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
-class TensorCuCompModeConfig:
-    """Optional tensor_cucomp compressed-at-rest mode for LMCache objects."""
+class BftcModeConfig:
+    """Optional bftc compressed-at-rest mode for LMCache objects."""
 
     type: str
     kwargs: dict[str, object] = field(default_factory=dict)
@@ -35,11 +35,11 @@ class TensorCuCompModeConfig:
     retain_prefetched: bool = False
 
     @staticmethod
-    def from_dict(raw: dict[str, object]) -> "TensorCuCompModeConfig":
-        mode_type = raw.get("type", "tensor_cucomp")
-        if mode_type != "tensor_cucomp":
+    def from_dict(raw: dict[str, object]) -> "BftcModeConfig":
+        mode_type = raw.get("type", "bftc")
+        if mode_type != "bftc":
             raise ValueError(
-                "tensor_cucomp mode type must be 'tensor_cucomp', "
+                "bftc mode type must be 'bftc', "
                 f"got {mode_type!r}"
             )
         store_batch_chunks = raw.get("store_batch_chunks", 16)
@@ -47,36 +47,36 @@ class TensorCuCompModeConfig:
             store_batch_chunks, int
         ):
             raise ValueError(
-                "tensor_cucomp mode store_batch_chunks must be an integer"
+                "bftc mode store_batch_chunks must be an integer"
             )
         if store_batch_chunks <= 0:
-            raise ValueError("tensor_cucomp mode store_batch_chunks must be positive")
+            raise ValueError("bftc mode store_batch_chunks must be positive")
         retain_prefetched = raw.get("retain_prefetched", False)
         if not isinstance(retain_prefetched, bool):
-            raise ValueError("tensor_cucomp mode retain_prefetched must be a boolean")
+            raise ValueError("bftc mode retain_prefetched must be a boolean")
         kwargs = {
             str(key): value
             for key, value in raw.items()
             if key not in {"type", "store_batch_chunks", "retain_prefetched"}
         }
-        return TensorCuCompModeConfig(
-            type="tensor_cucomp",
+        return BftcModeConfig(
+            type="bftc",
             kwargs=kwargs,
             store_batch_chunks=store_batch_chunks,
             retain_prefetched=retain_prefetched,
         )
 
 
-def _parse_tensor_cucomp_mode(raw: str | None) -> TensorCuCompModeConfig | None:
+def _parse_bftc_mode(raw: str | None) -> BftcModeConfig | None:
     if raw is None or raw == "":
         return None
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON for --tensor-cucomp-mode: {exc}") from exc
+        raise ValueError(f"Invalid JSON for --bftc-mode: {exc}") from exc
     if not isinstance(payload, dict):
-        raise ValueError("--tensor-cucomp-mode must be a JSON object")
-    return TensorCuCompModeConfig.from_dict(payload)
+        raise ValueError("--bftc-mode must be a JSON object")
+    return BftcModeConfig.from_dict(payload)
 
 
 _HYBRID_L1_SINGLE_REGION_L2_ADAPTERS = {
@@ -84,26 +84,26 @@ _HYBRID_L1_SINGLE_REGION_L2_ADAPTERS = {
     "nixl_store_dynamic",
 }
 
-# ------------------for lmcache+tensor_cucomp------------------
-_TENSOR_CUCOMP_EXACT_SIZE_L2_ADAPTERS = {"fs"}
+# ------------------for lmcache+bftc------------------
+_BFTC_EXACT_SIZE_L2_ADAPTERS = {"fs"}
 
 
-def validate_tensor_cucomp_l2_adapter_config(
+def validate_bftc_l2_adapter_config(
     adapter_config: L2AdapterConfigBase,
 ) -> None:
     """Validate one L2 adapter for exact-size compressed-object lookup."""
     type_name = get_type_name_for_config(adapter_config)
     if adapter_config.serde_config is not None:
         raise ValueError(
-            "tensor_cucomp_mode cannot be combined with per-adapter L2 serde"
+            "bftc_mode cannot be combined with per-adapter L2 serde"
         )
-    if type_name not in _TENSOR_CUCOMP_EXACT_SIZE_L2_ADAPTERS:
-        supported = ", ".join(sorted(_TENSOR_CUCOMP_EXACT_SIZE_L2_ADAPTERS))
+    if type_name not in _BFTC_EXACT_SIZE_L2_ADAPTERS:
+        supported = ", ".join(sorted(_BFTC_EXACT_SIZE_L2_ADAPTERS))
         raise ValueError(
-            "tensor_cucomp_mode requires an L2 adapter with exact-size lookup "
+            "bftc_mode requires an L2 adapter with exact-size lookup "
             f"support; got {type_name!r}, supported adapters: {supported}"
         )
-# ------------------for lmcache+tensor_cucomp------------------
+# ------------------for lmcache+bftc------------------
 
 
 def _requires_single_l1_memory_region(
@@ -325,8 +325,8 @@ class StorageManagerConfig:
     periodic_notifier_interval_ms: int = 5
     """ Interval (ms) for the periodic event notifier heartbeat. """
 
-    tensor_cucomp_mode: TensorCuCompModeConfig | None = None
-    """ Optional tensor_cucomp compressed-at-rest policy for KV objects. """
+    bftc_mode: BftcModeConfig | None = None
+    """ Optional bftc compressed-at-rest policy for KV objects. """
 
     def __post_init__(self) -> None:
         normalize_storage_manager_config(self)
@@ -351,8 +351,8 @@ def normalize_storage_manager_config(config: StorageManagerConfig) -> None:
     memory_config = config.l1_manager_config.memory_config
     _infer_l1_devdax_overflow_from_dax_adapter(memory_config, config.l2_adapter_config)
     if (
-        config.tensor_cucomp_mode is not None
-        and config.tensor_cucomp_mode.retain_prefetched
+        config.bftc_mode is not None
+        and config.bftc_mode.retain_prefetched
         and config.prefetch_policy == "default"
     ):
         config.prefetch_policy = "retain"
@@ -380,16 +380,16 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     ):
         raise ValueError("gds-l1-path cannot be used with l1-devdax-path")
 
-    # ------------------for lmcache+tensor_cucomp------------------
-    if config.tensor_cucomp_mode is not None:
+    # ------------------for lmcache+bftc------------------
+    if config.bftc_mode is not None:
         if config.l1_manager_config.gds_l1_config is not None:
             raise ValueError(
-                "tensor_cucomp_mode requires tensor-backed CPU L1 memory; "
+                "bftc_mode requires tensor-backed CPU L1 memory; "
                 "GDS L1 is not supported for compressed-at-rest objects"
             )
         for adapter_config in config.l2_adapter_config.adapters:
-            validate_tensor_cucomp_l2_adapter_config(adapter_config)
-    # ------------------for lmcache+tensor_cucomp------------------
+            validate_bftc_l2_adapter_config(adapter_config)
+    # ------------------for lmcache+bftc------------------
 
     memory_config = config.l1_manager_config.memory_config
     if not (memory_config.devdax_path and memory_config.devdax_size_in_bytes):
@@ -608,17 +608,17 @@ def add_storage_manager_args(
         help="Interval in ms for the periodic event notifier heartbeat. Default is 5.",
     )
 
-    tensor_cucomp_group = parser.add_argument_group(
-        "tensor_cucomp Mode", "Optional tensor_cucomp compressed-at-rest KV policy"
+    bftc_group = parser.add_argument_group(
+        "bftc Mode", "Optional bftc compressed-at-rest KV policy"
     )
-    tensor_cucomp_group.add_argument(
-        "--tensor-cucomp-mode",
-        dest="tensor_cucomp_mode",
+    bftc_group.add_argument(
+        "--bftc-mode",
+        dest="bftc_mode",
         type=str,
         default=None,
         help=(
-            "JSON object for optional tensor_cucomp compressed-at-rest mode, for "
-            "example '{\"type\":\"tensor_cucomp\",\"store_batch_chunks\":16,"
+            "JSON object for optional bftc compressed-at-rest mode, for "
+            "example '{\"type\":\"bftc\",\"store_batch_chunks\":16,"
             "\"algorithm\":\"ans\"}'. Disabled by default."
         ),
     )
@@ -709,8 +709,8 @@ def parse_args_to_config(
         prefetch_policy=args.l2_prefetch_policy,
         prefetch_max_in_flight=args.l2_prefetch_max_in_flight,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
-        tensor_cucomp_mode=_parse_tensor_cucomp_mode(
-            getattr(args, "tensor_cucomp_mode", None)
+        bftc_mode=_parse_bftc_mode(
+            getattr(args, "bftc_mode", None)
         ),
     )
     return config

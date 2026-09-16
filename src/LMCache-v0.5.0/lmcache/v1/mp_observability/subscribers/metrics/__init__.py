@@ -39,8 +39,8 @@ from lmcache.v1.mp_observability.subscribers.metrics.lookup import (
 from lmcache.v1.mp_observability.subscribers.metrics.sm_lifecycle import (
     SMLifecycleSubscriber,
 )
-from lmcache.v1.mp_observability.subscribers.metrics.tensor_cucomp import (
-    TensorCuCompMetricsSubscriber,
+from lmcache.v1.mp_observability.subscribers.metrics.bftc import (
+    BftcMetricsSubscriber,
 )
 
 __all__ = [
@@ -58,5 +58,5 @@ __all__ = [
     "L2ThroughputSubscriber",
     "LookupMetricsSubscriber",
     "SMLifecycleSubscriber",
-    "TensorCuCompMetricsSubscriber",
+    "BftcMetricsSubscriber",
 ]

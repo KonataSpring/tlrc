@@ -338,7 +338,7 @@ def init_observability(
             L2ThroughputSubscriber,
             LookupMetricsSubscriber,
             SMLifecycleSubscriber,
-            TensorCuCompMetricsSubscriber,
+            BftcMetricsSubscriber,
         )
 
         sample_rate = obs_config.metrics_sample_rate
@@ -355,7 +355,7 @@ def init_observability(
         bus.register_subscriber(SMLifecycleSubscriber(sample_rate=sample_rate))
         bus.register_subscriber(BlendMetricsSubscriber())
         bus.register_subscriber(EngineMetricsSubscriber())
-        bus.register_subscriber(TensorCuCompMetricsSubscriber())
+        bus.register_subscriber(BftcMetricsSubscriber())
         bus.register_subscriber(EventBusSelfMetricsSubscriber(bus))
 
     if obs_config.logging_enabled:

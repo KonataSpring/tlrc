@@ -22,7 +22,7 @@ import benchmark_paths as layout
 import benchmark_weight as ready
 
 torch = ready.torch
-tensor_cucomp = ready.tensor_cucomp
+bftc = ready.bftc
 
 try:
     from safetensors.torch import load_file as safe_load_file
@@ -84,8 +84,8 @@ CONFIG_DTYPE_TO_NAME = {
 
 TIER_CHOICES = ("l1_gpu", "l2_cpu", "l4_ssd")
 PACKAGE_LOADER_CHOICES = ("cpp_device", "cpp_device_pageable", "cpp_mmap")
-REPRESENTATION_CHOICES = ("raw", "tensor_cucomp")
-RAW_CONTAINER_MAGIC = b"TCCRAW01"
+REPRESENTATION_CHOICES = ("raw", "bftc")
+RAW_CONTAINER_MAGIC = b"BFTCRW01"
 RAW_CONTAINER_HEADER = struct.Struct("!8sQQ")
 
 RAW_DTYPE_BY_NAME = {
@@ -98,6 +98,8 @@ RAW_DTYPE_BY_NAME = {
     "float16": torch.float16,
     "bfloat16": torch.bfloat16,
     "float32": torch.float32,
+    "float8_e5m2": torch.float8_e5m2,
+    "float8_e4m3fn": torch.float8_e4m3fn,
     "float64": torch.float64,
 }
 
@@ -1039,7 +1041,10 @@ def verify_entries(
             or int(got.storage_offset()) != int(expected.storage_offset())
         ):
             raise AssertionError(f"metadata mismatch for restored tensor {name}")
-        if not torch.equal(got, expected):
+        if not torch.equal(
+            got.contiguous().view(torch.uint8),
+            expected.detach().cpu().contiguous().view(torch.uint8),
+        ):
             raise AssertionError(f"value mismatch for restored tensor {name}")
     return 1
 
@@ -1051,8 +1056,8 @@ def write_package_to_file(
     collect_io_metrics: bool,
 ) -> dict[str, Any]:
     temp_dir.mkdir(parents=True, exist_ok=True)
-    package_path = temp_dir / "package.tccp"
-    result = tensor_cucomp.save_compression_package_to_file(
+    package_path = temp_dir / "package.bftc"
+    result = bftc.save_compression_package_to_file(
         package,
         package_path,
         collect_io_metrics=collect_io_metrics,
@@ -1215,7 +1220,7 @@ def compress_for_tier(
 
     t0 = time.perf_counter()
     call_t0 = time.perf_counter()
-    compression = tensor_cucomp.tensors_split_compress(
+    compression = bftc.tensors_split_compress(
         gpu_tensors,
         layer_names=layer_names,
         codec=codec,
@@ -1254,7 +1259,7 @@ def decompress_package(
     )
     t0 = time.perf_counter()
     call_t0 = time.perf_counter()
-    decompression = tensor_cucomp.tensors_decompress_merge(
+    decompression = bftc.tensors_decompress_merge(
         package,
         outputs=outputs,
         scheduler=scheduler,
@@ -1357,7 +1362,7 @@ def run_one_compressed_flow(
             loader_target = "host_mmap" if package_loader == "cpp_mmap" else "device_staged"
             staging_memory = "pageable" if package_loader == "cpp_device_pageable" else "pinned"
             load_t0 = time.perf_counter()
-            load_result = tensor_cucomp.load_compression_package_from_file(
+            load_result = bftc.load_compression_package_from_file(
                 write_result["package_path"],
                 target=loader_target,
                 gpu=int(args.gpu),
@@ -1407,7 +1412,7 @@ def run_one_compressed_flow(
     notes = {
         "l1_gpu": "compressed package resident in GPU memory; fetch path is GPU decompress+merge into a preallocated target",
         "l2_cpu": "compressed package resident in local CPU memory; fetch path stages package through tensors_decompress_merge into a preallocated target",
-        "l4_ssd": "compressed package written to temporary files, loaded by tensor_cucomp package loader, then restored into a preallocated target",
+        "l4_ssd": "compressed package written to temporary files, loaded by bftc package loader, then restored into a preallocated target",
     }[tier]
 
     del decompression
@@ -1427,8 +1432,8 @@ def run_one_compressed_flow(
         dataset_config=sample.dataset_config,
         dataset_split=sample.dataset_split,
         model_name=str(args.model_name),
-        representation="tensor_cucomp",
-        logical_level=logical_level_for_representation("tensor_cucomp", tier),
+        representation="bftc",
+        logical_level=logical_level_for_representation("bftc", tier),
         tier=tier,
         package_loader=package_loader if tier == "l4_ssd" else "native",
         algorithm=algorithm_name,
@@ -1588,7 +1593,7 @@ def run_one_raw_flow(
             if raw_layout is None:
                 raise AssertionError("L4 raw flow requires a raw container layout")
             temp_dir_obj = tempfile.TemporaryDirectory(prefix="kvcache-raw-", dir=str(temp_root))
-            raw_path = Path(temp_dir_obj.name) / "raw.tccraw"
+            raw_path = Path(temp_dir_obj.name) / "raw.bftcraw"
             write_raw_container_to_file(cpu_tensors, raw_layout, raw_path)
             store_total_ms = (time.perf_counter() - store_t0) * 1000.0
             output_entries = make_preallocated_kv_outputs(cpu_tensors, device)
@@ -1868,7 +1873,7 @@ def summarize_runs(runs: Sequence[KvcacheFlowRun]) -> dict[str, Any]:
                 summary[summary_key][f"mean_{metric_name}"] = mean_optional(
                     getattr(item, metric_name) for item in items
                 )
-        if representation == "tensor_cucomp":
+        if representation == "bftc":
             paired_speedups = [
                 raw_online_ms_by_sample_iteration_tier[
                     (item.kv_sample_id, int(item.iteration), item.tier)
@@ -1882,10 +1887,10 @@ def summarize_runs(runs: Sequence[KvcacheFlowRun]) -> dict[str, Any]:
                 )
             ]
             summary[summary_key]["paired_online_speedup_count"] = len(paired_speedups)
-            summary[summary_key]["mean_paired_raw_over_tensor_cucomp_online_speedup"] = (
+            summary[summary_key]["mean_paired_raw_over_bftc_online_speedup"] = (
                 statistics.mean(paired_speedups) if paired_speedups else None
             )
-            summary[summary_key]["median_paired_raw_over_tensor_cucomp_online_speedup"] = (
+            summary[summary_key]["median_paired_raw_over_bftc_online_speedup"] = (
                 statistics.median(paired_speedups) if paired_speedups else None
             )
     return summary
@@ -1904,7 +1909,7 @@ def write_rows_csv(path: Path, rows: Sequence[KvcacheFlowRun]) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Paired raw/TensorCuComp KV-cache benchmark: materialize a real KV cache from "
+            "Paired raw/BFTC KV-cache benchmark: materialize a real KV cache from "
             "a local model and LongBench-v2, place the selected representation in L0/L1/L2/L4 "
             "stand-ins, then restore a fresh GPU target layout."
         )
@@ -1942,7 +1947,7 @@ def parse_args() -> argparse.Namespace:
         default=list(REPRESENTATION_CHOICES),
         help=(
             "Storage representations to measure. raw uses a matched raw tensor container; "
-            "tensor_cucomp uses the compressed package path."
+            "bftc uses the compressed package path."
         ),
     )
     parser.add_argument(
@@ -2077,7 +2082,7 @@ def main() -> int:
                             )
                         )
 
-                if "tensor_cucomp" in args.representations:
+                if "bftc" in args.representations:
                     for algorithm in args.algorithms:
                         for chunk_size in args.chunk_size:
                             for backend in args.batched_codec_backends:
@@ -2090,7 +2095,7 @@ def main() -> int:
                                             eprint(
                                                 "[run] "
                                                 f"sample={sample.sample_id} iter={iteration} "
-                                                f"representation=tensor_cucomp tier={tier} "
+                                                f"representation=bftc tier={tier} "
                                                 f"algo={algorithm} chunk={chunk_size} "
                                                 f"backend={backend} mode={execution_mode} "
                                                 f"loader={package_loader}"
@@ -2111,9 +2116,9 @@ def main() -> int:
                                                 )
                                             )
 
-    csv_path = results_dir / "tensor_cucomp_kvcache_runs.csv"
-    summary_path = results_dir / "tensor_cucomp_kvcache_summary.json"
-    meta_path = results_dir / "tensor_cucomp_kvcache_meta.json"
+    csv_path = results_dir / "bftc_kvcache_runs.csv"
+    summary_path = results_dir / "bftc_kvcache_summary.json"
+    meta_path = results_dir / "bftc_kvcache_meta.json"
     write_rows_csv(csv_path, runs)
     summary_path.write_text(json.dumps(summarize_runs(runs), indent=2), encoding="utf-8")
     meta = {
@@ -2141,7 +2146,7 @@ def main() -> int:
             "raw or compressed artifact is resident in its requested tier and excludes fresh GPU "
             "target allocation, which is performed identically for both representations"
         ),
-        "raw_container_format": "TCCRAW01 matched tensor descriptor + raw payload",
+        "raw_container_format": "BFTCRW01 matched tensor descriptor + raw payload",
         "run_count": len(runs),
         "results": {
             "runs_csv": path_for_record(csv_path),

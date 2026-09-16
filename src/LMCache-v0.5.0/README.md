@@ -2,11 +2,11 @@
 
 - **Upstream release:** [LMCache v0.5.0](https://github.com/LMCache/LMCache/tree/v0.5.0)
 - **Upstream README:** [LMCache v0.5.0 README](https://github.com/LMCache/LMCache/blob/v0.5.0/README.md)
-- **Integration project:** [TensorCuComp](https://github.com/KonataSpring/TensorCuComp)
+- **Integration project:** [BFTC](https://github.com/KonataSpring/bitfaith-tensor-compress)
 
 This directory is a trimmed runtime source fork of LMCache v0.5.0. It keeps the
 Python package, native extension sources, dependency manifests, and build
-metadata required by the TensorCuComp Docker and E2E workflows. Upstream CI,
+metadata required by the BFTC Docker and E2E workflows. Upstream CI,
 documentation, examples, benchmarks, Kubernetes operator sources, tests, and
 standalone development tools are intentionally omitted; use the links above for
 the complete upstream repository.
@@ -28,28 +28,36 @@ LMCache-v0.5.0/
 
 The upstream Apache-2.0 license is retained in `LICENSE`.
 
-## TensorCuComp Workflow
+## BFTC Workflow
 
-When `tensor_cucomp_mode` is disabled, LMCache follows its regular raw-object
+When `bftc_mode` is disabled, LMCache follows its regular raw-object
 path. When enabled, the MP transfer path gathers KV chunks into a dedicated GPU
-staging area, stores them as compact TensorCuComp blobs in CPU L1 and FS L2,
+staging area, stores them as compact BFTC blobs in CPU L1 and FS L2,
 and restores a hit directly into the target GPU staging views before LMCache
 writes the paged KV layout.
 
-Each independently managed LMCache key stores a canonical TensorCuComp
-`TCCPKG01` container: a 64-byte header followed by binary metadata, EXP, and SM.
+Each independently managed LMCache key stores a canonical BFTC
+`BFTCPK01` container: a 64-byte header followed by binary metadata, EXP, and SM.
 The file loader and LMCache therefore share one physical format and one
 validator. LMCache retains its per-key object granularity and writes payloads
 directly into pinned CPU `MemoryObj` storage; it does not invoke package file
 I/O or materialize an additional whole-blob copy.
 
+The current core writes package metadata version 5, with tightly packed FP16,
+FP8 E5M2, and FP8 E4M3FN fields. Rebuild BFTC and regenerate older
+persisted compressed cache objects when upgrading; there is no legacy decoder.
+The integration copies descriptor sizes and reserves the actual container byte
+length, so it does not assume an integer EXP/SM byte count per tensor element.
+Core FP8 support requires correctly typed FP8 tensors at the staging boundary;
+it does not reinterpret an engine's opaque `uint8` cache or manage its scales.
+
 ```text
 vLLM or SGLang
   -> LMCache MP transfer
   -> GPU staging
-  -> TensorCuComp split/compress
+  -> BFTC split/compress
   -> compressed CPU L1 / FS L2
-  -> TensorCuComp decompress/merge
+  -> BFTC decompress/merge
   -> target GPU KV layout
 ```
 
@@ -70,9 +78,9 @@ These files do not exist in the upstream v0.5.0 source tree.
 |---|---|
 | `lmcache/v1/distributed/l1_compression.py` | Stable aggregation point for the compressed L1 implementation. |
 | `lmcache/v1/distributed/l1_compression_blob.py` | Compressed `MemoryObj` wrapper, original-layout metadata, and allocator ownership bridge. |
-| `lmcache/v1/distributed/l1_compression_controller.py` | Batched store, restore, exact-size prefetch validation, rollback, and TensorCuComp lifecycle orchestration. |
+| `lmcache/v1/distributed/l1_compression_controller.py` | Batched store, restore, exact-size prefetch validation, rollback, and BFTC lifecycle orchestration. |
 | `lmcache/v1/distributed/l1_compression_metrics.py` | Low-overhead in-process counters and status snapshots for the compressed path. |
-| `lmcache/v1/mp_observability/subscribers/metrics/tensor_cucomp.py` | OpenTelemetry subscriber for TensorCuComp MP events. |
+| `lmcache/v1/mp_observability/subscribers/metrics/bftc.py` | OpenTelemetry subscriber for BFTC MP events. |
 
 ## Modified Upstream Files
 
@@ -80,7 +88,7 @@ These files do not exist in the upstream v0.5.0 source tree.
 
 | File | Integration change |
 |---|---|
-| `lmcache/v1/distributed/config.py` | Parses and validates `tensor_cucomp_mode`; restricts compressed objects to L2 adapters that report exact sizes during lookup. |
+| `lmcache/v1/distributed/config.py` | Parses and validates `bftc_mode`; restricts compressed objects to L2 adapters that report exact sizes during lookup. |
 | `lmcache/v1/distributed/storage_manager.py` | Owns the compression controller and exposes compressed store, restore, publication, rollback, status, and shutdown hooks; also reports capacity-driven L1 store admission rejections. |
 | `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py` | Selects compressed GPU-staging store/retrieve while preserving the original raw transfer branch. |
 | `lmcache/v1/platform/cuda/cache_context.py` | Provides a dedicated, stream-owned GPU staging buffer for batched compressed stores. |
@@ -99,8 +107,8 @@ event and OpenTelemetry infrastructure.
 
 | File | Integration change |
 |---|---|
-| `lmcache/v1/mp_observability/event.py` | Declares TensorCuComp MP event types. |
-| `lmcache/v1/mp_observability/config.py` | Registers the TensorCuComp metrics subscriber. |
+| `lmcache/v1/mp_observability/event.py` | Declares BFTC MP event types. |
+| `lmcache/v1/mp_observability/config.py` | Registers the BFTC metrics subscriber. |
 | `lmcache/v1/mp_observability/subscribers/metrics/__init__.py` | Exports the subscriber through the standard metrics package. |
 | `lmcache/v1/distributed/storage_controllers/eviction_controller.py` | Adds cumulative trigger, successful-eviction, and failed-eviction outcomes to the existing L1 controller status without changing its policy. |
 | `lmcache/v1/distributed/storage_controllers/store_controller.py` | Adds pending-key and in-flight-task high-watermarks to preserve asynchronous backlog pressure after a drain. |
@@ -138,28 +146,28 @@ export PYTHON=/path/to/serving-environment/bin/python
 
 grep -vE '^[[:space:]]*torch([[:space:]]*(#.*)?)?$' \
   requirements/common.txt > /tmp/lmcache-common-no-torch.txt
-printf 'fsspec==2026.2.0\n' > /tmp/tensorcucomp-constraints.txt
+printf 'fsspec==2026.2.0\n' > /tmp/bftc-constraints.txt
 
 uv pip install --python "$PYTHON" -r requirements/build.txt
 uv pip install --python "$PYTHON" \
-  -c /tmp/tensorcucomp-constraints.txt \
+  -c /tmp/bftc-constraints.txt \
   -r requirements/cuda13_core.txt \
   -r /tmp/lmcache-common-no-torch.txt
 
-SETUPTOOLS_SCM_PRETEND_VERSION=0.5.0+tensorcucomp.local \
-SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE=0.5.0+tensorcucomp.local \
+SETUPTOOLS_SCM_PRETEND_VERSION=0.5.0+bftc.local \
+SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE=0.5.0+bftc.local \
 TORCH_CUDA_ARCH_LIST=8.6 \
   uv pip install --python "$PYTHON" --no-cache \
     --no-build-isolation --no-deps .
 
-rm /tmp/lmcache-common-no-torch.txt /tmp/tensorcucomp-constraints.txt
+rm /tmp/lmcache-common-no-torch.txt /tmp/bftc-constraints.txt
 ```
 
-TensorCuComp must be installed in the same Python environment before enabling
-`tensor_cucomp_mode`. Replace `TORCH_CUDA_ARCH_LIST=8.6` with the compute
+BFTC must be installed in the same Python environment before enabling
+`bftc_mode`. Replace `TORCH_CUDA_ARCH_LIST=8.6` with the compute
 capability of the target GPU.
 
-`TCCLMC01` blobs produced by older TensorCuComp integration builds are not
+`TCCLMC01` blobs produced by older BFTC integration builds are not
 accepted. Clear persistent LMCache L2 storage once when upgrading to this
 version; CPU L1 objects disappear with the old process and require no separate
 migration.

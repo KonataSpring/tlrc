@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""tensor_cucomp compressed-at-rest controller for LMCache MP mode."""
+"""bftc compressed-at-rest controller for LMCache MP mode."""
 
-# ------------------for lmcache+tensor_cucomp------------------
+# ------------------for lmcache+bftc------------------
 from __future__ import annotations
 
 from importlib import import_module
@@ -18,31 +18,31 @@ from lmcache.v1.distributed.l1_compression_blob import (
     _byte_layout_desc,
     _logical_bytes,
 )
-from lmcache.v1.distributed.l1_compression_metrics import TensorCuCompMetrics
+from lmcache.v1.distributed.l1_compression_metrics import BftcMetrics
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 
 if TYPE_CHECKING:
-    from lmcache.v1.distributed.config import TensorCuCompModeConfig
+    from lmcache.v1.distributed.config import BftcModeConfig
     from lmcache.v1.distributed.l1_manager import L1Manager
 
 logger = init_logger(__name__)
 
 
 class L1CompressionController:
-    """Runs tensor_cucomp directly from LMCache GPU staging slots."""
+    """Runs bftc directly from LMCache GPU staging slots."""
 
     def __init__(
-        self, l1_manager: "L1Manager", config: "TensorCuCompModeConfig"
+        self, l1_manager: "L1Manager", config: "BftcModeConfig"
     ) -> None:
-        if config.type != "tensor_cucomp":
-            raise ValueError(f"unsupported tensor_cucomp mode type: {config.type!r}")
-        module = import_module("tensor_cucomp.integrations.lmcache")
-        self._codec = module.create_tensor_cucomp_blob_codec(config.kwargs)
+        if config.type != "bftc":
+            raise ValueError(f"unsupported bftc mode type: {config.type!r}")
+        module = import_module("bftc.integrations.lmcache")
+        self._codec = module.create_bftc_blob_codec(config.kwargs)
         self._store_batch_chunks = config.store_batch_chunks
         self._l1_manager = l1_manager
-        self._metrics = TensorCuCompMetrics()
+        self._metrics = BftcMetrics()
         self._event_bus = get_event_bus()
 
     @property
@@ -72,7 +72,7 @@ class L1CompressionController:
             gather_enqueue_ms=gather_enqueue_ms,
         )
         self._publish_metrics_event(
-            EventType.TENSOR_CUCOMP_STORE_GATHER,
+            EventType.BFTC_STORE_GATHER,
             {
                 "batch_size": int(batch_size),
                 "gather_ms": float(gather_ms),
@@ -114,7 +114,7 @@ class L1CompressionController:
             )
             if len(parts_list) != len(items):
                 raise RuntimeError(
-                    "tensor_cucomp returned an unexpected blob count: "
+                    "bftc returned an unexpected blob count: "
                     f"{len(parts_list)} for {len(items)} input chunks"
                 )
             self._metrics.record_store_report(report_stats)
@@ -164,7 +164,7 @@ class L1CompressionController:
                 serialized_size = int(parts.serialized_size)
                 if serialized_size <= 0:
                     raise ValueError(
-                        "tensor_cucomp blob size must be positive, got "
+                        "bftc blob size must be positive, got "
                         f"{serialized_size} for {key}"
                     )
                 blob_bytes_by_key[index] = serialized_size
@@ -173,7 +173,7 @@ class L1CompressionController:
                 # benefit and is left uncached for later recomputation.
                 if serialized_size > raw_bytes:
                     logger.warning(
-                        "Skipping expanded tensor_cucomp KV blob for %s: "
+                        "Skipping expanded bftc KV blob for %s: "
                         "%d serialized bytes exceed the %d-byte raw object",
                         key,
                         serialized_size,
@@ -210,7 +210,7 @@ class L1CompressionController:
             total_ms = (time.perf_counter() - total_t0) * 1000.0
             self._release_untracked_noexcept(
                 [obj for obj in staged if obj is not None] + rollback_objects,
-                context="failed tensor_cucomp store stream synchronization",
+                context="failed bftc store stream synchronization",
             )
             rollback_objects.clear()
             for index in range(len(staged)):
@@ -242,7 +242,7 @@ class L1CompressionController:
             total_ms = (time.perf_counter() - total_t0) * 1000.0
             self._release_untracked_noexcept(
                 [obj for obj in staged if obj is not None] + rollback_objects,
-                context="failed tensor_cucomp blob staging",
+                context="failed bftc blob staging",
             )
             rollback_objects.clear()
             for index in range(len(staged)):
@@ -304,7 +304,7 @@ class L1CompressionController:
                 self._l1_manager.discard_unpublished_writes(inserted_keys)
             except Exception:
                 logger.exception(
-                    "Failed to roll back tensor_cucomp unpublished L1 writes"
+                    "Failed to roll back bftc unpublished L1 writes"
                 )
             remaining = [obj for obj in staged if obj is not None]
             if remaining:
@@ -312,7 +312,7 @@ class L1CompressionController:
                     self._l1_manager.free_untracked(remaining)
                 except Exception:
                     logger.exception(
-                        "Failed to release tensor_cucomp staged L1 objects"
+                        "Failed to release bftc staged L1 objects"
                     )
             raise
 
@@ -356,7 +356,7 @@ class L1CompressionController:
                 self._l1_manager.discard_unpublished_writes(inserted_keys)
             except Exception:
                 logger.exception(
-                    "Failed to roll back tensor_cucomp L1 writes after "
+                    "Failed to roll back bftc L1 writes after "
                     "post-insert failure"
                 )
             raise
@@ -449,7 +449,7 @@ class L1CompressionController:
         max_size = self.max_serialized_size(raw_layout_desc)
         if serialized_size <= 0 or serialized_size > max_size:
             raise ValueError(
-                "tensor_cucomp serialized size must be in "
+                "bftc serialized size must be in "
                 f"[1, {max_size}], got {serialized_size}"
             )
         return _byte_layout_desc(serialized_size)
@@ -522,7 +522,7 @@ class L1CompressionController:
             blob_write_ms = (time.perf_counter() - write_t0) * 1000.0
             if written != serialized_size:
                 raise ValueError(
-                    f"tensor_cucomp blob writer returned {written} bytes, "
+                    f"bftc blob writer returned {written} bytes, "
                     f"expected {serialized_size}"
                 )
             return (
@@ -546,13 +546,13 @@ class L1CompressionController:
         loaded_size = int(storage.get_size())
         if loaded_size <= 0:
             raise ValueError(
-                "prefetched tensor_cucomp blob has a non-positive size: "
+                "prefetched bftc blob has a non-positive size: "
                 f"{loaded_size}"
             )
         declared_size = int(self._codec.declared_blob_size(storage))
         if declared_size != loaded_size:
             raise ValueError(
-                "prefetched tensor_cucomp blob size mismatch: "
+                "prefetched bftc blob size mismatch: "
                 f"lookup/load reserved {loaded_size} bytes, container declares "
                 f"{declared_size}"
             )
@@ -576,7 +576,7 @@ class L1CompressionController:
         blob_write_ms: float,
     ) -> None:
         self._publish_metrics_event(
-            EventType.TENSOR_CUCOMP_STORE,
+            EventType.BFTC_STORE,
             {
                 "attempt_count": int(attempt_count),
                 "success_count": int(success_count),
@@ -604,7 +604,7 @@ class L1CompressionController:
         decompress_ms: float,
     ) -> None:
         self._publish_metrics_event(
-            EventType.TENSOR_CUCOMP_RETRIEVE,
+            EventType.BFTC_RETRIEVE,
             {
                 "attempt_count": int(attempt_count),
                 "success_count": int(success_count),
@@ -622,4 +622,4 @@ class L1CompressionController:
         if self._event_bus.has_subscribers(event_type):
             self._event_bus.publish(Event(event_type=event_type, metadata=metadata))
 
-# ------------------for lmcache+tensor_cucomp------------------
+# ------------------for lmcache+bftc------------------

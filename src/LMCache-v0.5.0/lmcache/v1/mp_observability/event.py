@@ -58,10 +58,10 @@ class EventType(Enum):
     # L2 failure events (LM-291 health monitoring)
     L2_PREFETCH_FAILED = "l2.prefetch.failed"
 
-    # tensor_cucomp compressed-at-rest events
-    TENSOR_CUCOMP_STORE = "tensor_cucomp.store"
-    TENSOR_CUCOMP_RETRIEVE = "tensor_cucomp.retrieve"
-    TENSOR_CUCOMP_STORE_GATHER = "tensor_cucomp.store_gather"
+    # bftc compressed-at-rest events
+    BFTC_STORE = "bftc.store"
+    BFTC_RETRIEVE = "bftc.retrieve"
+    BFTC_STORE_GATHER = "bftc.store_gather"
 
     # MP Server request-level events (start/end pairs)
     MP_STORE_START = "mp.store.start"

@@ -332,7 +332,7 @@ def transfer_kv_per_object_group(
                 )
 
         # For H2D, copy raw CPU objects to GPU tmp buffers before the kernel launch.
-        # Compressed objects restored by tensor_cucomp already populated the same tmp
+        # Compressed objects restored by bftc already populated the same tmp
         # views and skip this raw H2D copy.
         if is_h2d:
             for chunk_idx, memory_obj in enumerate(memory_object_batch):
@@ -870,15 +870,15 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
             all_dict: dict[ObjectKey, MemoryObj] = {}
             total_bytes: int = 0
             store_succeeded = False
-            tensor_cucomp_enabled = self._ctx.storage_manager.tensor_cucomp_mode_enabled
+            bftc_enabled = self._ctx.storage_manager.bftc_mode_enabled
             direct_successful_keys: list[ObjectKey] = []
             direct_stored_count = 0
             try:
-                if tensor_cucomp_enabled:
+                if bftc_enabled:
                     (
                         direct_stored_count,
                         total_bytes,
-                    ) = self._store_tensor_cucomp_gpu_staging(
+                    ) = self._store_bftc_gpu_staging(
                         cache_context,
                         block_ids_per_group_gpu,
                         obj_keys_per_obj_group,
@@ -921,7 +921,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
 
                 store_succeeded = True
             except Exception:
-                if tensor_cucomp_enabled and direct_successful_keys:
+                if bftc_enabled and direct_successful_keys:
                     self._ctx.storage_manager.discard_unpublished_writes(
                         direct_successful_keys
                     )
@@ -933,7 +933,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                 # copied successfully; otherwise the whole store is skipped.
                 stored_count = (
                     direct_stored_count
-                    if tensor_cucomp_enabled and store_succeeded
+                    if bftc_enabled and store_succeeded
                     else len(all_dict)
                     if store_succeeded
                     else 0
@@ -959,7 +959,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                             direct_successful_keys
                         )
                         raise RuntimeError(
-                            "tensor_cucomp L1 store could not atomically publish "
+                            "bftc L1 store could not atomically publish "
                             "the complete prefix"
                         )
                 if not stored_count:
@@ -988,7 +988,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
             )
         return event.ipc_handle(), True
 
-    def _store_tensor_cucomp_gpu_staging(
+    def _store_bftc_gpu_staging(
         self,
         cache_context: BaseCacheContext,
         block_ids_per_group_gpu: list,
@@ -996,19 +996,19 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
         num_object_groups: int,
         direct_successful_keys: list[ObjectKey],
     ) -> tuple[int, int]:
-        """Gather GPU chunks and store them as tensor_cucomp compressed blobs."""
+        """Gather GPU chunks and store them as bftc compressed blobs."""
         if torch_device_type != "cuda":
-            raise RuntimeError("tensor_cucomp_mode requires CUDA GPU staging in MP store")
+            raise RuntimeError("bftc_mode requires CUDA GPU staging in MP store")
         if not hasattr(cache_context, "configure_store_compress_staging"):
             raise RuntimeError(
-                "tensor_cucomp_mode requires store-compress GPU staging "
+                "bftc_mode requires store-compress GPU staging "
                 "support in the registered cache context"
             )
         compress_batch_capacity = cache_context.configure_store_compress_staging(
             self._ctx.storage_manager.store_compress_batch_chunks
         )
         if compress_batch_capacity <= 0:
-            raise RuntimeError("invalid tensor_cucomp store batch capacity")
+            raise RuntimeError("invalid bftc store batch capacity")
 
         direct_stored_count = 0
         total_bytes = 0
@@ -1039,14 +1039,14 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                         external_stream=int(cache_context.stream.cuda_stream),
                     )
                     try:
-                        self._ctx.storage_manager.record_tensor_cucomp_store_gather(
+                        self._ctx.storage_manager.record_bftc_store_gather(
                             batch_size=batch_size,
                             gather_ms=0.0,
                             gather_enqueue_ms=pending_gather_enqueue_ms,
                         )
                     except Exception:
                         logger.debug(
-                            "Failed to record tensor_cucomp gather metrics",
+                            "Failed to record bftc gather metrics",
                             exc_info=True,
                         )
                 finally:
@@ -1249,7 +1249,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                                     ),
                                 )
                             )
-                            if self._ctx.storage_manager.tensor_cucomp_mode_enabled
+                            if self._ctx.storage_manager.bftc_mode_enabled
                             else None,
                         )
                         # Extend only after the copy is enqueued: on exception,

@@ -1,10 +1,10 @@
-# TensorCuComp Benchmarks
+# BFTC Benchmarks
 
-This directory contains the benchmark suite around TensorCuComp.
+This directory contains the benchmark suite around BFTC.
 
-- [`pythonAPI/`](./pythonAPI/README.md): paired raw/TensorCuComp weight and KV-cache storage-restore benchmarks plus the small TLR entropy characterization.
+- [`pythonAPI/`](./pythonAPI/README.md): paired raw/BFTC weight and KV-cache storage-restore benchmarks plus the small TLR entropy characterization.
 - [`helper/`](./helper/README.md): dataset preparation helpers.
-- [`LMCache_e2e/`](./LMCache_e2e/README.md): online vLLM/SGLang + LMCache + TensorCuComp end-to-end serving benchmarks.
+- [`LMCache_e2e/`](./LMCache_e2e/README.md): online vLLM/SGLang + LMCache + BFTC end-to-end serving benchmarks.
 - `cppAPI/`: reserved for C++ benchmark entrypoints.
 
 ## Workspace Layout
@@ -16,7 +16,7 @@ Run commands from a workspace with this sibling layout:
   benchmarks/
   BM_results/
   src/
-    tensor_cucomp/
+    bftc/
     LMCache-v0.5.0/
   model/
   dataset/
@@ -59,7 +59,7 @@ For non-Docker runs, install the serving packages with the pinned versions used 
 - `vllm==0.24.0`
 - `sglang[all]==0.5.14`
 - local `LMCache-v0.5.0`
-- local TensorCuComp
+- local BFTC
 
 Using separate environments for vLLM and SGLang is strongly recommended because their dependency stacks are not identical.
 Install the pinned uv release from the
@@ -99,16 +99,16 @@ uv pip install --python "$SGLANG_PYTHON" \
   "fsspec[http]==2026.2.0"
 ```
 
-Install TensorCuComp inside each environment that will run benchmarks. Set the architecture values for your GPU; `86` / `8.6` are appropriate for RTX 3090 and RTX A6000:
+Install BFTC inside each environment that will run benchmarks. Set the architecture values for your GPU; `86` / `8.6` are appropriate for RTX 3090 and RTX A6000:
 
 ```bash
-cd <workspace>/src/tensor_cucomp/python
+cd <workspace>/src/bftc/python
 for PYTHON in "$VLLM_PYTHON" "$SGLANG_PYTHON"; do
   uv pip install --python "$PYTHON" \
     "cmake>=3.24" ninja "pybind11>=2.12" "scikit-build-core>=0.10"
   TORCH_CUDA_ARCH_LIST="8.6" \
   uv pip install --python "$PYTHON" --no-cache -v --no-build-isolation --no-deps \
-    --config-settings=cmake.define.TENSOR_CUCOMP_CUDA_ARCHITECTURES="86" \
+    --config-settings=cmake.define.BFTC_CUDA_ARCHITECTURES="86" \
     .
   rm -rf build
 done
@@ -119,25 +119,25 @@ Install the local LMCache tree inside each serving environment:
 ```bash
 cd <workspace>/src/LMCache-v0.5.0
 grep -vE '^[[:space:]]*torch([[:space:]]*(#.*)?)?$' requirements/common.txt > /tmp/lmcache-common-no-torch.txt
-printf 'fsspec==2026.2.0\n' > /tmp/tensorcucomp-constraints.txt
+printf 'fsspec==2026.2.0\n' > /tmp/bftc-constraints.txt
 for PYTHON in "$VLLM_PYTHON" "$SGLANG_PYTHON"; do
   uv pip install --python "$PYTHON" -r requirements/build.txt
   uv pip install --python "$PYTHON" \
-    -c /tmp/tensorcucomp-constraints.txt \
+    -c /tmp/bftc-constraints.txt \
     -r requirements/cuda13_core.txt \
     -r /tmp/lmcache-common-no-torch.txt
-  SETUPTOOLS_SCM_PRETEND_VERSION="0.5.0+tensorcucomp.local" \
-  SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="0.5.0+tensorcucomp.local" \
+  SETUPTOOLS_SCM_PRETEND_VERSION="0.5.0+bftc.local" \
+  SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="0.5.0+bftc.local" \
   TORCH_CUDA_ARCH_LIST="8.6" \
   uv pip install --python "$PYTHON" --no-cache --no-build-isolation --no-deps .
   rm -rf build
 done
-rm /tmp/lmcache-common-no-torch.txt /tmp/tensorcucomp-constraints.txt
+rm /tmp/lmcache-common-no-torch.txt /tmp/bftc-constraints.txt
 
 uv pip check --python "$VLLM_PYTHON"
 uv pip check --python "$SGLANG_PYTHON"
-"$VLLM_PYTHON" -c "import lmcache, tensor_cucomp, vllm"
-"$SGLANG_PYTHON" -c "import lmcache, sglang, tensor_cucomp"
+"$VLLM_PYTHON" -c "import lmcache, bftc, vllm"
+"$SGLANG_PYTHON" -c "import lmcache, sglang, bftc"
 ```
 
 The explicit interpreter paths keep both installations isolated without shell
@@ -188,21 +188,21 @@ The benchmark runners do not download models or datasets during timed runs. If a
 
 ## Common Entry Points
 
-Run the integrated TensorCuComp weight benchmark:
+Run the integrated BFTC weight benchmark:
 
 ```bash
 cd <workspace>/benchmarks/pythonAPI
 "$VLLM_PYTHON" benchmark_weight.py \
   --model-name Qwen/Qwen3-1.7B \
-  --representations raw tensor_cucomp \
+  --representations raw bftc \
   --algorithms ans bitcomp zstd \
   --chunk-size 65536 \
   --execution-modes single_stream
 ```
 
-This flow compares raw selected safetensors tensors with a scope-matched temporary TensorCuComp package. Both restore into an identical preallocated GPU layout; offline compression and package writing are separate from `online_restore_total_ms`. Results are written under `BM_results/pythonAPI/weight/results/<model_name>/`, and the temporary package is deleted after each flow.
+This flow compares raw selected safetensors tensors with a scope-matched temporary BFTC package. Both restore into an identical preallocated GPU layout; offline compression and package writing are separate from `online_restore_total_ms`. Results are written under `BM_results/pythonAPI/weight/results/<model_name>/`, and the temporary package is deleted after each flow.
 
-Run the integrated TensorCuComp KV-cache benchmark:
+Run the integrated BFTC KV-cache benchmark:
 
 ```bash
 cd <workspace>/benchmarks/pythonAPI
@@ -214,17 +214,17 @@ cd <workspace>/benchmarks/pythonAPI
   --algorithms ans bitcomp zstd \
   --chunk-size 65536 \
   --execution-modes single_stream \
-  --representations raw tensor_cucomp \
+  --representations raw bftc \
   --tiers l1_gpu l2_cpu l4_ssd
 ```
 
-This flow generates KV cache from LongBench-v2 once, then compares raw tensor restore with TensorCuComp package restore at L0/L1 GPU, L2 local CPU DRAM, and L4 SSD. Both paths use preallocated, layout-equivalent GPU targets; `offline_encode_ms` is separate from `online_restore_total_ms`, and temporary files are removed automatically.
+This flow generates KV cache from LongBench-v2 once, then compares raw tensor restore with BFTC package restore at L0/L1 GPU, L2 local CPU DRAM, and L4 SSD. Both paths use preallocated, layout-equivalent GPU targets; `offline_encode_ms` is separate from `online_restore_total_ms`, and temporary files are removed automatically.
 
 Run online E2E benchmarks:
 
 ```bash
 cd <workspace>/benchmarks/LMCache_e2e
-"$VLLM_PYTHON" benchmark_vllm_lmcache_tensor_cucomp.py \
+"$VLLM_PYTHON" benchmark_vllm_lmcache_bftc.py \
   --model-name Qwen/Qwen3-4B-Instruct-2507
 ```
 

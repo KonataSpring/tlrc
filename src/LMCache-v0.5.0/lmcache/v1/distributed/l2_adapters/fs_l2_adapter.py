@@ -291,11 +291,11 @@ class FSL2Adapter(L2AdapterInterface):
         self._next_task_id: L2TaskId = 0
         self._completed_store_tasks: dict[L2TaskId, L2StoreResult] = {}
         self._completed_lookup_tasks: dict[L2TaskId, Bitmap] = {}
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
         self._completed_lookup_object_sizes: dict[
             L2TaskId, tuple[int | None, ...]
         ] = {}
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
         self._completed_load_tasks: dict[L2TaskId, Bitmap] = {}
         self._lock = threading.Lock()
 
@@ -383,7 +383,7 @@ class FSL2Adapter(L2AdapterInterface):
                 self._completed_lookup_object_sizes.pop(task_id, None)
             return bitmap
 
-    # ------------------for lmcache+tensor_cucomp------------------
+    # ------------------for lmcache+bftc------------------
     def query_lookup_and_lock_result_info(
         self, task_id: L2TaskId
     ) -> L2LookupResult | None:
@@ -394,7 +394,7 @@ class FSL2Adapter(L2AdapterInterface):
                 return None
             sizes = self._completed_lookup_object_sizes.pop(task_id, None)
         return L2LookupResult(bitmap=bitmap, object_sizes=sizes)
-    # ------------------for lmcache+tensor_cucomp------------------
+    # ------------------for lmcache+bftc------------------
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         # No-op: FS adapter has no eviction, so locking
@@ -499,7 +499,7 @@ class FSL2Adapter(L2AdapterInterface):
     def _key_to_path(self, key: ObjectKey) -> Path:
         return self._base_path / _object_key_to_filename(key)
 
-    # ------------------for lmcache+tensor_cucomp------------------
+    # ------------------for lmcache+bftc------------------
     async def _key_size_on_disk(
         self,
         key: ObjectKey,
@@ -518,7 +518,7 @@ class FSL2Adapter(L2AdapterInterface):
         except OSError:
             logger.warning("Failed to stat L2 object %s", path, exc_info=True)
             return None
-    # ------------------for lmcache+tensor_cucomp------------------
+    # ------------------for lmcache+bftc------------------
 
     def _key_to_file_and_tmp_path(self, key: ObjectKey) -> tuple[Path, Path]:
         """Return ``(final_path, tmp_path)``.
@@ -681,23 +681,23 @@ class FSL2Adapter(L2AdapterInterface):
         task_id: L2TaskId,
     ) -> None:
         bitmap = Bitmap(len(keys))
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
         object_sizes: list[int | None] = [None] * len(keys)
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
         for i, key in enumerate(keys):
             size = await self._key_size_on_disk(key)
             if size is None:
                 continue
             bitmap.set(i)
-            # ------------------for lmcache+tensor_cucomp------------------
+            # ------------------for lmcache+bftc------------------
             object_sizes[i] = size
-            # ------------------for lmcache+tensor_cucomp------------------
+            # ------------------for lmcache+bftc------------------
 
         with self._lock:
             self._completed_lookup_tasks[task_id] = bitmap
-            # ------------------for lmcache+tensor_cucomp------------------
+            # ------------------for lmcache+bftc------------------
             self._completed_lookup_object_sizes[task_id] = tuple(object_sizes)
-            # ------------------for lmcache+tensor_cucomp------------------
+            # ------------------for lmcache+bftc------------------
         self._lookup_efd.notify()
 
     # ---- load -----------------------------------------------------------

@@ -26,11 +26,11 @@ except Exception as exc:  # pragma: no cover
     ) from exc
 
 try:
-    import tensor_cucomp
+    import bftc
 except Exception as exc:  # pragma: no cover
     raise SystemExit(
-        "Failed to import tensor_cucomp. Install it first from the sibling repository, for example:\n"
-        "  cd ../../src/tensor_cucomp/python\n"
+        "Failed to import bftc. Install it first from the sibling repository, for example:\n"
+        "  cd ../../src/bftc/python\n"
         "  pip install --no-build-isolation --no-deps ."
     ) from exc
 
@@ -45,7 +45,7 @@ DEFAULT_LAYER_PREFIX = "model.layers."
 
 SCOPE_CHOICES = ("full_model", "single_layer", "layer_window", "all_layers", "tensor_names")
 PACKAGE_LOADER_CHOICES = ("cpp_device", "cpp_device_pageable", "cpp_mmap")
-REPRESENTATION_CHOICES = ("raw", "tensor_cucomp")
+REPRESENTATION_CHOICES = ("raw", "bftc")
 
 PLANNER_SUMMARY_FIELDS = (
     "resolved_byte_budget",
@@ -64,8 +64,8 @@ PLANNER_SUMMARY_FIELDS = (
 )
 
 BATCHED_CODEC_BACKEND_BY_NAME = {
-    "high_level": tensor_cucomp.BatchedCodecBackend.HIGH_LEVEL,
-    "low_level": tensor_cucomp.BatchedCodecBackend.LOW_LEVEL,
+    "high_level": bftc.BatchedCodecBackend.HIGH_LEVEL,
+    "low_level": bftc.BatchedCodecBackend.LOW_LEVEL,
 }
 
 
@@ -191,9 +191,9 @@ class WeightFlowRun:
     generate_report: int
     notes: str
     # Cross-representation online restore fields. These are intentionally kept
-    # separate from the TensorCuComp-only diagnostic timings above.
-    representation: str = "tensor_cucomp"
-    source_format: str = "tccp"
+    # separate from the BFTC-only diagnostic timings above.
+    representation: str = "bftc"
+    source_format: str = "bftc"
     stored_payload_bytes: int | None = None
     source_backing_file_bytes: int | None = None
     source_read_ms: float | None = None
@@ -390,7 +390,7 @@ def load_compressed_package_to_gpu(
         raise ValueError(f"package_loader={package_loader!r} requires package file: {package_path}")
 
     load_t0 = time.perf_counter() if python_timing else None
-    result = tensor_cucomp.load_compression_package_from_file(
+    result = bftc.load_compression_package_from_file(
         package_path,
         target=target,
         gpu=gpu,
@@ -477,7 +477,7 @@ def resolve_window_selections_from_inputs(
     tensors: Mapping[str, torch.Tensor],
     layer_names: Mapping[str, str],
 ) -> list[WindowSelection]:
-    """Resolve restore scopes before compression so raw and TCC use one scope."""
+    """Resolve restore scopes before compression so raw and BFTC use one scope."""
     scope = str(args.scope).strip().lower()
     available_layers = layer_names_in_inputs(tensors, layer_names)
     available_tensors = set(tensors)
@@ -627,7 +627,7 @@ def make_preallocated_outputs(
     device: torch.device,
 ) -> list[Any]:
     return [
-        tensor_cucomp.TensorEntry(
+        bftc.TensorEntry(
             name=name,
             tensor=allocate_output_like(tensor, device),
             layer_name=str(layer_names.get(name, "")),
@@ -734,7 +734,10 @@ def compare_selected_tensors(
             raise AssertionError(
                 f"{name}: stride mismatch {tuple(tensor.stride())} != {tuple(reference.stride())}"
             )
-        if not torch.equal(tensor.detach().cpu(), reference.detach().cpu()):
+        if not torch.equal(
+            tensor.detach().cpu().contiguous().view(torch.uint8),
+            reference.detach().cpu().contiguous().view(torch.uint8),
+        ):
             raise AssertionError(f"{name}: tensor values differ")
     missing = sorted(set(expected) - seen)
     if missing:
@@ -747,7 +750,7 @@ def make_scheduler(
     batched_codec_backend: str,
     args: argparse.Namespace,
 ) -> Any:
-    scheduler = tensor_cucomp.SchedulerOptions()
+    scheduler = bftc.SchedulerOptions()
     scheduler.execution_mode = cm.EXECUTION_MODE_BY_NAME[execution_mode]
     scheduler.batched_codec_backend = BATCHED_CODEC_BACKEND_BY_NAME[batched_codec_backend]
     if args.max_concurrent_streams is not None:
@@ -764,7 +767,7 @@ def make_decompress_scheduler(
     batched_codec_backend: str,
     args: argparse.Namespace,
 ) -> Any:
-    scheduler = tensor_cucomp.SchedulerOptions()
+    scheduler = bftc.SchedulerOptions()
     scheduler.execution_mode = cm.EXECUTION_MODE_BY_NAME[execution_mode]
     scheduler.batched_codec_backend = BATCHED_CODEC_BACKEND_BY_NAME[batched_codec_backend]
     if args.max_concurrent_streams is not None:
@@ -778,7 +781,7 @@ def make_decompress_scheduler(
 def package_path(temp_root: Path, algorithm: str, stem: str) -> Path:
     payload_dir = layout.payload_dir(temp_root)
     payload_dir.mkdir(parents=True, exist_ok=True)
-    return payload_dir / f"{algorithm}_{stem}.tccp"
+    return payload_dir / f"{algorithm}_{stem}.bftc"
 
 
 def write_package_to_file(
@@ -787,7 +790,7 @@ def write_package_to_file(
     *,
     collect_io_metrics: bool,
 ) -> dict[str, float | int]:
-    result = tensor_cucomp.save_compression_package_to_file(
+    result = bftc.save_compression_package_to_file(
         package,
         path,
         collect_io_metrics=collect_io_metrics,
@@ -811,7 +814,7 @@ def clean_cuda() -> None:
         torch.cuda.empty_cache()
 
 
-def run_one_tensor_cucomp_flow(
+def run_one_bftc_flow(
     *,
     args: argparse.Namespace,
     model_name: str,
@@ -845,7 +848,7 @@ def run_one_tensor_cucomp_flow(
     cleanup_ms: float | None = None
 
     temp_dir_arg = None if args.temp_root is None else str(args.temp_root)
-    with tempfile.TemporaryDirectory(prefix="tensor-cucomp-weight-", dir=temp_dir_arg) as temp_name:
+    with tempfile.TemporaryDirectory(prefix="bftc-weight-", dir=temp_dir_arg) as temp_name:
         temp_root = Path(temp_name).resolve()
         package_file = package_path(temp_root, algorithm_key, stem)
         package = None
@@ -858,7 +861,7 @@ def run_one_tensor_cucomp_flow(
                 torch.cuda.synchronize(device)
             compress_t0 = time.perf_counter()
             compress_call_t0 = time.perf_counter()
-            compress_result = tensor_cucomp.tensors_split_compress(
+            compress_result = bftc.tensors_split_compress(
                 tensors,
                 layer_names=layer_names,
                 codec=codec,
@@ -927,7 +930,7 @@ def run_one_tensor_cucomp_flow(
                     torch.cuda.synchronize(device)
                 api_t0 = time.perf_counter()
                 decomp_call_t0 = time.perf_counter()
-                decompression = tensor_cucomp.tensors_decompress_merge(
+                decompression = bftc.tensors_decompress_merge(
                     loaded_package,
                     outputs=output_entries,
                     scheduler=decompress_scheduler,
@@ -962,7 +965,7 @@ def run_one_tensor_cucomp_flow(
                 ready_sm_logical_bytes = sum(int(desc["sm_logical_bytes"]) for desc in descriptors)
                 if ready_storage_bytes != scope_storage_bytes:
                     raise AssertionError(
-                        "Scoped TensorCuComp package bytes do not match the paired raw tensor scope: "
+                        "Scoped BFTC package bytes do not match the paired raw tensor scope: "
                         f"{ready_storage_bytes} != {scope_storage_bytes}"
                     )
 
@@ -1080,8 +1083,8 @@ def run_one_tensor_cucomp_flow(
                         f"exp_ratio_vs_payload={component_stats.get('exp_ratio_vs_payload')}; "
                         f"sm_ratio_vs_payload={component_stats.get('sm_ratio_vs_payload')}"
                     ),
-                    representation="tensor_cucomp",
-                    source_format="tccp",
+                    representation="bftc",
+                    source_format="bftc",
                     stored_payload_bytes=package_bytes,
                     source_backing_file_bytes=int(write_stats["package_file_bytes"]),
                     source_read_ms=input_disk_read_ms if generate_report else None,
@@ -1131,8 +1134,8 @@ def run_one_tensor_cucomp_flow(
             row.layer_count = scope_layer_count
             row.tensor_count = len(tensors)
             row.ready_storage_bytes = scope_storage_bytes
-            row.representation = "tensor_cucomp"
-            row.source_format = "tccp"
+            row.representation = "bftc"
+            row.source_format = "bftc"
             row.target_layout = "preallocated_from_source_layout"
             run_rows.append(row)
             eprint(
@@ -1522,7 +1525,7 @@ def summarize_runs(runs: Sequence[WeightFlowRun]) -> dict[str, Any]:
                 None,
             ),
         }
-        if representation == "tensor_cucomp":
+        if representation == "bftc":
             paired_speedups = [
                 raw_online_ms_by_iteration_scope[
                     (int(item.iteration), item.restore_scope, item.restore_label)
@@ -1542,10 +1545,10 @@ def summarize_runs(runs: Sequence[WeightFlowRun]) -> dict[str, Any]:
                 )
             ]
             summary[summary_key]["paired_online_speedup_count"] = len(paired_speedups)
-            summary[summary_key]["mean_paired_raw_over_tensor_cucomp_online_speedup"] = (
+            summary[summary_key]["mean_paired_raw_over_bftc_online_speedup"] = (
                 statistics.mean(paired_speedups) if paired_speedups else None
             )
-            summary[summary_key]["median_paired_raw_over_tensor_cucomp_online_speedup"] = (
+            summary[summary_key]["median_paired_raw_over_bftc_online_speedup"] = (
                 statistics.median(paired_speedups) if paired_speedups else None
             )
         for prefix in ("compress_planner_", "decompress_planner_"):
@@ -1559,9 +1562,9 @@ def summarize_runs(runs: Sequence[WeightFlowRun]) -> dict[str, Any]:
 
 def write_outputs(results_dir: Path, runs: Sequence[WeightFlowRun], meta: dict[str, Any]) -> None:
     results_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = results_dir / "tensor_cucomp_weight_runs.csv"
-    summary_path = results_dir / "tensor_cucomp_weight_summary.json"
-    meta_path = results_dir / "tensor_cucomp_weight_meta.json"
+    csv_path = results_dir / "bftc_weight_runs.csv"
+    summary_path = results_dir / "bftc_weight_summary.json"
+    meta_path = results_dir / "bftc_weight_meta.json"
 
     rows = [run.to_dict() for run in runs]
     fieldnames = list(WeightFlowRun.__dataclass_fields__.keys())
@@ -1581,8 +1584,8 @@ def write_outputs(results_dir: Path, runs: Sequence[WeightFlowRun], meta: dict[s
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Run paired raw/TensorCuComp weight restore flows for one requested model scope. "
-            "TensorCuComp compression and package writing are offline preparation; the "
+            "Run paired raw/BFTC weight restore flows for one requested model scope. "
+            "BFTC compression and package writing are offline preparation; the "
             "online comparison is raw safetensors read plus H2D copy versus package load "
             "plus decompress-merge into the same preallocated GPU layout."
         )
@@ -1597,11 +1600,11 @@ def parse_args() -> argparse.Namespace:
         "--representations",
         type=cm.lower_token,
         nargs="+",
-        default=["raw", "tensor_cucomp"],
+        default=["raw", "bftc"],
         choices=list(REPRESENTATION_CHOICES),
         help=(
             "Storage representations to measure. raw is selected safetensors; "
-            "tensor_cucomp is a temporary .tccp package created offline per scope."
+            "bftc is a temporary .bftc package created offline per scope."
         ),
     )
     parser.add_argument(
@@ -1666,7 +1669,7 @@ def parse_args() -> argparse.Namespace:
         "--generate-report",
         type=zero_or_one_int,
         default=0,
-        help="Enable tensor_cucomp library report collection. Default 0 to avoid timing overhead.",
+        help="Enable bftc library report collection. Default 0 to avoid timing overhead.",
     )
     parser.add_argument(
         "--temp-root",
@@ -1721,7 +1724,7 @@ def main() -> int:
     chunk_size_overrides = cm.chunk_size_overrides_from_args(args)
     runs: list[WeightFlowRun] = []
     raw_flow_count = len(scoped_inputs) * int(args.iters) if "raw" in args.representations else 0
-    tensor_cucomp_flow_count = (
+    bftc_flow_count = (
         len(scoped_inputs)
         * len(args.algorithms)
         * len(chunk_size_overrides)
@@ -1729,10 +1732,10 @@ def main() -> int:
         * len(args.execution_modes)
         * len(args.package_loader)
         * int(args.iters)
-        if "tensor_cucomp" in args.representations
+        if "bftc" in args.representations
         else 0
     )
-    total = raw_flow_count + tensor_cucomp_flow_count
+    total = raw_flow_count + bftc_flow_count
     step = 0
     for iteration in range(1, int(args.iters) + 1):
         if "raw" in args.representations:
@@ -1755,7 +1758,7 @@ def main() -> int:
                         iteration=iteration,
                     )
                 )
-        if "tensor_cucomp" in args.representations:
+        if "bftc" in args.representations:
             for chunk_size_override in chunk_size_overrides:
                 for algorithm_name in args.algorithms:
                     for batched_codec_backend in args.batched_codec_backends:
@@ -1765,12 +1768,12 @@ def main() -> int:
                                     step += 1
                                     eprint(
                                         f"[flow {step}/{total}] iter={iteration} model={model_name} "
-                                        f"representation=tensor_cucomp scope={selection.label} "
+                                        f"representation=bftc scope={selection.label} "
                                         f"algo={algorithm_name} chunk={chunk_size_override} "
                                         f"backend={batched_codec_backend} exec={execution_mode} "
                                         f"loader={package_loader}"
                                     )
-                                    rows = run_one_tensor_cucomp_flow(
+                                    rows = run_one_bftc_flow(
                                         args=args,
                                         model_name=model_name,
                                         tensors=scoped_tensors,
@@ -1815,16 +1818,16 @@ def main() -> int:
         "tensor_count": len(tensors),
         "layer_name_entries": len(layer_names),
         "comparison_semantics": {
-            "scope": "each raw/TensorCuComp comparison uses one identical requested tensor scope",
+            "scope": "each raw/BFTC comparison uses one identical requested tensor scope",
             "target_layout": "both paths restore into a preallocated GPU tensor layout derived from source size, stride, and storage offset",
-            "online_metric": "online_restore_total_ms excludes TensorCuComp offline split-compress and temporary package write",
+            "online_metric": "online_restore_total_ms excludes BFTC offline split-compress and temporary package write",
             "raw_source": "selected tensors are materialized from the original safetensors shards per measured raw flow",
         },
-        "temporary_package_policy": "one temporary TensorCuComp package directory per scope-and-codec flow; deleted immediately after that flow",
+        "temporary_package_policy": "one temporary BFTC package directory per scope-and-codec flow; deleted immediately after that flow",
         "output_schema": {
-            "csv": "tensor_cucomp_weight_runs.csv",
-            "summary": "tensor_cucomp_weight_summary.json",
-            "meta": "tensor_cucomp_weight_meta.json",
+            "csv": "bftc_weight_runs.csv",
+            "summary": "bftc_weight_summary.json",
+            "meta": "bftc_weight_meta.json",
         },
     }
     write_outputs(results_dir, runs, meta)

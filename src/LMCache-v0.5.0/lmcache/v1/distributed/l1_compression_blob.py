@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compressed tensor_cucomp L1 blob wrappers and layout helpers."""
+"""Compressed bftc L1 blob wrappers and layout helpers."""
 
-# ------------------for lmcache+tensor_cucomp------------------
+# ------------------for lmcache+bftc------------------
 from __future__ import annotations
 
 import torch
@@ -44,7 +44,7 @@ def _narrow_byte_memory_obj(obj: MemoryObj, size: int) -> None:
 
 
 class CompressedMemoryObj(MemoryObj):
-    """Allocator-owned tensor_cucomp blob plus its original KV layout."""
+    """Allocator-owned bftc blob plus its original KV layout."""
 
     def __init__(
         self,
@@ -146,4 +146,4 @@ class CompressedMemoryObj(MemoryObj):
     def parent(self):
         return self._storage.parent()
 
-# ------------------for lmcache+tensor_cucomp------------------
+# ------------------for lmcache+bftc------------------

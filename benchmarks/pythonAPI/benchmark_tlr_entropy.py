@@ -48,6 +48,18 @@ PRECISION_TO_DTYPE = {
     "fp32": torch.float32,
 }
 DTYPE_TO_PRECISION = {value: key for key, value in PRECISION_TO_DTYPE.items()}
+DTYPE_TO_PRECISION.update({
+    torch.float8_e5m2: "fp8_e5m2",
+    torch.float8_e4m3fn: "fp8_e4m3fn",
+})
+# FP8 is accepted for native stored tensors, not as a Transformers compute dtype.
+SPLIT_FORMATS = {
+    "bf16": (16, 8, 7, 1),
+    "fp16": (16, 5, 10, 8),
+    "fp32": (32, 8, 23, 1),
+    "fp8_e5m2": (8, 5, 2, 8),
+    "fp8_e4m3fn": (8, 4, 3, 2),
+}
 CSV_FIELDS = [
     "source",
     "precision",
@@ -255,7 +267,7 @@ def transformers_checkpoint_view(
         flush=True,
     )
     shard_paths = {path.resolve() for path in manifest.shards}
-    with tempfile.TemporaryDirectory(prefix="tensorcucomp-tlr-model-") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="bftc-tlr-model-") as temp_dir:
         view_dir = Path(temp_dir)
         for source in model_dir.iterdir():
             if source.name in {".cache", "model.safetensors.index.json"}:
@@ -315,6 +327,30 @@ def entropy_bits_per_byte(counts: torch.Tensor) -> float | None:
     return float(-(probabilities * torch.log2(probabilities)).sum().item())
 
 
+def pack_fields(values: torch.Tensor, width: int) -> torch.Tensor:
+    """Pack unsigned fields in element order, least significant bits first."""
+    nbytes = (values.numel() * width + 7) // 8
+    offsets = torch.arange(nbytes, dtype=torch.int64) * 8
+    first, shift = offsets // width, offsets % width
+    extra = (7 + width - 1) // width
+    padded = torch.cat((values, values.new_zeros(extra + 1)))
+    packed = padded[first] >> shift
+    for j in range(1, extra + 1):
+        packed |= padded[first + j] << (j * width - shift)
+    return packed & 0xFF
+
+
+def unpack_fields(packed: torch.Tensor, width: int, count: int) -> torch.Tensor:
+    offsets = torch.arange(count, dtype=torch.int64) * width
+    first, shift = offsets // 8, offsets % 8
+    byte_count = (width + 14) // 8
+    padded = torch.cat((packed, packed.new_zeros(byte_count)))
+    words = padded[first].clone()
+    for j in range(1, byte_count):
+        words |= padded[first + j] << (8 * j)
+    return (words >> shift) & ((1 << width) - 1)
+
+
 @dataclass
 class EntropyAccumulator:
     raw: torch.Tensor = field(default_factory=empty_histogram)
@@ -349,63 +385,39 @@ class EntropyAccumulator:
 
         self.tensor_count += 1
         self.element_count += int(flat.numel())
-        for start in range(0, int(flat.numel()), int(chunk_elements)):
-            chunk = flat[start : start + int(chunk_elements)]
-            if precision in {"bf16", "fp16"}:
-                bits = chunk.view(torch.int16).to(torch.int64) & 0xFFFF
-            else:
-                bits = chunk.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-
-            if precision == "bf16":
-                raw_lanes = [bits & 0xFF, (bits >> 8) & 0xFF]
-                exp = (bits >> 7) & 0xFF
-                sm_lanes = [(((bits >> 15) & 0x1) << 7) | (bits & 0x7F)]
-                sm_value = sm_lanes[0]
-                reconstructed = (
-                    (((sm_value >> 7) & 0x1) << 15)
-                    | (exp << 7)
-                    | (sm_value & 0x7F)
-                )
-            elif precision == "fp16":
-                raw_lanes = [bits & 0xFF, (bits >> 8) & 0xFF]
-                exp = (bits >> 10) & 0x1F
-                sm_word = (((bits >> 15) & 0x1) << 10) | (bits & 0x03FF)
-                sm_lanes = [sm_word & 0xFF, (sm_word >> 8) & 0xFF]
-                reconstructed = (
-                    (((sm_word >> 10) & 0x1) << 15)
-                    | (exp << 10)
-                    | (sm_word & 0x03FF)
-                )
-            else:
-                raw_lanes = [
-                    bits & 0xFF,
-                    (bits >> 8) & 0xFF,
-                    (bits >> 16) & 0xFF,
-                    (bits >> 24) & 0xFF,
-                ]
-                exp = (bits >> 23) & 0xFF
-                sm_word = (((bits >> 31) & 0x1) << 23) | (bits & 0x7FFFFF)
-                sm_lanes = [
-                    sm_word & 0xFF,
-                    (sm_word >> 8) & 0xFF,
-                    (sm_word >> 16) & 0xFF,
-                ]
-                reconstructed = (
-                    (((sm_word >> 23) & 0x1) << 31)
-                    | (exp << 23)
-                    | (sm_word & 0x7FFFFF)
-                )
-
+        storage_bits, exponent_bits, mantissa_bits, cluster = SPLIT_FORMATS[precision]
+        sm_bits = mantissa_bits + 1
+        # Chunk boundaries must not insert padding inside a tensor's bitstream.
+        step = max(cluster, int(chunk_elements) // cluster * cluster)
+        integer_dtype = {8: torch.uint8, 16: torch.int16, 32: torch.int32}[storage_bits]
+        for start in range(0, int(flat.numel()), step):
+            chunk = flat[start : start + step]
+            bits = chunk.view(integer_dtype).to(torch.int64) & ((1 << storage_bits) - 1)
+            exponent = (bits >> mantissa_bits) & ((1 << exponent_bits) - 1)
+            sm_value = ((bits >> (storage_bits - 1)) << mantissa_bits) | (
+                bits & ((1 << mantissa_bits) - 1)
+            )
+            exp = pack_fields(exponent, exponent_bits)
+            sm = pack_fields(sm_value, sm_bits)
+            restored_exp = unpack_fields(exp, exponent_bits, bits.numel())
+            restored_sm = unpack_fields(sm, sm_bits, bits.numel())
+            reconstructed = (
+                ((restored_sm >> mantissa_bits) << (storage_bits - 1))
+                | (restored_exp << mantissa_bits)
+                | (restored_sm & ((1 << mantissa_bits) - 1))
+            )
             if not torch.equal(reconstructed, bits):
                 raise AssertionError(
                     f"Bit-exact split/merge verification failed for {precision}"
                 )
-            for raw_lane in raw_lanes:
-                add_histogram(self.raw, raw_lane)
+            for byte in range(storage_bits // 8):
+                add_histogram(self.raw, (bits >> (8 * byte)) & 0xFF)
             add_histogram(self.exp, exp)
-            for lane_index, sm_lane in enumerate(sm_lanes):
-                add_histogram(self.sm, sm_lane)
-                add_histogram(self.sm_lanes[lane_index], sm_lane)
+            add_histogram(self.sm, sm)
+            # Per-element byte lanes only exist in the BF16 and FP32 layouts.
+            if sm_bits % 8 == 0:
+                for lane in range(sm_bits // 8):
+                    add_histogram(self.sm_lanes[lane], sm[lane::sm_bits // 8])
 
         return precision
 
@@ -825,9 +837,13 @@ def main() -> int:
         "kv_precisions": list(args.kv_precisions) if not args.skip_kv else [],
         "weight_precision_policy": "native_checkpoint_dtype",
         "skipped_nonfloating_weight_tensors": int(skipped_weight_tensors),
+        "split_encoding_version": 5,
+        "entropy_symbol": "packed byte, including zeroed final-byte padding",
         "split_semantics": {
             "bf16": "EXP 1 byte + SM 1 byte",
-            "fp16": "EXP 1 byte + SM 2 bytes",
+            "fp16": "EXP 5 bytes + SM 11 bytes per 8 elements; tight tail",
+            "fp8_e5m2": "EXP 5 bytes + SM 3 bytes per 8 elements; tight tail",
+            "fp8_e4m3fn": "EXP 1 byte + SM 1 byte per 2 elements; tight tail",
             "fp32": "EXP 1 byte + SM 3 bytes",
         },
         "entropy_definition": "H(X) = -sum_b p(b) * log2(p(b))",

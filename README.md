@@ -1,6 +1,6 @@
-# TensorCuComp
+# bitfaith-tensor-compress
 
-TensorCuComp is a CUDA/nvCOMP based tensor compression project for large
+bitfaith-tensor-compress (BFTC) is a CUDA/nvCOMP based tensor compression project for large
 language model inference. It provides a lossless split-compress /
 decompress-merge workflow for model weights and KV cache tensors, plus an
 LMCache integration path for compressed-at-rest cache objects.
@@ -9,7 +9,7 @@ The project focuses on three use cases:
 
 - offline model-weight package generation and restore;
 - KV cache package fetch from GPU memory, CPU memory, or SSD tiers;
-- end-to-end vLLM/SGLang + LMCache serving experiments with TensorCuComp
+- end-to-end vLLM/SGLang + LMCache serving experiments with BFTC
   compressed cache storage.
 
 ## Repository Layout
@@ -20,8 +20,8 @@ deployment configuration:
 ```text
 .
 |-- src/
-|   |-- tensor_cucomp/
-|   |   |-- include/              # public C++ API
+|   |-- bftc/
+|   |   |-- include/bftc/         # public C++ API
 |   |   |-- src/
 |   |   |   |-- common/           # CUDA, memory, metrics, and workspace utilities
 |   |   |   |-- split_merge/      # tensor split/merge CUDA primitives
@@ -29,13 +29,13 @@ deployment configuration:
 |   |   |   `-- top/              # execution, planning, and package orchestration
 |   |   |-- python/               # pybind bindings, Python package, and tests
 |   |   `-- cmake/                # CMake package configuration
-|   `-- LMCache-v0.5.0/           # LMCache v0.5.0 runtime with TensorCuComp integration
+|   `-- LMCache-v0.5.0/           # LMCache v0.5.0 runtime with BFTC integration
 |-- benchmarks/
 |   |-- pythonAPI/                # direct weight and KV-cache package benchmarks
 |   |-- LMCache_e2e/              # vLLM/SGLang + LMCache online benchmarks
 |   `-- helper/                   # dataset preparation helpers
 |-- docker/
-|   |-- Dockerfile.tensor_cucomp_e2e
+|   |-- Dockerfile.bftc_e2e
 |   `-- README.md                 # image build and deployment guide
 |-- LICENSE
 `-- README.md
@@ -58,38 +58,41 @@ be supplied before the corresponding workloads run.
 
 ## Core Library
 
-The TensorCuComp core lives in `src/tensor_cucomp`.
+The BFTC core lives in `src/bftc`.
 
 Main C++ entry points:
 
-- `tensor_cucomp::tensors_split_compress`
-- `tensor_cucomp::tensors_decompress_merge`
-- `tensor_cucomp::save_compression_package_to_file`
-- `tensor_cucomp::load_compression_package_from_file`
+- `bftc::tensors_split_compress`
+- `bftc::tensors_decompress_merge`
+- `bftc::save_compression_package_to_file`
+- `bftc::load_compression_package_from_file`
 
 Main Python import:
 
 ```python
-import tensor_cucomp
+import bftc
 ```
 
-The Python wheel package name is `tensor-cucomp`.
+The Python distribution name is `bitfaith-tensor-compress`; its import name is
+`bftc`. The C++ package is `bftc`, with targets `bftc::core` and
+`bftc::split_merge`. Version 0.2.0 requires NVIDIA nvCOMP 5.3.0 (archive
+`5.3.0.16`); both Dockerfiles install the verified CUDA 13 archives.
 
 For detailed core build and API notes, see
-`src/tensor_cucomp/README.md`.
+`src/bftc/README.md`.
 
 ## Docker Deployment
 
 The project-owned deployment image is defined by:
 
 ```bash
-docker/Dockerfile.tensor_cucomp_e2e
+docker/Dockerfile.bftc_e2e
 ```
 
 It builds two isolated uv-managed Python environments in one container:
 
-- `/opt/venvs/vllm`: vLLM + LMCache + TensorCuComp
-- `/opt/venvs/sglang`: SGLang + LMCache + TensorCuComp
+- `/opt/venvs/vllm`: vLLM + LMCache + BFTC
+- `/opt/venvs/sglang`: SGLang + LMCache + BFTC
 
 See `docker/README.md` for build arguments, architecture notes, and runtime
 commands.
@@ -100,7 +103,7 @@ Benchmark documentation starts at `benchmarks/README.md`.
 
 The two main benchmark groups are:
 
-- `benchmarks/pythonAPI`: direct TensorCuComp model-weight and KV-cache package
+- `benchmarks/pythonAPI`: direct BFTC model-weight and KV-cache package
   benchmarks;
 - `benchmarks/LMCache_e2e`: online vLLM/SGLang + LMCache E2E benchmarks.
 
@@ -110,4 +113,4 @@ artifacts and should not be committed to the source repository.
 
 ## License
 
-TensorCuComp is released under the MIT License. See `LICENSE`.
+BFTC is released under the MIT License. See `LICENSE`.

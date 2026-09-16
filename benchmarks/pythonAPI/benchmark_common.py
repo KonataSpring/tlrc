@@ -19,11 +19,11 @@ except Exception as exc:  # pragma: no cover
     ) from exc
 
 try:
-    import tensor_cucomp
+    import bftc
 except Exception as exc:  # pragma: no cover
     raise SystemExit(
-        "Failed to import tensor_cucomp. Install it first from the sibling repository, for example:\n"
-        "  cd ../../src/tensor_cucomp/python\n"
+        "Failed to import bftc. Install it first from the sibling repository, for example:\n"
+        "  cd ../../src/bftc/python\n"
         "  pip install --no-build-isolation --no-deps ."
     ) from exc
 
@@ -37,34 +37,36 @@ SUPPORTED_DTYPES = {
     torch.float32: "fp32",
     torch.float16: "fp16",
     torch.bfloat16: "bf16",
+    torch.float8_e5m2: "fp8_e5m2",
+    torch.float8_e4m3fn: "fp8_e4m3fn",
 }
 
 ALL_ALGORITHMS = [
-    tensor_cucomp.CodecAlgorithm.ANS,
-    tensor_cucomp.CodecAlgorithm.BITCOMP,
-    tensor_cucomp.CodecAlgorithm.CASCADED,
-    tensor_cucomp.CodecAlgorithm.GDEFLATE,
-    tensor_cucomp.CodecAlgorithm.DEFLATE,
-    tensor_cucomp.CodecAlgorithm.LZ4,
-    tensor_cucomp.CodecAlgorithm.SNAPPY,
-    tensor_cucomp.CodecAlgorithm.ZSTD,
+    bftc.CodecAlgorithm.ANS,
+    bftc.CodecAlgorithm.BITCOMP,
+    bftc.CodecAlgorithm.CASCADED,
+    bftc.CodecAlgorithm.GDEFLATE,
+    bftc.CodecAlgorithm.DEFLATE,
+    bftc.CodecAlgorithm.LZ4,
+    bftc.CodecAlgorithm.SNAPPY,
+    bftc.CodecAlgorithm.ZSTD,
 ]
 
 ALGORITHM_BY_NAME = {str(algo.name).lower(): algo for algo in ALL_ALGORITHMS}
 
 CHECKSUM_POLICY_BY_NAME = {
-    "no_checksum": tensor_cucomp.ChecksumPolicy.NO_CHECKSUM,
-    "compute_and_verify": tensor_cucomp.ChecksumPolicy.COMPUTE_AND_VERIFY,
+    "no_checksum": bftc.ChecksumPolicy.NO_CHECKSUM,
+    "compute_and_verify": bftc.ChecksumPolicy.COMPUTE_AND_VERIFY,
 }
 
 BITSTREAM_KIND_BY_NAME = {
-    "nvcomp_native": tensor_cucomp.BitstreamKind.NVCOMP_NATIVE,
-    "raw": tensor_cucomp.BitstreamKind.RAW,
+    "nvcomp_native": bftc.BitstreamKind.NVCOMP_NATIVE,
+    "raw": bftc.BitstreamKind.RAW,
 }
 
 ANS_SCHEME_BY_NAME = {
-    "auto": tensor_cucomp.ANSCompressionType.AUTO,
-    "rans": tensor_cucomp.ANSCompressionType.RANS,
+    "auto": bftc.ANSCompressionType.AUTO,
+    "rans": bftc.ANSCompressionType.RANS,
 }
 
 DECOMPRESS_BACKEND_CHOICES = [
@@ -79,9 +81,9 @@ DECOMPRESS_BACKEND_CHOICES = [
 ]
 
 EXECUTION_MODE_BY_NAME = {
-    "sequential": tensor_cucomp.ExecutionMode.SEQUENTIAL,
-    "single_stream": tensor_cucomp.ExecutionMode.SINGLE_STREAM,
-    "multi_stream": tensor_cucomp.ExecutionMode.MULTI_STREAM,
+    "sequential": bftc.ExecutionMode.SEQUENTIAL,
+    "single_stream": bftc.ExecutionMode.SINGLE_STREAM,
+    "multi_stream": bftc.ExecutionMode.MULTI_STREAM,
 }
 
 DEFAULT_EXECUTION_MODE = "single_stream"
@@ -737,7 +739,7 @@ def load_model_tensors(model_dir: Path) -> OrderedDict[str, torch.Tensor]:
                 tensors[name] = tensor.detach().contiguous().cpu()
 
     if not tensors:
-        raise RuntimeError("No supported fp32/fp16/bf16 tensors were found in the model.")
+        raise RuntimeError("No supported FP32/FP16/BF16/FP8 E5M2/E4M3FN tensors were found in the model.")
 
     total_bytes = sum(int(t.numel()) * int(t.element_size()) for t in tensors.values())
     eprint(
@@ -753,7 +755,7 @@ def codec_for_algorithm(
     args: argparse.Namespace | None = None,
     chunk_size_override: int | None = None,
 ) -> Any:
-    codec = tensor_cucomp.CodecOptions()
+    codec = bftc.CodecOptions()
     codec.algorithm = algorithm
     if args is None:
         return codec
@@ -793,9 +795,9 @@ def scheduler_for_algorithm(
     algorithm: Any,
     args: argparse.Namespace | None = None,
 ) -> Any:
-    scheduler = tensor_cucomp.SchedulerOptions()
+    scheduler = bftc.SchedulerOptions()
     if args is None or args.execution_mode is None:
-        scheduler.execution_mode = tensor_cucomp.ExecutionMode.SINGLE_STREAM
+        scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
     else:
         scheduler.execution_mode = EXECUTION_MODE_BY_NAME[args.execution_mode]
     if args is not None and args.max_concurrent_streams is not None:

@@ -1,9 +1,9 @@
-# LMCache + TensorCuComp E2E Benchmarks
+# LMCache + BFTC E2E Benchmarks
 
 This folder compares:
 
 - `baseline`: vLLM/SGLang + LMCache storing raw KV objects.
-- `tensor_cucomp`: vLLM/SGLang + LMCache storing losslessly compressed KV objects with TensorCuComp.
+- `bftc`: vLLM/SGLang + LMCache storing losslessly compressed KV objects with BFTC.
 
 Run commands from this directory:
 
@@ -38,9 +38,9 @@ DRY_RUN=1 ENGINES="vllm" ./run_qwen3_4b_2507_matrix.sh
 
 ## Files
 
-- `benchmark_vllm_lmcache_tensor_cucomp.py`: vLLM entrypoint.
-- `benchmark_sglang_lmcache_tensor_cucomp.py`: SGLang entrypoint.
-- `benchmark_lmcache_tensor_cucomp_common.py`: shared runner, workload generation, metrics.
+- `benchmark_vllm_lmcache_bftc.py`: vLLM entrypoint.
+- `benchmark_sglang_lmcache_bftc.py`: SGLang entrypoint.
+- `benchmark_lmcache_bftc_common.py`: shared runner, workload generation, metrics.
 - `engine_python.sh`: shared vLLM/SGLang interpreter resolution for shell entrypoints.
 - `run_qwen3_4b_2507_matrix.sh`: primary Qwen3-4B matrix.
 - `run_gemma4_e4b_it_matrix.sh`: supplementary Gemma matrix.
@@ -127,23 +127,23 @@ Useful overrides:
 DRY_RUN=1 ENGINES="vllm" ./run_qwen3_4b_2507_matrix.sh
 STAGES="scbench longbenchv2" ENGINES=vllm ./run_qwen3_4b_2507_matrix.sh
 SCB_L1_SIZE_GB_LIST="16 32 48" LB_L1_SIZE_GB_LIST="16 32 48" ./run_qwen3_4b_2507_matrix.sh
-SCENARIOS="baseline tensor_cucomp" ./run_qwen3_4b_2507_matrix.sh
+SCENARIOS="baseline bftc" ./run_qwen3_4b_2507_matrix.sh
 SYN_L1_SIZE_GB_LIST="8 16 32" ./run_qwen3_4b_2507_matrix.sh
 RETAIN_PREFETCHED_SWEEP="0 1" ./run_qwen3_4b_2507_matrix.sh
 TOKENS_PER_GB_KVCACHE=<empirical_tokens_per_GiB> ./run_qwen3_4b_2507_matrix.sh
 TENSOR_PARALLEL_SIZE=2 CUDA_VISIBLE_DEVICES=0,1 ./run_qwen3_4b_2507_matrix.sh
-TENSOR_CUCOMP_BATCHED_CODEC_BACKEND=low_level STAGES=scbench SCB_L1_SIZE_GB_LIST=48 SCENARIOS=tensor_cucomp ./run_qwen3_4b_2507_matrix.sh
+BFTC_BATCHED_CODEC_BACKEND=low_level STAGES=scbench SCB_L1_SIZE_GB_LIST=48 SCENARIOS=bftc ./run_qwen3_4b_2507_matrix.sh
 ```
 
-The matrix scripts keep TensorCuComp report collection disabled. For a one-off
-diagnostic run, call `benchmark_vllm_lmcache_tensor_cucomp.py` or
-`benchmark_sglang_lmcache_tensor_cucomp.py` directly with
-`--tensor-cucomp-generate-report`; do not use that mode for final latency
+The matrix scripts keep BFTC report collection disabled. For a one-off
+diagnostic run, call `benchmark_vllm_lmcache_bftc.py` or
+`benchmark_sglang_lmcache_bftc.py` directly with
+`--bftc-generate-report`; do not use that mode for final latency
 numbers.
 
-`TENSOR_CUCOMP_BATCHED_CODEC_BACKEND=low_level` selects the default symmetric
+`BFTC_BATCHED_CODEC_BACKEND=low_level` selects the default symmetric
 compress/decompress path that sub-chunks each tensor by `codec_opts.chunk_size`.
-Set `TENSOR_CUCOMP_BATCHED_CODEC_BACKEND=high_level` only when explicitly
+Set `BFTC_BATCHED_CODEC_BACKEND=high_level` only when explicitly
 comparing against nvCOMP high-level batched managers.
 `chunk_size` must not exceed the selected nvCOMP low-level algorithm's
 per-chunk limit.
@@ -200,7 +200,7 @@ MRC_SESSION_COUNTS="4 8 16" MRC_SCHEDULE_POLICY=round_robin ./run_sharegpt.sh
 ## Direct Entrypoint Example
 
 ```bash
-/opt/venvs/vllm/bin/python benchmark_vllm_lmcache_tensor_cucomp.py \
+/opt/venvs/vllm/bin/python benchmark_vllm_lmcache_bftc.py \
   --model-name Qwen/Qwen3-4B-Instruct-2507 \
   --workload long-doc-qa \
   --data-source synthetic \
@@ -208,10 +208,10 @@ MRC_SESSION_COUNTS="4 8 16" MRC_SCHEDULE_POLICY=round_robin ./run_sharegpt.sh
   --iters 3 \
   --token-pairs "(32768,256)" \
   --lmcache-l1-size-gb 8 \
-  --scenarios baseline tensor_cucomp
+  --scenarios baseline bftc
 ```
 
-Use `/opt/venvs/sglang/bin/python benchmark_sglang_lmcache_tensor_cucomp.py`
+Use `/opt/venvs/sglang/bin/python benchmark_sglang_lmcache_bftc.py`
 for SGLang with the same common arguments. The runner starts the LMCache MP
 server for SGLang as well and passes `--lmcache-config-file` to the SGLang
 server.
@@ -268,17 +268,17 @@ Most useful CSV columns:
   `lmcache_l1_store_oom_rejection_event_count_delta`, and
   `lmcache_l1_store_oom_rejected_keys_delta`.
 - Prefix hit metrics, when exposed by LMCache `/status`: `lmcache_prefetch_l1_hit_keys_delta`, `lmcache_prefetch_l1_hit_rate_delta`, `lmcache_prefetch_overall_hit_rate_delta`.
-- TensorCuComp metrics: `lmcache_tensor_cucomp_store_compression_ratio`, `lmcache_tensor_cucomp_retrieve_compressed_compression_ratio`, `lmcache_tensor_cucomp_store_total_ms_delta`, `lmcache_tensor_cucomp_retrieve_compressed_total_ms_delta`.
+- BFTC metrics: `lmcache_bftc_store_compression_ratio`, `lmcache_bftc_retrieve_compressed_compression_ratio`, `lmcache_bftc_store_total_ms_delta`, `lmcache_bftc_retrieve_compressed_total_ms_delta`.
 
 Prefix-hit counts use LMCache semantics: matching stops at the first missing chunk.
 
 ## Important Knobs
 
 - `ENGINES`: `vllm`, `sglang`, or both.
-- `SCENARIOS`: `baseline`, `tensor_cucomp`, or both.
+- `SCENARIOS`: `baseline`, `bftc`, or both.
 - `L1_SIZE_GB_LIST` / stage-specific `*_L1_SIZE_GB_LIST`: LMCache L1 capacity sweep.
 - `DEFAULT_TOKEN_PAIRS`: prompt/output budget, default `(32768,256)`.
-- `RETAIN_PREFETCHED_SWEEP`: TensorCuComp prefetch retention off/on.
+- `RETAIN_PREFETCHED_SWEEP`: BFTC prefetch retention off/on.
 - `CONTINUE_ON_ERROR`: keep running matrix after a failed sub-run, default `1`.
 - `DRY_RUN`: print commands without running them.
 - `BM_RESULTS_ROOT`: matrix result/log root, default `<workspace>/BM_results`.
@@ -293,8 +293,8 @@ benchmark failure. First check that the released SGLang wheel imports and that
 `sglang.launch_server` exposes `--enable-lmcache` and `--lmcache-config-file`:
 
 ```bash
-tensorcucomp-sglang python -c "import sglang; print('sglang ok')"
-tensorcucomp-sglang python -m sglang.launch_server --help |
+bftc-sglang python -c "import sglang; print('sglang ok')"
+bftc-sglang python -m sglang.launch_server --help |
   grep -E 'enable-lmcache|lmcache-config-file'
 ```
 
@@ -307,6 +307,6 @@ ENGINES=vllm STAGES="scbench longbenchv2" ./run_qwen3_4b_2507_matrix.sh
 ## Correctness Rules
 
 - Shared content must precede per-query content so prefix reuse is meaningful.
-- Baseline and tensor_cucomp use the same prompt order, seed, token pair, L1 size, and concurrency.
+- Baseline and bftc use the same prompt order, seed, token pair, L1 size, and concurrency.
 - No hidden downloads happen during timed runs.
 - vLLM and SGLang both use LMCache MP `/status` metrics in this rebase.

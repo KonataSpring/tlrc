@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sweep raw and TensorCuComp KV-cache restore paths for Qwen/Qwen3-4B-Instruct-2507.
+# Sweep raw and BFTC KV-cache restore paths for Qwen/Qwen3-4B-Instruct-2507.
 
 set -Eeuo pipefail
 
@@ -19,7 +19,7 @@ CHUNK_SIZES=${CHUNK_SIZES:-"16384 32768 65536"}
 BATCHED_CODEC_BACKENDS=${BATCHED_CODEC_BACKENDS:-"low_level"}
 EXECUTION_MODES=${EXECUTION_MODES:-"sequential single_stream"}
 TIERS=${TIERS:-"l1_gpu l2_cpu l4_ssd"}
-REPRESENTATIONS=${REPRESENTATIONS:-"raw tensor_cucomp"}
+REPRESENTATIONS=${REPRESENTATIONS:-"raw bftc"}
 PACKAGE_LOADER=${PACKAGE_LOADER:-"cpp_mmap"}
 WORKSPACE_REUSE=${WORKSPACE_REUSE:-1}
 GENERATE_REPORT=${GENERATE_REPORT:-0}

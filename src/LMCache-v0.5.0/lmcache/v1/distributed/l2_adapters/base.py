@@ -75,7 +75,7 @@ class AdapterUsage:
         return self.total_bytes_used / self.total_capacity_bytes
 
 
-# ------------------for lmcache+tensor_cucomp------------------
+# ------------------for lmcache+bftc------------------
 @dataclass(frozen=True)
 class L2LookupResult:
     """Completed lookup result with optional per-object stored byte lengths.
@@ -88,7 +88,7 @@ class L2LookupResult:
 
     bitmap: Bitmap
     object_sizes: tuple[int | None, ...] | None = None
-# ------------------for lmcache+tensor_cucomp------------------
+# ------------------for lmcache+bftc------------------
 
 
 class L2AdapterInterface(ABC):
@@ -292,7 +292,7 @@ class L2AdapterInterface(ABC):
         """
         pass
 
-    # ------------------for lmcache+tensor_cucomp------------------
+    # ------------------for lmcache+bftc------------------
     def query_lookup_and_lock_result_info(
         self, task_id: L2TaskId
     ) -> L2LookupResult | None:
@@ -306,7 +306,7 @@ class L2AdapterInterface(ABC):
         if bitmap is None:
             return None
         return L2LookupResult(bitmap=bitmap)
-    # ------------------for lmcache+tensor_cucomp------------------
+    # ------------------for lmcache+bftc------------------
 
     @abstractmethod
     def submit_unlock(

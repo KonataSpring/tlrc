@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sweep tensor_cucomp weight package readiness for selected Qwen models.
+# Sweep bftc weight package readiness for selected Qwen models.
 
 set -Eeuo pipefail
 
@@ -12,7 +12,7 @@ PYTHON_BIN=${PYTHON_BIN:-${VLLM_PYTHON:-"$VLLM_VENV/bin/python"}}
 MODELS=${MODELS:-"Qwen/Qwen3-1.7B Qwen/Qwen3-4B-Instruct-2507"}
 ALGORITHMS=${ALGORITHMS:-"ans bitcomp cascaded gdeflate deflate lz4 snappy zstd"}
 ITERS=${ITERS:-10}
-REPRESENTATIONS=${REPRESENTATIONS:-"raw tensor_cucomp"}
+REPRESENTATIONS=${REPRESENTATIONS:-"raw bftc"}
 CHUNK_SIZES=${CHUNK_SIZES:-"16384 32768 65536"}
 BATCHED_CODEC_BACKENDS=${BATCHED_CODEC_BACKENDS:-"low_level"}
 EXECUTION_MODES=${EXECUTION_MODES:-"sequential single_stream"}

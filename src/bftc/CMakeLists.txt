@@ -1,0 +1,227 @@
+cmake_minimum_required(VERSION 3.24)
+project(bftc VERSION 0.2.0 LANGUAGES CXX CUDA)
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  message(STATUS "Building bftc standalone.")
+else()
+  message(STATUS "Building bftc as a subproject.")
+endif()
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CUDA_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+set(
+  BFTC_CUDA_ARCHITECTURES
+  ""
+  CACHE STRING
+  "CUDA architectures for bftc targets. Leave empty to use the toolchain default."
+)
+
+find_package(CUDAToolkit REQUIRED)
+find_package(nvcomp 5.3.0.16 EXACT CONFIG REQUIRED)
+
+set(BFTC_PUBLIC_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
+set(BFTC_PRIVATE_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
+set(
+  BFTC_INSTALL_CMAKEDIR
+  "${CMAKE_INSTALL_LIBDIR}/cmake/bftc"
+  CACHE PATH
+  "Install path for bftc CMake package files."
+)
+option(
+  BFTC_SKIP_INSTALL_RULES
+  "Skip bftc install/export rules (useful when embedding the project as a Python extension subproject)."
+  OFF
+)
+
+function(bftc_apply_cuda_target_defaults target_name)
+  set_target_properties(
+    ${target_name}
+    PROPERTIES
+      CUDA_SEPARABLE_COMPILATION ON
+      CUDA_RESOLVE_DEVICE_SYMBOLS ON
+  )
+
+  if(BFTC_CUDA_ARCHITECTURES)
+    set_property(
+      TARGET ${target_name}
+      PROPERTY CUDA_ARCHITECTURES "${BFTC_CUDA_ARCHITECTURES}"
+    )
+  endif()
+endfunction()
+
+# ------------------------------------------------------------------------------
+# CUDA split/merge primitive library
+# ------------------------------------------------------------------------------
+
+set(BFTC_SPLIT_MERGE_SOURCES
+  src/split_merge/split_merge_codec.cu
+  src/split_merge/split_merge_batched.cu
+  src/split_merge/vectorized_io.cuh
+  src/split_merge/cluster_packing.cuh
+)
+
+add_library(bftc_split_merge STATIC ${BFTC_SPLIT_MERGE_SOURCES})
+add_library(bftc::split_merge ALIAS bftc_split_merge)
+
+set_target_properties(
+  bftc_split_merge
+  PROPERTIES
+    EXPORT_NAME split_merge
+)
+
+target_include_directories(
+  bftc_split_merge
+  PUBLIC
+    $<BUILD_INTERFACE:${BFTC_PUBLIC_INCLUDE_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    $<BUILD_INTERFACE:${BFTC_PRIVATE_INCLUDE_DIR}>
+)
+
+target_link_libraries(
+  bftc_split_merge
+  PUBLIC
+    CUDA::cudart
+)
+
+bftc_apply_cuda_target_defaults(bftc_split_merge)
+
+# ------------------------------------------------------------------------------
+# Core library
+# ------------------------------------------------------------------------------
+
+set(BFTC_CORE_SOURCES
+  src/common/device_scalar.cu
+  src/common/memory.cpp
+  src/common/runtime_info.cpp
+  src/common/workspace_pool.cpp
+  src/nvcomp_codec/common/alloc_internal.cpp
+  src/nvcomp_codec/common/backend.cpp
+  src/nvcomp_codec/common/batched_api.cpp
+  src/nvcomp_codec/common/batched_cleanup.cpp
+  src/nvcomp_codec/common/batched_error.cpp
+  src/nvcomp_codec/common/batched_options.cpp
+  src/nvcomp_codec/common/batched_validation.cpp
+  src/nvcomp_codec/batched/compress.cpp
+  src/nvcomp_codec/batched/decompress.cpp
+  src/nvcomp_codec/batched/pending.cpp
+  src/nvcomp_codec/high_level/batch_output_compaction.cu
+  src/nvcomp_codec/high_level/compress.cpp
+  src/nvcomp_codec/high_level/decompress.cpp
+  src/nvcomp_codec/high_level/scratch_tracker.cpp
+  src/nvcomp_codec/high_level/session.cpp
+  src/nvcomp_codec/low_level/bounds.cpp
+  src/nvcomp_codec/low_level/compress.cpp
+  src/nvcomp_codec/low_level/decompress.cpp
+  src/nvcomp_codec/low_level/pack.cpp
+  src/nvcomp_codec/low_level/packed_payload_assembly.cu
+  src/nvcomp_codec/low_level/session.cpp
+  src/top/tensor_view.cpp
+  src/top/compress.cpp
+  src/top/decompress.cpp
+  src/top/execution/serial_compress.cpp
+  src/top/execution/serial_decompress.cpp
+  src/top/execution/single_stream_compress.cpp
+  src/top/execution/single_stream_decompress.cpp
+  src/top/execution/multi_stream.cpp
+  src/top/execution/multi_stream_compress.cpp
+  src/top/execution/multi_stream_decompress.cpp
+  src/top/planner/split_compress_plan.cpp
+  src/top/planner/batch_memory_planner.cpp
+  src/top/planner/summary_metrics.cpp
+  src/top/package/package.cpp
+  src/top/package/meta_binary.cpp
+  src/top/package/package_container.cpp
+  src/top/package/package_loader.cpp
+  src/top/package/staging_internal.cpp
+  src/top/package/validation.cpp
+)
+
+add_library(bftc_core STATIC ${BFTC_CORE_SOURCES})
+add_library(bftc::core ALIAS bftc_core)
+
+set_target_properties(
+  bftc_core
+  PROPERTIES
+    EXPORT_NAME core
+)
+
+target_include_directories(
+  bftc_core
+  PUBLIC
+    $<BUILD_INTERFACE:${BFTC_PUBLIC_INCLUDE_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    $<BUILD_INTERFACE:${BFTC_PRIVATE_INCLUDE_DIR}>
+)
+
+target_link_libraries(
+  bftc_core
+  PUBLIC
+    bftc_split_merge
+    CUDA::cudart
+    nvcomp::nvcomp
+)
+
+bftc_apply_cuda_target_defaults(bftc_core)
+
+if(NOT BFTC_SKIP_INSTALL_RULES)
+  # ----------------------------------------------------------------------------
+  # Installation and package export
+  # ----------------------------------------------------------------------------
+
+  install(
+    TARGETS
+      bftc_split_merge
+      bftc_core
+    EXPORT bftcTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+  )
+
+  install(
+    DIRECTORY "${BFTC_PUBLIC_INCLUDE_DIR}/"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+  )
+
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/bftcConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion
+  )
+
+  configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bftcConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/bftcConfig.cmake"
+    INSTALL_DESTINATION "${BFTC_INSTALL_CMAKEDIR}"
+  )
+
+  install(
+    FILES
+      "${CMAKE_CURRENT_BINARY_DIR}/bftcConfig.cmake"
+      "${CMAKE_CURRENT_BINARY_DIR}/bftcConfigVersion.cmake"
+    DESTINATION "${BFTC_INSTALL_CMAKEDIR}"
+  )
+
+  install(
+    EXPORT bftcTargets
+    FILE bftcTargets.cmake
+    NAMESPACE bftc::
+    DESTINATION "${BFTC_INSTALL_CMAKEDIR}"
+  )
+endif()

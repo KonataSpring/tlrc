@@ -145,12 +145,12 @@ class InFlightPrefetchRequest:
     pending_lookup_tasks: dict[int, L2TaskId] = field(default_factory=dict)
     # Lookup phase: adapter_idx -> bitmap (populated as results arrive)
     lookup_results: dict[int, Bitmap] = field(default_factory=dict)
-    # ------------------for lmcache+tensor_cucomp------------------
+    # ------------------for lmcache+bftc------------------
     # Lookup phase: adapter_idx -> exact object sizes aligned with request keys.
     lookup_object_sizes: dict[int, tuple[int | None, ...]] = field(
         default_factory=dict
     )
-    # ------------------for lmcache+tensor_cucomp------------------
+    # ------------------for lmcache+bftc------------------
 
     # Load phase: adapter_idx -> bitmap of key indices to load
     load_plan: dict[int, Bitmap] = field(default_factory=dict)
@@ -206,7 +206,7 @@ class PrefetchController(StorageControllerInterface):
         adapter_descriptors: list[AdapterDescriptor],
         policy: PrefetchPolicy,
         max_in_flight: int = 8,
-        tensor_cucomp_controller: "L1CompressionController | None" = None,
+        bftc_controller: "L1CompressionController | None" = None,
     ) -> None:
         self._l1_manager = l1_manager
         self._l2_adapters: dict[int, L2AdapterInterface] = {
@@ -218,7 +218,7 @@ class PrefetchController(StorageControllerInterface):
         }
         self._policy = policy
         self._max_in_flight = max_in_flight
-        self._tensor_cucomp_controller = tensor_cucomp_controller
+        self._bftc_controller = bftc_controller
 
         # Adapters that are being drained and will be removed after all
         # the in-flight operations are done.
@@ -245,10 +245,10 @@ class PrefetchController(StorageControllerInterface):
         # Shadow counters for status reporting (updated in background loop)
         self._status_in_flight_count: int = 0
         self._status_pending_count: int = 0
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
         self._status_in_flight_high_watermark: int = 0
         self._status_pending_high_watermark: int = 0
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
         self._status_lookup_phase_count: int = 0
         self._status_load_phase_count: int = 0
 
@@ -471,12 +471,12 @@ class PrefetchController(StorageControllerInterface):
             "submission_queue_size": submission_queue_size,
             "pending_queue_size": self._status_pending_count,
             "in_flight_request_count": self._status_in_flight_count,
-            # ------------------for lmcache+tensor_cucomp------------------
+            # ------------------for lmcache+bftc------------------
             "pending_queue_high_watermark": self._status_pending_high_watermark,
             "in_flight_request_high_watermark": (
                 self._status_in_flight_high_watermark
             ),
-            # ------------------for lmcache+tensor_cucomp------------------
+            # ------------------for lmcache+bftc------------------
             "lookup_phase_count": self._status_lookup_phase_count,
             "load_phase_count": self._status_load_phase_count,
             "completed_results_count": completed_results_count,
@@ -762,12 +762,12 @@ class PrefetchController(StorageControllerInterface):
             self._submission_queue = []
         self._pending_queue.extend(items)
         self._status_pending_count += len(items)
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
         self._status_pending_high_watermark = max(
             self._status_pending_high_watermark,
             self._status_pending_count,
         )
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
 
     def _start_pending_requests(self) -> None:
         """Start pending requests up to the max in-flight limit."""
@@ -821,12 +821,12 @@ class PrefetchController(StorageControllerInterface):
         )
         self._in_flight_requests[request_id] = request
         self._status_in_flight_count += 1
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
         self._status_in_flight_high_watermark = max(
             self._status_in_flight_high_watermark,
             self._status_in_flight_count,
         )
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
         self._status_lookup_phase_count += 1
 
         self._event_bus.publish(
@@ -859,14 +859,14 @@ class PrefetchController(StorageControllerInterface):
             if adapter_id not in self._draining
         ]
         lookup_results = request.lookup_results
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
         # A compressed object is loadable only when lookup supplied its exact
         # stored length. Filter before policy selection so unavailable sizes
         # have ordinary miss semantics and cannot enter the load plan.
-        if self._tensor_cucomp_controller is not None:
+        if self._bftc_controller is not None:
             exact_lookup_results: dict[int, Bitmap] = {}
             max_serialized_size = (
-                self._tensor_cucomp_controller.max_serialized_size(
+                self._bftc_controller.max_serialized_size(
                     request.layout_desc
                 )
             )
@@ -892,7 +892,7 @@ class PrefetchController(StorageControllerInterface):
                             exact_bitmap.set(index)
                 exact_lookup_results[adapter_idx] = exact_bitmap
             lookup_results = exact_lookup_results
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
 
         load_plan = self._policy.select_load_plan(
             request.keys,
@@ -900,20 +900,20 @@ class PrefetchController(StorageControllerInterface):
             routing_descriptors,
         )
 
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
         serialized_sizes_by_key: dict[ObjectKey, int] = {}
-        if self._tensor_cucomp_controller is not None:
+        if self._bftc_controller is not None:
             for adapter_idx, bitmap in load_plan.items():
                 sizes = request.lookup_object_sizes[adapter_idx]
                 for index in bitmap.get_indices_list():
                     size = sizes[index]
                     if size is None or size <= 0:
                         raise RuntimeError(
-                            "tensor_cucomp load plan contains an object without "
+                            "bftc load plan contains an object without "
                             "a valid serialized size"
                         )
                     serialized_sizes_by_key[request.keys[index]] = size
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
 
         # Step 2: trim the load plan to the policy's retained subset
         num_keys = len(request.keys)
@@ -946,12 +946,12 @@ class PrefetchController(StorageControllerInterface):
         retentions = self._policy.select_l1_retentions(
             keys_to_reserve,
         )
-        if self._tensor_cucomp_controller is not None:
+        if self._bftc_controller is not None:
             write_results = l1_mgr.reserve_write_new_with_layouts(
                 keys=keys_to_reserve,
                 is_temporary=[not r for r in retentions],
                 layout_descs=[
-                    self._tensor_cucomp_controller.serialized_layout(
+                    self._bftc_controller.serialized_layout(
                         serialized_sizes_by_key[key], request.layout_desc
                     )
                     for key in keys_to_reserve
@@ -1013,7 +1013,7 @@ class PrefetchController(StorageControllerInterface):
         if not trimmed_plan:
             # Nothing loadable after filtering
             if request.write_reserved_keys:
-                if self._tensor_cucomp_controller is not None:
+                if self._bftc_controller is not None:
                     l1_mgr.discard_new_write_reservations(
                         request.write_reserved_keys
                     )
@@ -1201,8 +1201,8 @@ class PrefetchController(StorageControllerInterface):
         failed_keys = [k for k in request.write_reserved_keys if k not in loaded_set]
         l1_mgr = self._l1_manager
 
-        # ------------------for lmcache+tensor_cucomp------------------
-        if loaded_keys and self._tensor_cucomp_controller is not None:
+        # ------------------for lmcache+bftc------------------
+        if loaded_keys and self._bftc_controller is not None:
             compressed_loaded_keys: list[ObjectKey] = []
             compressed_result_bitmap = Bitmap(num_keys)
             for global_i, key in enumerate(request.keys):
@@ -1214,7 +1214,7 @@ class PrefetchController(StorageControllerInterface):
                     continue
                 try:
                     compressed_obj = (
-                        self._tensor_cucomp_controller.wrap_prefetched_blob(
+                        self._bftc_controller.wrap_prefetched_blob(
                             storage_obj, request.layout_desc
                         )
                     )
@@ -1230,7 +1230,7 @@ class PrefetchController(StorageControllerInterface):
                     compressed_result_bitmap.set(global_i)
                 except Exception:
                     logger.exception(
-                        "Prefetch request %d: failed to validate tensor_cucomp "
+                        "Prefetch request %d: failed to validate bftc "
                         "blob for %s",
                         request.request_id,
                         key,
@@ -1242,7 +1242,7 @@ class PrefetchController(StorageControllerInterface):
             failed_keys = [
                 k for k in request.write_reserved_keys if k not in loaded_set
             ]
-        # ------------------for lmcache+tensor_cucomp------------------
+        # ------------------for lmcache+bftc------------------
 
         # Phase 2 unlock: release L2 locks for all keys in the load plan
         self._unlock_all_plan_keys(request)
@@ -1256,7 +1256,7 @@ class PrefetchController(StorageControllerInterface):
 
         # Clean up failed keys
         if failed_keys:
-            if self._tensor_cucomp_controller is not None:
+            if self._bftc_controller is not None:
                 l1_mgr.discard_new_write_reservations(failed_keys)
             else:
                 l1_mgr.finish_write(failed_keys)
@@ -1352,7 +1352,7 @@ class PrefetchController(StorageControllerInterface):
         for request in self._in_flight_requests.values():
             if request.phase == PrefetchPhase.PLAN_AND_LOAD:
                 if request.write_reserved_keys:
-                    if self._tensor_cucomp_controller is not None:
+                    if self._bftc_controller is not None:
                         l1_mgr.discard_new_write_reservations(
                             request.write_reserved_keys
                         )

@@ -194,7 +194,7 @@ class MemoryObj(metaclass=abc.ABCMeta):
     def __init__(self, metadata: MemoryObjMetadata):
         self.meta = metadata
 
-    # ------------------for lmcache+tensor_cucomp------------------
+    # ------------------for lmcache+bftc------------------
     def allocator_owned_obj(self) -> "MemoryObj":
         """Return the concrete object that must be returned to its allocator.
 
@@ -204,7 +204,7 @@ class MemoryObj(metaclass=abc.ABCMeta):
         originally produced.
         """
         return self
-    # ------------------for lmcache+tensor_cucomp------------------
+    # ------------------for lmcache+bftc------------------
 
     @abc.abstractmethod
     def invalidate(self):
