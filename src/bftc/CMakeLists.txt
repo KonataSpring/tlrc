@@ -133,6 +133,7 @@ set(BFTC_CORE_SOURCES
   src/top/compress.cpp
   src/top/decompress.cpp
   src/top/execution/serial_compress.cpp
+  src/top/execution/representation.cpp
   src/top/execution/serial_decompress.cpp
   src/top/execution/single_stream_compress.cpp
   src/top/execution/single_stream_decompress.cpp

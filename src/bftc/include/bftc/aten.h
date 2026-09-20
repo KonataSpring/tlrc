@@ -26,6 +26,7 @@ struct AtenTensorEntry {
 
 struct AtenSplitCompressRequest {
   std::vector<AtenTensorEntry> tensors;
+  CompressionMode compression_mode = CompressionMode::EXP;
   MemoryLocation output_location = MemoryLocation::DEVICE;
 
   SplitMergeOptions split_merge_opts{};
@@ -305,6 +306,7 @@ inline AtenSplitCompressResult tensors_split_compress(
 
   CompressTensorViewsRequest core_req;
   core_req.output_location = req.output_location;
+  core_req.compression_mode = req.compression_mode;
   core_req.split_merge_opts = req.split_merge_opts;
   core_req.split_merge_opts.gpu =
       aten_detail::resolve_compress_gpu(req.tensors, req.split_merge_opts.gpu);
@@ -330,9 +332,11 @@ inline AtenSplitCompressResult tensors_split_compress(
     const SplitMergeOptions& split_merge_opts = SplitMergeOptions{},
     const CodecOptions& codec_opts = CodecOptions{},
     const SchedulerOptions& scheduler_opts = SchedulerOptions{},
-    const ReportOptions& report_opts = ReportOptions{}) {
+    const ReportOptions& report_opts = ReportOptions{},
+    CompressionMode compression_mode = CompressionMode::EXP) {
   AtenSplitCompressRequest req;
   req.tensors = tensors;
+  req.compression_mode = compression_mode;
   req.output_location = output_location;
   req.split_merge_opts = split_merge_opts;
   req.codec_opts = codec_opts;
@@ -347,7 +351,8 @@ inline AtenSplitCompressResult tensors_split_compress(
     const SplitMergeOptions& split_merge_opts = SplitMergeOptions{},
     const CodecOptions& codec_opts = CodecOptions{},
     const SchedulerOptions& scheduler_opts = SchedulerOptions{},
-    const ReportOptions& report_opts = ReportOptions{}) {
+    const ReportOptions& report_opts = ReportOptions{},
+    CompressionMode compression_mode = CompressionMode::EXP) {
   std::vector<AtenTensorEntry> entries;
   entries.reserve(tensors.size());
   std::size_t tensor_index = 0;
@@ -364,7 +369,8 @@ inline AtenSplitCompressResult tensors_split_compress(
       split_merge_opts,
       codec_opts,
       scheduler_opts,
-      report_opts);
+      report_opts,
+      compression_mode);
 }
 
 inline AtenDecompressMergeResult tensors_decompress_merge(

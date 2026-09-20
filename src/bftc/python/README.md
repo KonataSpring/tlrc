@@ -15,10 +15,10 @@ Supported tensor dtypes are `torch.float32`, `torch.float16`, `torch.bfloat16`,
 enum members are `TensorPrecision.FP8_E5M2` and `TensorPrecision.FP8_E4M3FN`.
 FP16 automatically packs eight elements into 5 EXP + 11 SM bytes; E5M2 packs
 eight into 5 + 3 bytes, and E4M3FN packs two into 1 + 1 bytes. Partial clusters
-occupy only the bytes needed for their valid bits. All modes/backends use this
-representation with no extra argument. BF16 and FP32 field layouts are unchanged.
+occupy only the bytes needed for their valid bits. The split modes use this
+representation on either codec backend. BF16 and FP32 field layouts are unchanged.
 
-This is a breaking package-format upgrade to metadata version 5. Rebuild the
+This is a breaking package-format upgrade to metadata version 6. Rebuild the
 extension and regenerate old packages/blobs; the reader rejects older metadata.
 The API preserves the input bit patterns and dtype, without converting FP8 to
 another precision. FP8 quantization scales remain the caller's responsibility.
@@ -37,10 +37,45 @@ per-cache-key object granularity and an in-memory transport.
 
 ## What It Exposes
 
+`compression_mode` accepts `"none"`, `"exp"` (default), `"sm"`, `"both"`,
+`"direct"`, or the matching `bftc.CompressionMode` enum. NONE preserves bytes
+without split, compression or reorder; DIRECT compresses original tensor bytes
+without split. Other modes independently encode the selected packed fields.
+Restoration reads the mode from metadata; there is no restore-side mode flag.
+
+```python
+codec = bftc.CodecOptions()
+codec.algorithm = bftc.CodecAlgorithm.ANS
+codec.chunk_size = 65536
+scheduler = bftc.SchedulerOptions()
+scheduler.workspace_reuse = 1
+result = bftc.tensors_split_compress(
+    {"kv": kv}, codec=codec, scheduler=scheduler,
+    compression_mode="direct", generate_report=True,
+)
+restored = bftc.tensors_decompress_merge(result.package, scheduler=scheduler)
+print(result.report.codec_data_types, result.report.direct_byte_fallbacks)
+```
+
+DIRECT resolves the actual nvCOMP input type per algorithm and tensor precision,
+without casting values. ANS uses its native 16-bit mode for BF16/FP16 and E4M3
+mode for FP8 E4M3FN; FP32/E5M2 fall back to bytes and are flagged in the report.
+Bitcomp/Cascaded use same-width integer bit patterns; LZ4, Snappy, Deflate,
+GDeflate and Zstd consume generic bytes. See the
+[complete input-type and memory-management contract](../README.md#compression-modes).
+Contiguous views exclude unrelated prefix storage; noncontiguous NONE/DIRECT
+views preserve their declared span and require compatible restore storage.
+
+LMCache accepts `compression_mode` in its BFTC JSON configuration for
+`exp/sm/both/direct`. NONE is the native raw LMCache path: disable `bftc_mode`.
+Do not wrap uncompressed objects in BFTC containers, as the existing admission
+policy rejects containers larger than their raw KV objects. Restore preserves
+mode, per-part sidecars and native dtype choices when merging multiple blobs.
+
 High-level functions:
 
-- `tensors_split_compress(entries_or_tensor_dict, *, layer_names=None, codec=None, scheduler=None, output_location="cuda", generate_report=False)`
-- `tensors_decompress_merge(package, *, selection=None, outputs=None, generate_report=False)`
+- `tensors_split_compress(entries_or_tensor_dict, *, layer_names=None, codec=None, scheduler=None, output_location="cuda", generate_report=False, compression_mode="exp")`
+- `tensors_decompress_merge(package, *, selection=None, outputs=None, scheduler=None, generate_report=False)`
 - `load_compression_package_from_file(package_path, *, target="device_staged", gpu=0, staging_chunk_bytes=536870912, staging_memory="pinned", use_default_stream=False, collect_io_metrics=False, return_result=False)`
 - `save_compression_package_to_file(package, package_path, *, staging_chunk_bytes=536870912, use_default_stream=False, collect_io_metrics=False, return_result=False)`
 - `serialize_compression_package_meta_binary(meta)`
@@ -348,13 +383,49 @@ pip install --no-build-isolation --no-deps .
 
 ## Run Tests
 
-From the `python/` directory:
+Core tests use only small synthetic tensors and locally generated temporary
+containers. They do not import benchmark runners, load model weights/datasets,
+or start inference services. No `model/`, `dataset/`, or snapshot directory is
+required. The largest source fixture is approximately 256 KiB; the explicit
+allocator-churn buffer is 1 MiB. Native codec scratch/context memory is separate.
+Docker's pytest execution stages are network-disabled.
+
+In the project Docker image, use the uv-managed vLLM environment and stop on the
+first failure. Do not run this suite alongside serving/benchmark GPU jobs:
 
 ```bash
-pytest
+cd /workspace/src/bftc/python
+/opt/venvs/vllm/bin/python -m pytest -q -x -ra --require-cuda tests
 ```
 
-The current tests expect a CUDA-capable runtime.
+The tests require the current compiled BFTC extension. GPU tests require CUDA;
+the cross-device lifetime test additionally requires two visible GPUs and is
+skipped on a single-card system. CPU assertion/default-option tests do not
+launch GPU work, but still import the installed extension and its runtime libraries.
+
+Docker image builds run `pytest -m "not cuda"` automatically (both uv environments
+in the deployment image). That is CPU validation only. The `cuda` marker identifies
+GPU cases; `--require-cuda` rejects a missing GPU or a selection with no GPU tests.
+For GPU-backed image-build validation, see
+[Core Pytest Validation](../../../docker/README.md#core-pytest-validation).
+
+Coverage includes:
+
+- default options and bytewise assertion checks (NaN payloads, signed zero,
+  missing/duplicate outputs);
+- NONE/DIRECT/EXP/SM/BOTH across all three execution modes and both backends,
+  CPU/CUDA packages, mixed precision, and algorithm-specific DIRECT datatypes;
+- FP16/FP8 cluster tails, unaligned views and noncontiguous layouts, including
+  independent CPU bit-packing references and exhaustive 8/16-bit encodings;
+- v6 metadata fields, EXP/SM sidecars, file/mmap round trips, old-version and
+  malformed-descriptor rejection before codec launch;
+- input/package/result destruction, external-stream ordering, workspace reuse
+  on/off, allocator churn, and mapped-storage ownership;
+- canonical container size arithmetic, and rejection of prefix-only buffers by
+  the full backing-storage inspection API.
+
+The dtype benchmark is not a substitute for these regression tests. Tests added
+in this upgrade were statically checked locally, not executed on CUDA hardware.
 
 To keep the tree clean after ad hoc syntax checks, you can also remove generated `__pycache__` directories if needed:
 

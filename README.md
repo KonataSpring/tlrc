@@ -29,7 +29,7 @@ deployment configuration:
 |   |   |   `-- top/              # execution, planning, and package orchestration
 |   |   |-- python/               # pybind bindings, Python package, and tests
 |   |   `-- cmake/                # CMake package configuration
-|   `-- LMCache-v0.5.0/           # LMCache v0.5.0 runtime with BFTC integration
+|   `-- LMCache-v0.5.5/           # LMCache v0.5.5 runtime with BFTC integration
 |-- benchmarks/
 |   |-- pythonAPI/                # direct weight and KV-cache package benchmarks
 |   |-- LMCache_e2e/              # vLLM/SGLang + LMCache online benchmarks

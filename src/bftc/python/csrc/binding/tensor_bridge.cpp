@@ -274,7 +274,8 @@ CompressBindingResult compress_entries_to_package(
     const CodecOptions& codec_opts,
     const SchedulerOptions& scheduler_opts,
     MemoryLocation output_location,
-    bool generate_report) {
+    bool generate_report,
+    CompressionMode compression_mode) {
   const auto marshal_t0 = generate_report
                               ? std::chrono::steady_clock::now()
                               : std::chrono::steady_clock::time_point{};
@@ -290,6 +291,7 @@ CompressBindingResult compress_entries_to_package(
 
   bftc::CompressTensorViewsRequest request;
   request.output_location = output_location;
+  request.compression_mode = compression_mode;
   request.split_merge_opts.gpu =
       shared_cuda_device_for_specs(specs, "All CUDA input tensors")
           .value_or(current_cuda_device());

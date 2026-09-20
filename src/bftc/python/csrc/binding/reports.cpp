@@ -288,6 +288,9 @@ void bind_reports(py::module_& m) {
 
   py::class_<LibraryRunReport>(m, "LibraryRunReport")
       .def(py::init<>())
+      .def_readwrite("compression_mode", &LibraryRunReport::compression_mode)
+      .def_readwrite("codec_data_types", &LibraryRunReport::codec_data_types)
+      .def_readwrite("direct_byte_fallbacks", &LibraryRunReport::direct_byte_fallbacks)
       .def_readwrite("summary", &LibraryRunReport::summary)
       .def_readwrite("per_tensor", &LibraryRunReport::per_tensor)
       .def_readwrite("batch_planner", &LibraryRunReport::batch_planner)

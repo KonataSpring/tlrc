@@ -29,7 +29,8 @@ enum class DataType {
   UINT,
   LONGLONG,
   ULONGLONG,
-  FLOAT16
+  FLOAT16,
+  FLOAT8_E4M3
 };
 
 enum class ChecksumPolicy {

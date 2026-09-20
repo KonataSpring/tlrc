@@ -22,6 +22,7 @@ inline nvcompBatchedANSCompressOpts_t make_low_level_ans_compress_opts(const Cod
 
 inline nvcompBatchedANSDecompressOpts_t make_low_level_ans_decompress_opts(const CodecOptions& opts) {
   nvcompBatchedANSDecompressOpts_t d = nvcompBatchedANSDecompressDefaultOpts;
+  d.data_type = to_nvcomp_type(opts.data_type);
   d.backend = to_nvcomp_decompress_backend(opts.decompress_backend);
   return d;
 }

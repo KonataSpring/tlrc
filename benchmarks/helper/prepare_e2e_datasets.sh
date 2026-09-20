@@ -16,7 +16,7 @@ download_hf_dataset() {
     return
   fi
   echo "Downloading $repo -> $out"
-  huggingface-cli download "$repo" --repo-type dataset --local-dir "$out"
+  hf download "$repo" --repo-type dataset --local-dir "$out"
 }
 
 download_hf_dataset_file() {
@@ -29,7 +29,7 @@ download_hf_dataset_file() {
     return
   fi
   echo "Downloading $repo/$filename -> $out"
-  huggingface-cli download "$repo" "$filename" --repo-type dataset --local-dir "$local_dir"
+  hf download "$repo" "$filename" --repo-type dataset --local-dir "$local_dir"
 }
 
 # Main real shared-context dataset.

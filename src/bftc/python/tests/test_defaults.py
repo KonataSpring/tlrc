@@ -18,6 +18,10 @@ def test_public_default_options_match_core_policy() -> None:
     assert scheduler.execution_mode == bftc.ExecutionMode.SINGLE_STREAM
     assert scheduler.batched_codec_backend == bftc.BatchedCodecBackend.LOW_LEVEL
     assert scheduler.workspace_reuse == 0
+    assert bftc.CompressionPackageMeta().version == 6
+    assert bftc.CompressionPackageMeta().compression_mode == bftc.CompressionMode.EXP
+    assert bftc.CodecOptions().cascaded_rles == 4
+    assert bftc.CodecOptions().cascaded_deltas == 2
 
     load_opts = bftc.PackageLoadOptions()
     assert load_opts.target == bftc.PackageLoadTarget.DEVICE_STAGED
@@ -28,6 +32,7 @@ def test_public_default_options_match_core_policy() -> None:
     assert save_opts.collect_io_metrics == 0
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason="default CUDA package output test requires a CUDA-capable runtime",
@@ -45,6 +50,7 @@ def test_default_split_compress_uses_cuda_output_and_low_level_backend() -> None
     assert compressed.package.exp_payload.is_cuda
     assert compressed.package.sm_payload.is_cuda
     assert compressed.report is not None
+    assert compressed.package.meta.compression_mode == bftc.CompressionMode.EXP
     assert compressed.report.batch_planner.execution_mode == (
         bftc.ExecutionMode.SINGLE_STREAM
     )

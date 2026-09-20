@@ -22,6 +22,7 @@ nvcompType_t to_nvcomp_type(DataType t) {
     case DataType::LONGLONG: return NVCOMP_TYPE_LONGLONG;
     case DataType::ULONGLONG: return NVCOMP_TYPE_ULONGLONG;
     case DataType::FLOAT16: return NVCOMP_TYPE_FLOAT16;
+    case DataType::FLOAT8_E4M3: return NVCOMP_TYPE_FLOAT8_E4M3;
   }
   throw_runtime("unsupported DataType -> nvcompType_t mapping");
 }

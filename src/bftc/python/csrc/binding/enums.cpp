@@ -5,6 +5,10 @@
 namespace bftc::python {
 
 void bind_enums(py::module_& m) {
+  bind_basic_enum<CompressionMode>(m, "CompressionMode",
+      {{"NONE", CompressionMode::NONE}, {"EXP", CompressionMode::EXP},
+       {"SM", CompressionMode::SM}, {"BOTH", CompressionMode::BOTH},
+       {"DIRECT", CompressionMode::DIRECT}});
   bind_basic_enum<CodecAlgorithm>(
       m,
       "CodecAlgorithm",
@@ -28,7 +32,8 @@ void bind_enums(py::module_& m) {
        {"UINT", DataType::UINT},
        {"LONGLONG", DataType::LONGLONG},
        {"ULONGLONG", DataType::ULONGLONG},
-       {"FLOAT16", DataType::FLOAT16}});
+       {"FLOAT16", DataType::FLOAT16},
+       {"FLOAT8_E4M3", DataType::FLOAT8_E4M3}});
 
   bind_basic_enum<ChecksumPolicy>(
       m,

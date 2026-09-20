@@ -116,6 +116,7 @@ nvcompType_t to_nvcomp_type(DataType t) {
     case DataType::LONGLONG: return NVCOMP_TYPE_LONGLONG;
     case DataType::ULONGLONG: return NVCOMP_TYPE_ULONGLONG;
     case DataType::FLOAT16: return NVCOMP_TYPE_FLOAT16;
+    case DataType::FLOAT8_E4M3: return NVCOMP_TYPE_FLOAT8_E4M3;
   }
   throw_runtime("unsupported DataType -> nvcompType_t mapping");
 }
@@ -176,6 +177,7 @@ std::unique_ptr<nvcomp::nvcompManagerBase> make_manager(
       nvcompBatchedANSDecompressOpts_t dopt = nvcompBatchedANSDecompressDefaultOpts;
       copt.type = to_ans_type(opts.ans_scheme);
       copt.data_type = to_nvcomp_type(opts.data_type);
+      dopt.data_type = to_nvcomp_type(opts.data_type);
       dopt.backend = backend;
       return std::make_unique<nvcomp::ANSManager>(
           opts.chunk_size, copt, dopt, stream, checksum, bitstream);
@@ -292,6 +294,7 @@ std::string data_type_to_string(DataType t) {
     case DataType::LONGLONG: return "longlong";
     case DataType::ULONGLONG: return "ulonglong";
     case DataType::FLOAT16: return "float16";
+    case DataType::FLOAT8_E4M3: return "float8_e4m3";
   }
   throw_runtime("unknown data type");
 }
@@ -307,6 +310,7 @@ DataType data_type_from_string(const std::string& s) {
   if (v == "longlong" || v == "int64") return DataType::LONGLONG;
   if (v == "ulonglong" || v == "uint64") return DataType::ULONGLONG;
   if (v == "float16" || v == "half") return DataType::FLOAT16;
+  if (v == "float8_e4m3") return DataType::FLOAT8_E4M3;
   throw_runtime("unsupported data type string: " + s);
 }
 

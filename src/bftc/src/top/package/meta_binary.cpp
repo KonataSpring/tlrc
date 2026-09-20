@@ -29,7 +29,8 @@ constexpr std::size_t kMinimumDescriptorBytes =
     2 * sizeof(std::uint64_t) +                  // source offset/size
     3 * sizeof(std::uint32_t) +                  // EXP backend/storage + SM storage
     4 * sizeof(std::uint64_t) +                  // EXP sizes/offset/subchunk count
-    3 * sizeof(std::uint64_t);                   // SM sizes/offset
+    4 * sizeof(std::uint64_t) +                  // SM sizes/offset/subchunk count
+    3 * sizeof(std::uint32_t);                   // EXP type/fallback, SM backend
 
 struct StringRef {
   std::uint32_t offset = 0;
@@ -216,6 +217,7 @@ std::vector<std::uint8_t> serialize_compression_package_meta_binary_impl(
   append_u32(out, 0);
 
   append_u32(out, static_cast<std::uint32_t>(meta.version));
+  append_u32(out, static_cast<std::uint32_t>(meta.compression_mode));
   append_u32(out, meta.payload_holes ? 1u : 0u);
   append_u32(out, static_cast<std::uint32_t>(meta.payload_alignment));
   append_u64(out, static_cast<std::uint64_t>(meta.original_packed_storage_bytes));
@@ -266,7 +268,10 @@ std::vector<std::uint8_t> serialize_compression_package_meta_binary_impl(
     append_u64(out, static_cast<std::uint64_t>(desc.source_storage_byte_size));
     append_u32(out, static_cast<std::uint32_t>(desc.exp_storage_kind));
     append_u32(out, static_cast<std::uint32_t>(desc.exp_codec_backend));
+    append_u32(out, static_cast<std::uint32_t>(desc.exp_codec_data_type));
+    append_u32(out, desc.direct_byte_fallback ? 1u : 0u);
     append_u32(out, static_cast<std::uint32_t>(desc.sm_storage_kind));
+    append_u32(out, static_cast<std::uint32_t>(desc.sm_codec_backend));
     append_u64(out, static_cast<std::uint64_t>(desc.exp_logical_bytes));
     append_u64(out, static_cast<std::uint64_t>(desc.exp_stored_bytes));
     append_u64(out, static_cast<std::uint64_t>(desc.exp_payload_offset));
@@ -280,6 +285,8 @@ std::vector<std::uint8_t> serialize_compression_package_meta_binary_impl(
     append_u64(out, static_cast<std::uint64_t>(desc.sm_logical_bytes));
     append_u64(out, static_cast<std::uint64_t>(desc.sm_stored_bytes));
     append_u64(out, static_cast<std::uint64_t>(desc.sm_payload_offset));
+    append_u64(out, static_cast<std::uint64_t>(desc.sm_low_level_subchunk_compressed_sizes.size()));
+    for (auto bytes : desc.sm_low_level_subchunk_compressed_sizes) append_u32(out, bytes);
   }
 
   out.insert(
@@ -319,6 +326,7 @@ CompressionPackageMeta deserialize_compression_package_meta_binary_impl(
 
   CompressionPackageMeta meta;
   meta.version = read_nonnegative_int_u32(cursor, end, "meta.version");
+  meta.compression_mode = static_cast<CompressionMode>(read_u32(cursor, end));
   meta.payload_holes = read_bool_u32(cursor, end, "meta.payload_holes");
   meta.payload_alignment = read_nonnegative_int_u32(
       cursor, end, "meta.payload_alignment");
@@ -392,7 +400,10 @@ CompressionPackageMeta deserialize_compression_package_meta_binary_impl(
         cursor, end, "descriptor.source_storage_byte_size");
     desc.exp_storage_kind = static_cast<StoredPartKind>(read_u32(cursor, end));
     desc.exp_codec_backend = static_cast<BatchedCodecBackend>(read_u32(cursor, end));
+    desc.exp_codec_data_type = static_cast<DataType>(read_u32(cursor, end));
+    desc.direct_byte_fallback = read_bool_u32(cursor, end, "descriptor.direct_byte_fallback");
     desc.sm_storage_kind = static_cast<StoredPartKind>(read_u32(cursor, end));
+    desc.sm_codec_backend = static_cast<BatchedCodecBackend>(read_u32(cursor, end));
     desc.exp_logical_bytes = read_size(
         cursor, end, "descriptor.exp_logical_bytes");
     desc.exp_stored_bytes = read_size(
@@ -415,6 +426,14 @@ CompressionPackageMeta deserialize_compression_package_meta_binary_impl(
         cursor, end, "descriptor.sm_stored_bytes");
     desc.sm_payload_offset = read_size(
         cursor, end, "descriptor.sm_payload_offset");
+    const auto sm_count = read_size(cursor, end, "descriptor.sm_subchunk_count");
+    if (sm_count > static_cast<std::size_t>(end - cursor) / sizeof(std::uint32_t)) {
+      common::throw_invalid("binary metadata SM sub-chunk sizes are truncated");
+    }
+    desc.sm_low_level_subchunk_compressed_sizes.reserve(sm_count);
+    for (std::size_t n = 0; n < sm_count; ++n) {
+      desc.sm_low_level_subchunk_compressed_sizes.push_back(read_u32(cursor, end));
+    }
     meta.tensors.push_back(std::move(desc));
     descriptor_refs.push_back(DescriptorStringRefs{name_ref, layer_name_ref});
   }

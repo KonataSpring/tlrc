@@ -151,7 +151,8 @@ CompressBindingResult compress_entries_to_package(
     const CodecOptions& codec_opts,
     const SchedulerOptions& scheduler_opts,
     MemoryLocation output_location,
-    bool generate_report);
+    bool generate_report,
+    CompressionMode compression_mode);
 
 py::list decompress_package_to_entries(
     const PyCompressionPackage& package,

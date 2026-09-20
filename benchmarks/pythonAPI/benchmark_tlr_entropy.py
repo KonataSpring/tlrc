@@ -32,7 +32,7 @@ except Exception as exc:  # pragma: no cover
     raise SystemExit("Missing Python dependency: safetensors") from exc
 
 try:
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoConfig, AutoTokenizer
 except Exception as exc:  # pragma: no cover
     raise SystemExit("Missing Python dependency: transformers") from exc
 
@@ -584,20 +584,6 @@ def select_tokenized_prompts(
     return selected
 
 
-def cache_layers_from_output(cache: Any) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    if cache is None:
-        raise RuntimeError("Model output did not contain past_key_values")
-    to_legacy = getattr(cache, "to_legacy_cache", None)
-    if callable(to_legacy):
-        cache = to_legacy()
-    if hasattr(cache, "key_cache") and hasattr(cache, "value_cache"):
-        return list(zip(list(cache.key_cache), list(cache.value_cache)))
-    layers: list[tuple[torch.Tensor, torch.Tensor]] = []
-    for item in cache:
-        if not isinstance(item, (tuple, list)) or len(item) < 2:
-            raise RuntimeError(f"Unsupported cache layer item: {type(item)!r}")
-        layers.append((item[0], item[1]))
-    return layers
 
 
 def analyze_kv_precision(
@@ -614,7 +600,9 @@ def analyze_kv_precision(
         raise RuntimeError("The selected CUDA device does not support BF16")
 
     print(f"[kv] loading model precision={precision}", flush=True)
-    model = AutoModelForCausalLM.from_pretrained(
+    import model_adapter
+    config = AutoConfig.from_pretrained(str(model_dir), local_files_only=True, trust_remote_code=trust_remote_code)
+    model = model_adapter.model_class(config).from_pretrained(
         str(model_dir),
         local_files_only=True,
         trust_remote_code=trust_remote_code,
@@ -639,11 +627,12 @@ def analyze_kv_precision(
                     attention_mask=attention_mask,
                     use_cache=True,
                     return_dict=True,
+                    logits_to_keep=1,
                 )
 
             sample_stats = EntropyAccumulator()
-            for key, value in cache_layers_from_output(outputs.past_key_values):
-                for tensor in (key, value):
+            for _, kind, tensor in model_adapter.cache_entries(outputs.past_key_values):
+                if kind in ("key", "value"):
                     actual_precision = precision_for_tensor(tensor)
                     if actual_precision != precision:
                         raise RuntimeError(
@@ -835,6 +824,7 @@ def main() -> int:
         "context_tokens": int(args.context_tokens) if not args.skip_kv else None,
         "sample_limit": int(args.sample_limit) if not args.skip_kv else 0,
         "kv_precisions": list(args.kv_precisions) if not args.skip_kv else [],
+        "kv_scope": "logical attention K/V tensors only; recurrent/conv states excluded",
         "weight_precision_policy": "native_checkpoint_dtype",
         "skipped_nonfloating_weight_tensors": int(skipped_weight_tensors),
         "split_encoding_version": 5,

@@ -28,6 +28,7 @@ from .torch_api import (
 from .types import CompressionResult, DecompressionResult, TensorEntry
 
 CodecAlgorithm = _C.CodecAlgorithm
+CompressionMode = _C.CompressionMode
 DataType = _C.DataType
 ChecksumPolicy = _C.ChecksumPolicy
 BitstreamKind = _C.BitstreamKind
@@ -69,6 +70,7 @@ __all__ = [
     "BitstreamKind",
     "ChecksumPolicy",
     "CodecAlgorithm",
+    "CompressionMode",
     "CodecExecutionKind",
     "CodecOptions",
     "CodecRuntimeInfo",

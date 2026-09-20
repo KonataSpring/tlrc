@@ -4,16 +4,17 @@ import pytest
 import torch
 
 import bftc
-from test_utils import layer_names_for, make_codec, make_sample_tensors
+from test_utils import COMPRESSION_MODES, layer_names_for, make_codec, make_sample_tensors
 
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.cuda, pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason="BFTC report switch tests require a CUDA-capable runtime",
-)
+)]
 
 
-def test_generate_report_false_keeps_compute_report_disabled() -> None:
+@pytest.mark.parametrize("mode", COMPRESSION_MODES)
+def test_generate_report_false_keeps_compute_report_disabled(mode) -> None:
     source = make_sample_tensors("cuda")
     scheduler = bftc.SchedulerOptions()
     scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
@@ -27,6 +28,7 @@ def test_generate_report_false_keeps_compute_report_disabled() -> None:
         scheduler=scheduler,
         output_location="cuda",
         generate_report=False,
+        compression_mode=mode,
     )
     assert compressed.report is None
 

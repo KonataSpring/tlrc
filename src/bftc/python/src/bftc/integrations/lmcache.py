@@ -15,6 +15,7 @@ from lmcache.v1.memory_management import MemoryObj
 # Every blob is self-contained and its descriptors are renumbered 0..G-1.
 _BLOB_TENSOR_PREFIX = "lmcache.gpu_staging"
 _OPTION_KEYS = {
+    "compression_mode",
     "algorithm",
     "batch_memory_fraction",
     "batched_codec_backend",
@@ -53,6 +54,7 @@ class _BftcBlobOptions:
     scheduler: Any
     gpu: int
     generate_report: bool
+    compression_mode: Any
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,9 @@ def _make_options(kwargs: dict[str, object]) -> _BftcBlobOptions:
             "unsupported bftc LMCache option(s): "
             + ", ".join(unknown_keys)
         )
+    compression_mode = _enum_value(_bftc.CompressionMode, kwargs.get("compression_mode", "exp"))
+    if compression_mode == _bftc.CompressionMode.NONE:
+        raise ValueError("NONE uses the native LMCache raw path; disable bftc_mode")
     codec = _bftc.CodecOptions()
     codec.algorithm = _enum_value(
         _bftc.CodecAlgorithm, kwargs.get("algorithm", "ans")
@@ -151,6 +156,7 @@ def _make_options(kwargs: dict[str, object]) -> _BftcBlobOptions:
         scheduler=scheduler,
         gpu=gpu,
         generate_report=_binary_flag(kwargs, "generate_report", False),
+        compression_mode=compression_mode,
     )
 
 
@@ -275,12 +281,20 @@ def _codec_opts_signature(codec_opts: Any) -> tuple[str, ...]:
 
 def _blob_merge_signature(meta: Any) -> tuple[str, ...]:
     descs = _descriptors_sorted(meta)
-    backends = {str(desc.exp_codec_backend) for desc in descs}
+    backends = {
+        str(backend)
+        for desc in descs
+        for kind, backend in (
+            (desc.exp_storage_kind, desc.exp_codec_backend),
+            (desc.sm_storage_kind, desc.sm_codec_backend),
+        )
+        if kind == _bftc.StoredPartKind.COMPRESSED
+    }
     if len(backends) != 1:
         raise ValueError(
-            "bftc blob metadata must use a uniform exp_codec_backend"
+            "bftc blob metadata must use a uniform compressed-part backend"
         )
-    return _codec_opts_signature(meta.codec_opts) + (next(iter(backends)),)
+    return _codec_opts_signature(meta.codec_opts) + (str(meta.compression_mode), next(iter(backends)),)
 
 
 def _report_to_stats(report: Any | None) -> dict[str, int | float] | None:
@@ -423,6 +437,8 @@ def _clone_descriptor(desc: Any) -> Any:
     out.source_storage_byte_size = int(desc.source_storage_byte_size)
     out.exp_storage_kind = desc.exp_storage_kind
     out.exp_codec_backend = desc.exp_codec_backend
+    out.exp_codec_data_type = desc.exp_codec_data_type
+    out.direct_byte_fallback = bool(desc.direct_byte_fallback)
     out.exp_logical_bytes = int(desc.exp_logical_bytes)
     out.exp_stored_bytes = int(desc.exp_stored_bytes)
     out.exp_payload_offset = int(desc.exp_payload_offset)
@@ -430,6 +446,8 @@ def _clone_descriptor(desc: Any) -> Any:
         int(size) for size in desc.exp_low_level_subchunk_compressed_sizes
     ]
     out.sm_storage_kind = desc.sm_storage_kind
+    out.sm_codec_backend = desc.sm_codec_backend
+    out.sm_low_level_subchunk_compressed_sizes = list(desc.sm_low_level_subchunk_compressed_sizes)
     out.sm_logical_bytes = int(desc.sm_logical_bytes)
     out.sm_stored_bytes = int(desc.sm_stored_bytes)
     out.sm_payload_offset = int(desc.sm_payload_offset)
@@ -502,6 +520,7 @@ def _build_group_blob_parts(
     sm_bytes = sm_end - sm_start
     sub_meta = _bftc.CompressionPackageMeta()
     sub_meta.version = int(parent_meta.version)
+    sub_meta.compression_mode = parent_meta.compression_mode
     sub_meta.codec_opts = parent_meta.codec_opts
     sub_meta.original_packed_storage_bytes = original_bytes
     sub_meta.tensor_count = len(sub_descs)
@@ -605,6 +624,7 @@ class BftcBlobCodec:
                 scheduler=scheduler,
                 output_location="cuda",
                 generate_report=self._options.generate_report,
+                compression_mode=self._options.compression_mode,
             )
             return (
                 _split_package_to_group_parts(result.package, group_sizes),
@@ -701,9 +721,10 @@ class BftcBlobCodec:
         source_total = 0
         for _, meta, exp_view, sm_view in bucket:
             exp_base = _align_up(exp_total, base_alignment)
-            placements.append((exp_base, sm_total, source_total))
+            sm_base = _align_up(sm_total, base_alignment)
+            placements.append((exp_base, sm_base, source_total))
             exp_total = exp_base + int(exp_view.numel())
-            sm_total += int(sm_view.numel())
+            sm_total = sm_base + int(sm_view.numel())
             source_total += int(meta.original_packed_storage_bytes)
 
         device = torch.device("cuda", self._options.gpu)
@@ -729,13 +750,13 @@ class BftcBlobCodec:
         merged_meta = _bftc.CompressionPackageMeta()
         first_meta = bucket[0][1]
         merged_meta.version = int(first_meta.version)
+        merged_meta.compression_mode = first_meta.compression_mode
         merged_meta.codec_opts = first_meta.codec_opts
         merged_meta.original_packed_storage_bytes = source_total
         merged_meta.exp_payload_bytes = exp_total
         merged_meta.sm_payload_bytes = sm_total
-        # Offsets below are explicit; declare the loosest alignment and skip
-        # the tight-packing check (alignment gaps sit between blob spans).
-        merged_meta.payload_alignment = 1
+        # Both encoded fields preserve alignment across independent blob spans.
+        merged_meta.payload_alignment = base_alignment
         merged_meta.payload_holes = True
 
         merged_descs: list[Any] = []

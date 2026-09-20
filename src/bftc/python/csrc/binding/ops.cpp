@@ -15,14 +15,16 @@ void bind_ops(py::module_& m) {
          const CodecOptions& codec_opts,
          const SchedulerOptions& scheduler_opts,
          const std::string& output_location,
-         bool generate_report) -> py::tuple {
+         bool generate_report,
+         CompressionMode compression_mode) -> py::tuple {
         auto result = compress_entries_to_package(
             entries,
             layer_names,
             codec_opts,
             scheduler_opts,
             parse_output_location(output_location),
-            generate_report);
+            generate_report,
+            compression_mode);
 
         py::object package_obj = py::cast(std::move(result.package));
         if (result.report.has_value()) {

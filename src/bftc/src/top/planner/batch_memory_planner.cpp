@@ -68,7 +68,7 @@ void add_task_to_batch_stats(
   stats.exp_arena_bytes = aligned_append(
       stats.exp_arena_bytes,
       task.exp_logical_bytes,
-      alignof(std::max_align_t),
+      planner.arena_alignment,
       "batch EXP arena bytes");
   stats.sm_bytes = common::checked_add(stats.sm_bytes, task.sm_logical_bytes, "batch sm bytes");
   stats.stored_bytes = common::checked_add(stats.stored_bytes, task.exp_stored_bytes, "batch stored bytes");
@@ -656,7 +656,9 @@ std::size_t retained_workspace_total_bytes(
 std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
     const BatchMemoryPlanner& planner,
     const std::vector<std::size_t>& task_indices,
-    std::size_t byte_budget) {
+    std::size_t byte_budget,
+    const std::vector<std::size_t>& group_ends,
+    bool one_group_per_batch) {
   std::vector<BatchMemoryBatchEstimate> out;
   if (task_indices.empty()) {
     return out;
@@ -673,9 +675,18 @@ std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
   BatchMemoryEstimateBreakdown current_breakdown;
   std::size_t begin = 0;
 
-  for (std::size_t local = 0; local < task_indices.size(); ++local) {
+  std::size_t previous = 0;
+  for (auto end : group_ends) {
+    if (end <= previous || end > task_indices.size()) common::throw_invalid("invalid codec job group boundary");
+    previous = end;
+  }
+  if (!group_ends.empty() && previous != task_indices.size()) common::throw_invalid("codec job groups do not cover all tasks");
+  std::size_t local = 0;
+  const auto groups = group_ends.empty() ? task_indices.size() : group_ends.size();
+  for (std::size_t group = 0; group < groups; ++group) {
+    const auto group_end = group_ends.empty() ? group + 1 : group_ends[group];
     BatchCostAccumulator candidate = current;
-    candidate.add_task(planner, task_indices, local);
+    for (auto i = local; i < group_end; ++i) candidate.add_task(planner, task_indices, i);
     const BatchMemoryEstimateBreakdown candidate_breakdown =
         candidate.breakdown(planner);
     const std::size_t candidate_context_bytes = common::checked_add(
@@ -695,12 +706,12 @@ std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
         "batch memory candidate total bytes");
 
     const bool exceeds_byte_budget = candidate_total > byte_budget;
-    if (current.task_count != 0 && exceeds_byte_budget) {
+    if (current.task_count != 0 && (exceeds_byte_budget || one_group_per_batch)) {
       out.push_back(BatchMemoryBatchEstimate{
           begin,
           local,
           current_breakdown});
-      retained_before = common::checked_add(
+      retained_before = planner.outputs_budgeted_externally ? 0 : common::checked_add(
           retained_before,
           current_breakdown.retained_output_bytes,
           "batch memory retained output after batch");
@@ -709,13 +720,15 @@ std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
           current_breakdown);
       begin = local;
       current.reset();
-      current.add_task(planner, task_indices, local);
+      for (auto i = local; i < group_end; ++i) current.add_task(planner, task_indices, i);
       current_breakdown = current.breakdown(planner);
+      local = group_end;
       continue;
     }
 
     current = candidate;
     current_breakdown = candidate_breakdown;
+    local = group_end;
   }
 
   if (current.task_count != 0) {

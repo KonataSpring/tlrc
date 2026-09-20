@@ -30,6 +30,8 @@ void bind_package(py::module_& m) {
           &TensorPartDescriptor::source_storage_byte_size)
       .def_readwrite("exp_storage_kind", &TensorPartDescriptor::exp_storage_kind)
       .def_readwrite("exp_codec_backend", &TensorPartDescriptor::exp_codec_backend)
+      .def_readwrite("exp_codec_data_type", &TensorPartDescriptor::exp_codec_data_type)
+      .def_readwrite("direct_byte_fallback", &TensorPartDescriptor::direct_byte_fallback)
       .def_readwrite("exp_logical_bytes", &TensorPartDescriptor::exp_logical_bytes)
       .def_readwrite("exp_stored_bytes", &TensorPartDescriptor::exp_stored_bytes)
       .def_readwrite("exp_payload_offset", &TensorPartDescriptor::exp_payload_offset)
@@ -37,6 +39,8 @@ void bind_package(py::module_& m) {
           "exp_low_level_subchunk_compressed_sizes",
           &TensorPartDescriptor::exp_low_level_subchunk_compressed_sizes)
       .def_readwrite("sm_storage_kind", &TensorPartDescriptor::sm_storage_kind)
+      .def_readwrite("sm_codec_backend", &TensorPartDescriptor::sm_codec_backend)
+      .def_readwrite("sm_low_level_subchunk_compressed_sizes", &TensorPartDescriptor::sm_low_level_subchunk_compressed_sizes)
       .def_readwrite("sm_logical_bytes", &TensorPartDescriptor::sm_logical_bytes)
       .def_readwrite("sm_stored_bytes", &TensorPartDescriptor::sm_stored_bytes)
       .def_readwrite("sm_payload_offset", &TensorPartDescriptor::sm_payload_offset);
@@ -44,6 +48,7 @@ void bind_package(py::module_& m) {
   py::class_<CompressionPackageMeta>(m, "CompressionPackageMeta")
       .def(py::init<>())
       .def_readwrite("version", &CompressionPackageMeta::version)
+      .def_readwrite("compression_mode", &CompressionPackageMeta::compression_mode)
       .def_readwrite("codec_opts", &CompressionPackageMeta::codec_opts)
       .def_readwrite(
           "original_packed_storage_bytes",

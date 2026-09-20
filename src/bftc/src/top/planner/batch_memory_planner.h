@@ -31,6 +31,9 @@ struct BatchMemoryPlanner {
   std::vector<std::size_t> compress_output_bound_bytes;
   std::vector<std::uint8_t> compress_output_bound_sources;
   mutable std::unordered_map<std::string, std::size_t> workspace_cache;
+  // Representation execution reserves all retained outputs once globally.
+  bool outputs_budgeted_externally = false;
+  std::size_t arena_alignment = alignof(std::max_align_t);
 };
 
 struct BatchMemoryRetainedWorkspace {
@@ -107,7 +110,9 @@ std::size_t retained_workspace_total_bytes(
 std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
     const BatchMemoryPlanner& planner,
     const std::vector<std::size_t>& task_indices,
-    std::size_t byte_budget);
+    std::size_t byte_budget,
+    const std::vector<std::size_t>& group_ends = {},
+    bool one_group_per_batch = false);
 
 std::vector<std::size_t> estimate_task_ordering_costs(
     const BatchMemoryPlanner& planner);

@@ -1,6 +1,9 @@
 # bitfaith-tensor-compress (BFTC)
 
-BFTC is a CUDA/NVIDIA nvCOMP based library for splitting floating-point tensors into `EXP` and `SM` parts, compressing the `EXP` stream, and reconstructing tensors with the inverse workflow.
+BFTC is a CUDA/NVIDIA nvCOMP based library for lossless tensor storage. Its default
+representation splits floating-point tensors into `EXP` and `SM`, compresses
+`EXP`, and preserves `SM`. Explicit compression modes also support independent
+field compression, direct tensor compression, and uncompressed storage.
 
 Release 0.2.0 uses the Python distribution `bitfaith-tensor-compress`, Python
 module `bftc`, and C++ namespace `bftc`. CMake requires nvCOMP 5.3.0, whose
@@ -75,19 +78,97 @@ alignment and container metadata are accounted separately. Use
 `split_encoding_for_precision(precision).exp_bytes(N)` and `.sm_bytes(N)`
 instead of multiplying by an integer byte count per element.
 
-This representation is always enabled for all execution modes and both codec
-backends. The kernel execution width may cover several storage clusters;
+This split representation is used by `EXP`, `SM`, and `BOTH`, for all execution
+modes and both codec backends. `NONE` and `DIRECT` bypass split/merge. The kernel execution width may cover several storage clusters;
 contiguous, aligned input/output uses vector accesses, while strided views and
 tails use the same bitstream with bounded scalar accesses. No float conversion
 or quantization is performed, including for NaNs and signed zero. FP8 support
 refers to E5M2 and E4M3FN, not FNUZ variants. Quantization scales belong to the
 caller and must be preserved along with the encoded tensors where applicable.
 
-Package metadata and its binary format use version **5**. The 8-byte magic
+Package metadata and its binary format use version **6**. The 8-byte magic
 values are `BFTCPK01` for the container and `BFTCMTA1` for its binary metadata.
 The container header remains 64 bytes. Previous magic values and older metadata
 versions are rejected; regenerate persisted packages and LMCache blobs after
 upgrading. There is no legacy import, namespace alias, or FP16 encoding switch.
+
+### Compression Modes
+
+Set `CompressTensorViewsRequest.compression_mode` (or
+`AtenSplitCompressRequest.compression_mode`). It is independent of algorithm,
+codec backend and execution mode; the default is `CompressionMode::EXP`.
+
+| Mode | Input to nvCOMP | Unencoded data | Restore |
+| --- | --- | --- | --- |
+| `NONE` | No codec call | Original tensor bytes | Byte copy only |
+| `EXP` | Packed exponent field | SM | Decode EXP, then merge |
+| `SM` | Packed sign/mantissa field | EXP | Decode SM, then merge |
+| `BOTH` | EXP and SM as independent buffers | None | Decode both, then merge |
+| `DIRECT` | Original tensor bytes, without splitting or reordering | None | Decode original bytes; no merge |
+
+`NONE` is not "split but do not compress". Necessary input/output storage copies
+still occur. Contiguous views copy their logical bytes starting at storage_offset;
+they do not include unrelated prefix storage. Noncontiguous views preserve the
+declared storage span, including gaps, without a hidden gather/reordering kernel.
+Such noncontiguous NONE/DIRECT restores require the original storage offset and a
+sufficient destination span. No mode changes dtype or quantizes values.
+
+The mode is persisted in metadata; restoration takes its mode from the package,
+not a second caller flag. `NONE`/`DIRECT` use the primary (`exp_payload`) section
+for original bytes and leave `sm_payload` empty. Section names are API names;
+they do not imply exponent splitting in these modes. EXP and SM both have their
+own storage kind, backend, sizes, offsets and LOW_LEVEL subchunk size tables.
+
+### Direct Codec Input Types
+
+The mapping is algorithm-specific, based on nvCOMP **5.3.0.16** headers and the
+[official C API](https://docs.nvidia.com/cuda/nvcomp/c_api.html). A codec type is
+not a numeric cast: input bits are never converted to another floating precision.
+
+| Algorithm | BF16 / FP16 | FP32 | FP8 E5M2 | FP8 E4M3FN |
+| --- | --- | --- | --- | --- |
+| ANS | `FLOAT16` (all half-precision formats) | `CHAR`, byte fallback | `CHAR`, byte fallback | `FLOAT8_E4M3` |
+| Bitcomp | `USHORT`, 16-bit words | `UINT`, 32-bit words | `UCHAR` | `UCHAR` |
+| Cascaded | `USHORT`, 16-bit words | `UINT`, 32-bit words | `UCHAR` | `UCHAR` |
+| LZ4 | Generic bytes | Generic bytes | Generic bytes | Generic bytes |
+| Snappy | Generic bytes | Generic bytes | Generic bytes | Generic bytes |
+| Deflate | Generic bytes | Generic bytes | Generic bytes | Generic bytes |
+| GDeflate | Generic bytes | Generic bytes | Generic bytes | Generic bytes |
+| Zstd | Generic bytes | Generic bytes | Generic bytes | Generic bytes |
+
+LZ4 bitshuffle is not enabled. Bitcomp/Cascaded operate losslessly on same-width
+integer bit patterns; they are not advertised as native floating-point codecs.
+Packed EXP/SM fields remain byte streams, not complete floating-point values.
+They therefore use `CHAR`, including when the original tensor was FP16/FP8.
+Existing per-algorithm/backend chunk limits still apply. Typed direct chunks must
+respect element width; LOW_LEVEL chunks also preserve the queried nvCOMP buffer
+alignment. Unaligned direct views use an aligned temporary and byte copy only
+when needed.
+
+With `generate_report=1`, `LibraryRunReport` contains `compression_mode`,
+`codec_data_types` and `direct_byte_fallbacks`, aligned with `per_tensor`.
+The descriptor's `exp_codec_data_type` persists the actual direct codec choice
+even with reporting disabled. The fallback flag identifies ANS inputs without a
+native floating mode; generic byte-oriented algorithms simply report `CHAR`.
+
+The tensor-view API derives codec types from the representation and original
+precision; `CodecOptions.data_type` does not override that policy. The standalone
+byte-buffer codec API still uses its explicitly supplied `data_type`.
+
+All five modes retain the public allocator/RAII ownership contract. Temporary
+arenas use `DeviceBufferOwner` and the stream-ordered workspace pool when enabled.
+LOW_LEVEL sessions, including pinned staging, follow `workspace_reuse` and end
+with their owning operation. Final payloads are allocated at measured size via
+`PackageBufferAllocator`, never from the workspace pool; CUDA Python packages
+remain PyTorch-owned. Batched assembly reuses the existing byte compaction kernel;
+SEQUENTIAL retains serial copies. No deferred finalization across batches is added.
+
+For the additional representations, planner tasks are encoded fields and BOTH's
+field pair is an indivisible split/merge group. Each dtype gets compatible codec
+queries and sessions. Planning conservatively reserves retained output bounds
+globally and divides scratch capacity among concurrent streams; these estimates
+are not preallocations or hard OOM guarantees. The default EXP execution path is
+unchanged. Runtime correctness/performance of new modes requires GPU validation.
 
 The main public entry points are:
 
@@ -101,7 +182,7 @@ The main public entry points are:
 - `bftc::compression_package_container_declared_size`
 - `bftc::inspect_compression_package_container`
 
-At a high level:
+At a high level, the default `EXP` workflow is:
 
 1. `tensors_split_compress` accepts tensor views
    - host or device input views are supported
@@ -146,7 +227,7 @@ metadata serialization directly.
 | Field | Values | Default | Purpose |
 | --- | --- | --- | --- |
 | `algorithm` | `ANS`, `BITCOMP`, `CASCADED`, `GDEFLATE`, `DEFLATE`, `LZ4`, `SNAPPY`, `ZSTD` | `ANS` | Selects the nvCOMP codec family used for the `EXP` stream. |
-| `data_type` | `CHAR`, `UCHAR`, `SHORT`, `USHORT`, `INT`, `UINT`, `LONGLONG`, `ULONGLONG`, `FLOAT16` | `CHAR` | Selects the low-level codec data type for the compressed `EXP` stream. |
+| `data_type` | `CHAR`, `UCHAR`, `SHORT`, `USHORT`, `INT`, `UINT`, `LONGLONG`, `ULONGLONG`, `FLOAT16`, `FLOAT8_E4M3` | `CHAR` | Explicit type for byte-buffer codec primitives. Tensor-view modes derive the type as described above. |
 | `chunk_size` | Positive integer byte count (`> 0`) | `65536` | Internal chunk size passed to the nvCOMP manager. |
 | `cascaded_internal_chunk_bytes` | Integer byte count in `[512, 16384]` | `4096` | Cascaded internal chunk size; official nvCOMP docs recommend this range and `4096` as the default. |
 | `cascaded_rles` | Non-negative integer count (`>= 0`) | `4` | Number of RLE stages in the cascaded pipeline. |

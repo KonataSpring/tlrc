@@ -34,6 +34,6 @@ DATASET_ROOT=dataset_alt bash prepare_e2e_datasets.sh
 
 `DATASET_ROOT` is workspace-relative unless absolute.
 
-If a dataset directory already exists and is non-empty, or the ShareGPT JSON file already exists, the script prints a `Skipping ...` message and does not call `huggingface-cli download` for that item.
+If a dataset directory already exists and is non-empty, or the ShareGPT JSON file already exists, the script prints a `Skipping ...` message and does not call `hf download` for that item.
 
 KV-cache generation is now handled in memory by `benchmarks/pythonAPI/benchmark_kvcache.py`; it does not save KV safetensors or a KV manifest.

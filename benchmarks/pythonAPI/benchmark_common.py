@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from collections import OrderedDict
@@ -103,6 +104,7 @@ ALGORITHM_SPECIFIC_CODEC_ARGUMENTS = {
 }
 
 LAYER_NAME_PATTERNS = [
+    re.compile(r"^(.+?\.layers\.\d+)(?:\.|$)"),
     re.compile(r"^(model\.layers\.\d+)(?:\.|$)"),
     re.compile(r"^(layers\.\d+)(?:\.|$)"),
     re.compile(r"^(transformer\.h\.\d+)(?:\.|$)"),
@@ -356,6 +358,9 @@ def tensor_part_descriptor_to_dict(desc: Any) -> dict[str, Any]:
         "source_storage_byte_offset": int(desc.source_storage_byte_offset),
         "source_storage_byte_size": int(desc.source_storage_byte_size),
         "exp_storage_kind": enum_name(desc.exp_storage_kind),
+        "exp_codec_backend": enum_name(desc.exp_codec_backend),
+        "exp_codec_data_type": enum_name(desc.exp_codec_data_type),
+        "direct_byte_fallback": bool(desc.direct_byte_fallback),
         "exp_logical_bytes": int(desc.exp_logical_bytes),
         "exp_stored_bytes": int(desc.exp_stored_bytes),
         "exp_payload_offset": int(desc.exp_payload_offset),
@@ -363,6 +368,8 @@ def tensor_part_descriptor_to_dict(desc: Any) -> dict[str, Any]:
             desc.exp_low_level_subchunk_compressed_sizes
         ),
         "sm_storage_kind": enum_name(desc.sm_storage_kind),
+        "sm_codec_backend": enum_name(desc.sm_codec_backend),
+        "sm_low_level_subchunk_count": len(desc.sm_low_level_subchunk_compressed_sizes),
         "sm_logical_bytes": int(desc.sm_logical_bytes),
         "sm_stored_bytes": int(desc.sm_stored_bytes),
         "sm_payload_offset": int(desc.sm_payload_offset),
@@ -372,11 +379,12 @@ def tensor_part_descriptor_to_dict(desc: Any) -> dict[str, Any]:
 def compression_package_meta_to_dict(meta: Any) -> dict[str, Any]:
     payload_holes_size = max(
         0,
-        int(meta.exp_payload_bytes)
-        - sum(int(desc.exp_stored_bytes) for desc in meta.tensors),
+        int(meta.exp_payload_bytes) + int(meta.sm_payload_bytes)
+        - sum(int(desc.exp_stored_bytes) + int(desc.sm_stored_bytes) for desc in meta.tensors),
     )
     return {
         "version": int(meta.version),
+        "compression_mode": enum_name(meta.compression_mode),
         "codec_opts": codec_options_to_dict(meta.codec_opts),
         "original_packed_storage_bytes": int(meta.original_packed_storage_bytes),
         "tensor_count": int(meta.tensor_count),
@@ -398,6 +406,8 @@ def safe_ratio(numerator: int, denominator: int) -> float | None:
 def payload_component_stats(meta_dict: dict[str, Any]) -> dict[str, Any]:
     tensors = list(meta_dict["tensors"])
     original_bytes = int(meta_dict["original_packed_storage_bytes"])
+    if str(meta_dict.get("compression_mode", "exp")).lower() in {"none", "direct"}:
+        original_bytes = sum(int(desc["exp_logical_bytes"]) for desc in tensors)
 
     exp_logical_bytes = sum(int(desc["exp_logical_bytes"]) for desc in tensors)
     exp_stored_bytes = sum(int(desc["exp_stored_bytes"]) for desc in tensors)
@@ -694,6 +704,9 @@ def library_run_report_to_dict(report: Any | None) -> dict[str, Any] | None:
     if report is None:
         return None
     return {
+        "compression_mode": enum_name(report.compression_mode),
+        "codec_data_types": [enum_name(value) for value in report.codec_data_types],
+        "direct_byte_fallbacks": list(report.direct_byte_fallbacks),
         "summary": run_metrics_to_dict(report.summary),
         "per_tensor": [tensor_task_metrics_to_dict(x) for x in report.per_tensor],
         "batch_planner": batch_planner_report_to_dict(report.batch_planner),
@@ -713,18 +726,34 @@ def resolve_model_dir(model_root: Path, model_name: str) -> Path:
     local_dir = (model_root / Path(model_name)).as_posix()
     raise FileNotFoundError(
         f"Model directory not found: {model_dir}\n"
-        f"Download it first with huggingface-cli, for example:\n"
-        f"  huggingface-cli download {model_name} --local-dir {local_dir}\n"
+        f"Download it first with hf, for example:\n"
+        f"  hf download {model_name} --local-dir {local_dir}\n"
         f"If Hugging Face is unreachable, use:\n"
-        f"  HF_ENDPOINT=https://hf-mirror.com huggingface-cli download {model_name} --local-dir {local_dir}"
+        f"  HF_ENDPOINT=https://hf-mirror.com hf download {model_name} --local-dir {local_dir}"
     )
+
+
+def checkpoint_shards(model_dir: Path) -> list[Path]:
+    index = model_dir / "model.safetensors.index.json"
+    if index.exists():
+        mapping = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+        if not isinstance(mapping, dict) or not mapping:
+            raise ValueError(f"Empty or invalid checkpoint index: {index}")
+        shards = [(model_dir / name).resolve() for name in sorted(set(mapping.values()))]
+        if any(not path.is_relative_to(model_dir.resolve()) for path in shards):
+            raise ValueError("Checkpoint shard escapes model directory")
+    else:
+        shards = sorted(model_dir.glob("*.safetensors"))
+    if not shards or any(not shard.is_file() for shard in shards):
+        raise FileNotFoundError(f"Incomplete safetensors checkpoint: {model_dir}")
+    return shards
 
 
 def load_model_tensors(model_dir: Path) -> OrderedDict[str, torch.Tensor]:
     tensors: OrderedDict[str, torch.Tensor] = OrderedDict()
     skipped: list[tuple[str, str]] = []
 
-    shards = sorted(model_dir.glob("*.safetensors"))
+    shards = checkpoint_shards(model_dir)
     if not shards:
         raise FileNotFoundError(f"No *.safetensors shards found under {model_dir}")
 
@@ -732,6 +761,8 @@ def load_model_tensors(model_dir: Path) -> OrderedDict[str, torch.Tensor]:
         eprint(f"Loading tensors from {shard.name} ...")
         with safe_open(str(shard), framework="pt", device="cpu") as handle:
             for name in handle.keys():
+                if name in tensors:
+                    raise ValueError(f"Duplicate checkpoint tensor in multiple shards: {name}")
                 tensor = handle.get_tensor(name)
                 if tensor.dtype not in SUPPORTED_DTYPES:
                     skipped.append((name, str(tensor.dtype)))
@@ -746,7 +777,10 @@ def load_model_tensors(model_dir: Path) -> OrderedDict[str, torch.Tensor]:
         f"Loaded {len(tensors)} tensors from {model_dir.name}, total bytes={total_bytes:,}."
     )
     if skipped:
-        eprint(f"Skipped {len(skipped)} unsupported tensors.")
+        raise TypeError(
+            "Full checkpoint coverage is required; unsupported tensors cannot be silently omitted: "
+            + repr(skipped)
+        )
     return tensors
 
 

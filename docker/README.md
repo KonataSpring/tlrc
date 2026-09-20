@@ -54,11 +54,11 @@ The expected source layout is:
 
 ```text
 src/
-  LMCache-v0.5.0/
+  LMCache-v0.5.5/
   bftc/
 ```
 
-Only `src/LMCache-v0.5.0` and `src/bftc` are copied into the
+Only `src/LMCache-v0.5.5` and `src/bftc` are copied into the
 image. The root `.dockerignore` excludes `model/`, `dataset/`, `benchmarks/`,
 and generated outputs so the build context stays small and reproducible.
 
@@ -117,9 +117,11 @@ view of the final deployment GPU.
 vLLM and SGLang are installed from released wheels by default:
 
 ```text
-vllm==0.24.0
-sglang[all]==0.5.14
-flash-attn-4==4.0.0b15  # SGLang environment only
+vllm==0.29.0
+sglang[all]==0.5.20
+flash-attn-4>=4.0.0b18  # SGLang environment only
+cuda-tile==1.6.0rc5     # SGLang environment only, NVIDIA index
+flashinfer-cubin==0.6.18
 datasets==4.8.5
 fsspec==2026.2.0
 aiohttp
@@ -129,11 +131,18 @@ This Dockerfile intentionally no longer supports compiling vLLM or SGLang from
 the local source trees. LMCache and BFTC are still built from this
 workspace.
 
-SGLang 0.5.14 pins `flash-attn-4==4.0.0b15`. The Dockerfile also declares it
-as a direct requirement because uv 0.11.28 requires explicit opt-in for a
-transitive prerelease when stable versions of that package exist. This keeps
-prerelease acceptance limited to the required package; do not export
-`UV_PRERELEASE=allow` globally. Review this pin when changing `SGLANG_VERSION`.
+SGLang 0.5.20 requires `flash-attn-4>=4.0.0b18` and `cuda-tile==1.6.0rc5`.
+Both are direct requirements to opt into these prereleases without globally
+allowing prereleases. The cuda-tile wheel is served by `https://pypi.nvidia.com`;
+the PyPI sdist is only a downloader stub. FlashInfer cubins are installed from
+`https://flashinfer.ai/whl` in both environments to avoid fetching them at first use.
+
+Each serving framework is resolved together with LMCache's build and runtime
+requirements. Both stacks use Torch 2.13.0, but their other pins differ, so keep
+the two environments separate. LMCache and BFTC are compiled against the Torch
+already installed in each environment. All dependency-install steps use the
+BuildKit uv cache; a failed network download does not discard previously cached
+wheels. GPU indexes are never exported globally to venv creation.
 
 Keep `LMCACHE_TORCH_CUDA_ARCH_LIST` and `BFTC_CUDA_ARCHS` aligned with
 the same deployment GPU target. `LMCACHE_TORCH_CUDA_ARCH_LIST` is also exported
@@ -196,28 +205,20 @@ If an ordinary Python package download fails, select a reachable PyPI mirror:
 --build-arg PYPI_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"
 ```
 
-`NVIDIA_PYPI_INDEX_URL` defaults to empty. Enable it only when a required wheel
-is unavailable from your configured PyPI/PyTorch indexes and the extra endpoint
-is reachable, for example:
-
-```bash
---build-arg NVIDIA_PYPI_INDEX_URL="https://pypi.ngc.nvidia.com"
-```
-
-The optional NVIDIA index is scoped to those same runtime dependency commands;
-it is never used to seed virtual environments or install build tools. With
-`unsafe-best-match`, uv may query every selected index for a package, so a DNS
-failure on an optional index can still fail those commands. Use a reachable
-internal mirror or leave the argument empty; it is not a network-error fallback.
+`NVIDIA_PYPI_INDEX_URL` defaults to `https://pypi.nvidia.com`, not the old NGC
+endpoint. SGLang 0.5.20 needs this index for cuda-tile. A private replacement
+must mirror that wheel too. The NVIDIA and FlashInfer indexes are scoped to GPU
+dependency installation; they are never used to seed virtual environments.
+With `unsafe-best-match`, uv may query every configured index, so each must be
+reachable. Changing the ordinary PyPI mirror does not mirror these extra indexes.
 uv uses a fixed 60 second read timeout, a 30 second connect timeout, and retries
 transient HTTP failures twice. The nvCOMP C++ archive uses the separate
 `NVIDIA_DOWNLOAD_BASE_URL` and is unaffected by this Python-index setting.
 
 The image explicitly uses uv's `unsafe-best-match` multi-index strategy because
 the existing CUDA stack resolves packages across the trusted PyPI, PyTorch, and
-NVIDIA indexes. This preserves the former pip resolution behavior instead of
-silently changing the selected CUDA wheel set during the environment-manager
-migration.
+NVIDIA/FlashInfer indexes. See [Runtime Compatibility](runtime-compatibility.md)
+for the pinned versions, migration boundaries, and validation status.
 
 ## Run
 
@@ -306,12 +307,13 @@ vLLM with LMCache + BFTC:
 
 ```bash
 bftc-vllm vllm serve /workspace/model/Qwen/Qwen3-4B-Instruct-2507 \
-  --kv-transfer-config '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"lmcache.mp.host":"tcp://127.0.0.1","lmcache.mp.port":6555,"lmcache.mp.mq_timeout":300.0}}'
+  --kv-transfer-config '{"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"lmcache.mp.host":"tcp://127.0.0.1","lmcache.mp.port":6555,"lmcache.mp.mq_timeout":300.0}}'
 ```
 
-Do not set `kv_connector_extra_config.use_native=true` for this path. In vLLM
-0.24.0, `use_native=true` switches to vLLM's bundled LMCache integration and can
-bypass the locally installed LMCache package.
+Keep `kv_connector_module_path` explicit: this selects the connector shipped
+with our LMCache 0.5.5 runtime instead of vLLM's bundled connector. The runtime
+retains upstream's default isolated-IPC/event backend; no legacy IPC shim is
+installed. This is runtime `v0.5.5`, not the Kubernetes `operator-v0.5.5` release.
 
 SGLang with LMCache + BFTC uses SGLang's LMCache MP connector. Reuse
 the LMCache MP server above, then point SGLang at the same YAML file:
@@ -327,6 +329,74 @@ bftc-sglang python -m sglang.launch_server \
 This Dockerfile installs released vLLM/SGLang wheels. The custom behavior comes
 from the locally built LMCache and BFTC packages.
 
+## Core Pytest Validation
+
+Core pytest is self-contained: no model weights, datasets, benchmark snapshots,
+Transformers model construction, serving processes, or external downloads are
+needed. Inputs are small synthetic tensors/bit patterns; file-I/O cases generate
+their own temporary BFTC containers. The larger source is 65,537 FP32 elements
+(256 KiB + 4 bytes), and allocator-churn cases use a 1 MiB scratch tensor.
+CUDA/nvCOMP workspace and context memory are additional; these input sizes are
+not a claim about total GPU memory or runtime. No model-scale stress or performance
+sweep is part of this suite.
+
+All pytest RUN steps use `--network=none`, including the optional GPU validation
+image. Only dependency installation/download stages use the network. Model and
+dataset mounts are not needed to run core pytest.
+
+The normal deployment image build now installs pytest and runs the BFTC **CPU
+test subset in both uv environments** after dependency/import checks. Test
+failures fail the build. CUDA is hidden for this step, GPU tests are explicitly
+deselected with `-m "not cuda"`, and third-party pytest plugin autoload is disabled.
+Build success therefore does **not** mean the CUDA regression suite passed.
+JUnit reports are saved inside the image at:
+
+```text
+/opt/bftc/test-results/cpu-vllm.xml
+/opt/bftc/test-results/cpu-sglang.xml
+```
+
+The standalone `src/bftc/Dockerfile` also runs its CPU subset, using the NGC
+image's Python, and saves `cpu-core.xml` in the same results directory.
+
+For a normal GPU-enabled container, run the installed core's matching frozen tests:
+
+```bash
+docker run --rm --gpus all --ipc=host \
+  -e PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  bftc_e2e:local bftc-vllm python -m pytest -q -x -ra --require-cuda \
+  -c /opt/bftc/bftc/python/pyproject.toml /opt/bftc/bftc/python/tests
+```
+
+Use `bftc-sglang` to validate the other environment. `--require-cuda` fails when
+CUDA is unavailable or no CUDA tests are selected, rather than accepting a
+CPU-only result. A single-GPU run still skips the explicitly two-device test;
+read the skip summary. These are core regression tests, not serving E2E tests.
+
+An optional [GPU validation Dockerfile](Dockerfile.bftc_gpu_tests) runs the full
+suite in both environments as a build step and fails if either run fails. It
+uses Dockerfile frontend 1.27 and `RUN --device`; the ordinary Dockerfile remains
+on 1.7 and does not require this feature. Prerequisites are a GPU/CDI-enabled
+BuildKit builder (BuildKit >= 0.20) and device entitlement enabled both on the
+builder and for the build request. See Docker's
+[RUN --device reference](https://docs.docker.com/reference/dockerfile/#run---device)
+and [CDI setup](https://docs.docker.com/build/building/cdi/).
+
+```bash
+# TEST_IMAGE must be visible to the selected builder. A separate docker-container
+# builder may need a registry image, not just a tag in the local Docker daemon.
+TEST_IMAGE=bftc_e2e:local
+docker buildx build --builder gpu-builder --allow device --no-cache \
+  --build-arg TEST_IMAGE="$TEST_IMAGE" \
+  -f docker/Dockerfile.bftc_gpu_tests -t bftc_e2e:gpu-tested --load .
+```
+
+Replace `gpu-builder` with your configured builder. `--no-cache` is intentional:
+cached RUN layers are not fresh validation on the current GPU. Build architectures
+must include the validation GPU. Reports are `cuda-vllm.xml` and `cuda-sglang.xml`
+under `/opt/bftc/test-results/` in the validated image. No Docker build or GPU test
+was run during the local, static-only implementation of this change.
+
 ## Build Arguments
 
 | Argument | Default | Purpose |
@@ -341,18 +411,21 @@ from the locally built LMCache and BFTC packages.
 | `NVIDIA_CUDA_APT_BASE_URL` | empty | Optional explicit replacement for the CUDA apt repo prefix. If unset, it follows `NVIDIA_DOWNLOAD_BASE_URL` when that base URL is changed. |
 | `PYPI_INDEX_URL` | `https://pypi.org/simple` | Default Python package index used by uv. Override this for ordinary PyPI mirrors. |
 | `PYTORCH_CUDA_INDEX_BASE_URL` | `https://download.pytorch.org/whl` | PyTorch CUDA wheel index root. |
-| `NVIDIA_PYPI_INDEX_URL` | empty | Optional extra Python index, scoped to serving-stack and LMCache runtime dependencies; not used for venv seeds/build tools. |
+| `NVIDIA_PYPI_INDEX_URL` | `https://pypi.nvidia.com` | NVIDIA wheel index required for cuda-tile; scoped to GPU dependency installs, not venv creation. |
+| `FLASHINFER_INDEX_URL` | `https://flashinfer.ai/whl` | Released FlashInfer cubin wheel index. |
+| `FLASHINFER_VERSION` | `0.6.18` | Cubin version matching both serving frameworks' FlashInfer dependency. |
 | `CUDA_SHORT` | `130` | CUDA wheel index suffix. |
-| `VLLM_VERSION` | `0.24.0` | Released vLLM wheel version installed into `/opt/venvs/vllm`. |
-| `SGLANG_VERSION` | `0.5.14` | Released SGLang wheel version installed into `/opt/venvs/sglang`. |
+| `VLLM_VERSION` | `0.29.0` | Released vLLM wheel version installed into `/opt/venvs/vllm`. |
+| `SGLANG_VERSION` | `0.5.20` | Released SGLang wheel version installed into `/opt/venvs/sglang`. |
 | `DATASETS_VERSION` | `4.8.5` | Hugging Face `datasets` version installed for the LongBench-based E2E benchmark scripts. |
 | `FSSPEC_VERSION` | `2026.2.0` | `fsspec` version pinned to satisfy `datasets` while preventing later dependency installs from upgrading it. |
+| `PYTEST_VERSION` | `8.4.2` | Pytest installed in both uv environments for build-time CPU checks and GPU regression runs. |
 | `LMCACHE_TORCH_CUDA_ARCH_LIST` | `8.6` | CUDA architectures compiled by LMCache, using PyTorch format such as `8.6` or `8.0;8.6;9.0`. |
 | `BFTC_CUDA_ARCHS` | `86` | CUDA architectures for BFTC. |
 | `NVCOMP_VERSION` | `5.3.0.16` | Official archive version for nvCOMP release 5.3.0, CUDA 13. |
 | `NVCOMP_SHA256_AMD64` | pinned digest | Verifies nvCOMP `linux-x86_64` archive. |
 | `NVCOMP_SHA256_ARM64` | pinned digest | Verifies nvCOMP `linux-sbsa` archive. |
-| `LMCACHE_VERSION_OVERRIDE` | `0.5.0+bftc.local` | Source-tree version for copied LMCache checkout. |
+| `LMCACHE_VERSION_OVERRIDE` | `0.5.5+bftc.local` | Source-tree version for copied LMCache checkout. |
 
 ## Notes
 
@@ -364,8 +437,9 @@ from the locally built LMCache and BFTC packages.
   `d0b42d81db2eed6725058359e6eb287b5d4748dcccc95c93f337bce15fc8c3bf`
   for ARM64 SBSA. CMake pins this exact package version too; update its core
   and exported dependency declarations together with any future archive change.
-- nvCOMP 5.3.0 adds an ANS FP8 E4M3 mode. BFTC intentionally keeps ANS in
-  byte mode: its input is an already packed EXP stream, not an FP8 tensor.
+- nvCOMP 5.3.0 adds an ANS FP8 E4M3 mode. Split-field modes use byte-oriented
+  coding for packed EXP/SM streams. DIRECT selects native ANS FLOAT16 for
+  FP16/BF16, native E4M3 for FP8 E4M3FN, and byte mode for FP32/FP8 E5M2.
   The new ANS subchunk override remains at the official automatic default.
 - With the pinned 5.3 API, decompression backend values are mapped directly
   from the SDK enums: `cuda` explicitly uses CUDA SMs, while `default` permits
@@ -374,19 +448,20 @@ from the locally built LMCache and BFTC packages.
 - This rename and native dependency upgrade requires rebuilding the image.
   The Python distribution is `bitfaith-tensor-compress`, imported as `bftc`;
   LMCache uses `--bftc-mode`. Regenerate persisted packages/cache blobs for
-  the new `BFTCPK01` / `BFTCMTA1` magic and metadata version 5.
+  the new `BFTCPK01` / `BFTCMTA1` magic and metadata version 6.
 
 - BFTC is built once inside each uv-managed environment so the extension
   links against that environment's exact Torch installation.
 - LMCache is likewise rebuilt for each environment, then `uv pip check` and
   import smoke checks validate both dependency stacks during the image build.
+  BFTC's CPU pytest subset is then run in each environment; CUDA coverage is separate.
 - uv, managed Python, and nvCOMP downloads support `linux/amd64` and
   `linux/arm64`. The full vLLM/SGLang dependency stack may still contain
   third-party wheels that are less available on arm64; if an arm64 build fails,
   check the failing Python wheel before changing BFTC.
-- LMCache is installed without the unpinned `torch` line from
-  `requirements/common.txt`; the serving framework's Torch remains the source
-  of truth.
+- LMCache dependencies are co-resolved with each serving framework before the
+  extensions are built. Source installation uses `--no-deps` so it does not
+  replace the selected Torch afterward.
 - `model/`, `dataset/`, `benchmarks/`, and generated benchmark outputs are
   intentionally not copied into the image. Mount the runtime inputs you need
   explicitly.

@@ -1,6 +1,7 @@
 #include "bftc/bftc.h"
 #include "common/common_internal.h"
 #include "top/execution/execution_internal.h"
+#include "top/execution/representation.h"
 #include "top/package/staging_internal.h"
 #include "top/package/validation.h"
 #include "top/tensor_view_internal.h"
@@ -158,7 +159,17 @@ std::uint64_t fingerprint_meta_descriptors(const CompressionPackageMeta& meta) {
     fp ^= value;
     fp *= 1099511628211ull;  // FNV-1a prime
   };
+  mix(static_cast<std::uint64_t>(meta.compression_mode));
   for (const auto& t : meta.tensors) {
+    mix(static_cast<std::uint64_t>(t.exp_codec_data_type));
+    mix(static_cast<std::uint64_t>(t.exp_storage_kind));
+    mix(static_cast<std::uint64_t>(t.exp_codec_backend));
+    mix(static_cast<std::uint64_t>(t.sm_storage_kind));
+    mix(static_cast<std::uint64_t>(t.sm_codec_backend));
+    mix(static_cast<std::uint64_t>(t.sm_logical_bytes));
+    mix(static_cast<std::uint64_t>(t.direct_byte_fallback));
+    mix(static_cast<std::uint64_t>(t.sm_low_level_subchunk_compressed_sizes.size()));
+    for (auto size : t.sm_low_level_subchunk_compressed_sizes) mix(size);
     mix(static_cast<std::uint64_t>(t.tensor_index));
     mix(static_cast<std::uint64_t>(t.exp_payload_offset));
     mix(static_cast<std::uint64_t>(t.exp_stored_bytes));
@@ -168,6 +179,13 @@ std::uint64_t fingerprint_meta_descriptors(const CompressionPackageMeta& meta) {
     mix(static_cast<std::uint64_t>(t.source_storage_byte_offset));
     mix(static_cast<std::uint64_t>(t.source_storage_byte_size));
     mix(static_cast<std::uint64_t>(t.precision));
+    mix(static_cast<std::uint64_t>(t.layout.rank));
+    mix(static_cast<std::uint64_t>(t.layout.storage_offset));
+    mix(static_cast<std::uint64_t>(t.layout.is_contiguous));
+    for (int axis = 0; axis < t.layout.rank; ++axis) {
+      mix(static_cast<std::uint64_t>(t.layout.sizes[axis]));
+      mix(static_cast<std::uint64_t>(t.layout.strides[axis]));
+    }
     mix(static_cast<std::uint64_t>(t.layout.numel()));
     mix(static_cast<std::uint64_t>(t.exp_low_level_subchunk_compressed_sizes.size()));
     for (const std::uint32_t size : t.exp_low_level_subchunk_compressed_sizes) {
@@ -476,6 +494,15 @@ CompressTensorViewsResult tensors_split_compress(const CompressTensorViewsReques
   // the device change to callers (multi-GPU correctness).
   common::ScopedDevice device_guard(req.split_merge_opts.gpu);
 
+  if (req.compression_mode == CompressionMode::NONE) {
+    auto result = top::execution::compress_representation(req);
+    if (result.report) {
+      result.report->summary.validation_ms += validation_ms;
+      result.report->summary.total_ms += validation_ms;
+    }
+    return result;
+  }
+
   common::StreamHandle stream_holder(
       req.scheduler_opts.external_stream,
       top::planner::effective_use_default_stream(req.scheduler_opts, req.split_merge_opts));
@@ -549,6 +576,13 @@ CompressTensorViewsResult tensors_split_compress(const CompressTensorViewsReques
     }
 
     if (result.report) {
+      result.report->compression_mode = req.compression_mode;
+      if (result.report->codec_data_types.empty()) {
+        for (const auto& d : package_owner->meta.tensors) {
+          result.report->codec_data_types.push_back(d.exp_codec_data_type);
+          result.report->direct_byte_fallbacks.push_back(d.direct_byte_fallback);
+        }
+      }
       result.report->summary.validation_ms += validation_ms;
       result.report->summary.read_ms += read_ms;
       result.report->summary.write_ms += write_ms;
@@ -585,6 +619,14 @@ DecompressIntoTensorViewsResult tensors_decompress_merge(
           : 0.0;
   // RAII-scope the CUDA device for the duration of this entry.
   common::ScopedDevice device_guard(req.split_merge_opts.gpu);
+  if (req.package.meta.compression_mode == CompressionMode::NONE) {
+    auto result = top::execution::decompress_representation(req);
+    if (result.report) {
+      result.report->summary.validation_ms += validation_ms;
+      result.report->summary.total_ms += validation_ms;
+    }
+    return result;
+  }
 
   DecompressIntoTensorViewsRequest device_req = req;
   common::StreamHandle stream_holder(
@@ -699,6 +741,11 @@ DecompressIntoTensorViewsResult tensors_decompress_merge(
     }
 
     if (result.report) {
+      result.report->compression_mode = req.package.meta.compression_mode;
+      if (result.report->codec_data_types.empty()) {
+        result.report->codec_data_types.assign(result.report->per_tensor.size(), DataType::CHAR);
+        result.report->direct_byte_fallbacks.assign(result.report->per_tensor.size(), false);
+      }
       result.report->summary.validation_ms += validation_ms;
       result.report->summary.read_ms += read_ms;
       result.report->summary.write_ms += write_ms;

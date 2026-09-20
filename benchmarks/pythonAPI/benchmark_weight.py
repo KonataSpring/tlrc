@@ -202,6 +202,7 @@ class WeightFlowRun:
     restore_compute_ms: float | None = None
     online_restore_total_ms: float | None = None
     target_layout: str = ""
+    compression_mode: str = "exp"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -404,17 +405,17 @@ def load_compressed_package_to_gpu(
     exp_bytes = int(result.exp_bytes)
     sm_bytes = int(result.sm_bytes)
     input_h2d_bytes = exp_bytes + sm_bytes if target == "device_staged" else 0
-    input_h2d_ms = float(result.host_to_device_ms) if target == "device_staged" else 0.0
+    input_h2d_ms = (float(result.host_to_device_ms) if collect_io_metrics else None) if target == "device_staged" else 0.0
     return (
         package,
         meta_payload,
         exp_bytes + sm_bytes,
         input_h2d_bytes,
-        float(result.meta_read_ms) + float(result.payload_read_ms),
+        float(result.meta_read_ms) + float(result.payload_read_ms) if collect_io_metrics else None,
         input_h2d_ms,
-        float(result.meta_read_ms),
-        float(result.payload_read_ms),
-        float(result.host_to_device_ms),
+        float(result.meta_read_ms) if collect_io_metrics else None,
+        float(result.payload_read_ms) if collect_io_metrics else None,
+        float(result.host_to_device_ms) if collect_io_metrics else None,
         package_load_wall_ms,
     )
 
@@ -672,7 +673,7 @@ def load_named_model_tensors_from_safetensors(
     backing_shards: list[Path] = []
     read_t0 = time.perf_counter()
 
-    for shard in sorted(model_dir.glob("*.safetensors")):
+    for shard in cm.checkpoint_shards(model_dir):
         if target == set(loaded):
             break
         with safe_open(str(shard), framework="pt", device="cpu") as handle:
@@ -790,6 +791,7 @@ def write_package_to_file(
     *,
     collect_io_metrics: bool,
 ) -> dict[str, float | int]:
+    start = time.perf_counter()
     result = bftc.save_compression_package_to_file(
         package,
         path,
@@ -797,7 +799,7 @@ def write_package_to_file(
         return_result=True,
     )
     return {
-        "package_write_ms": float(result.total_wall_ms),
+        "package_write_ms": (time.perf_counter() - start) * 1000.0,
         "package_write_exp_ms": float(result.payload_write_ms),
         "package_write_sm_ms": 0.0,
         "package_write_meta_ms": float(result.meta_write_ms),
@@ -868,6 +870,7 @@ def run_one_bftc_flow(
                 scheduler=scheduler,
                 output_location="cpu",
                 generate_report=generate_report,
+                compression_mode=getattr(args, "compression_mode", "exp"),
             )
             split_compress_call_ms = (time.perf_counter() - compress_call_t0) * 1000.0
             split_compress_post_sync_ms = 0.0
@@ -1029,9 +1032,9 @@ def run_one_bftc_flow(
                     library_compress_read_ms=run_metric_value(compress_summary, "read_ms"),
                     library_compress_write_ms=run_metric_value(compress_summary, "write_ms"),
                     package_write_ms=package_write_ms,
-                    package_write_exp_ms=float(write_stats["package_write_exp_ms"]),
-                    package_write_sm_ms=float(write_stats["package_write_sm_ms"]),
-                    package_write_meta_ms=float(write_stats["package_write_meta_ms"]),
+                    package_write_exp_ms=float(write_stats["package_write_exp_ms"]) if generate_report else None,
+                    package_write_sm_ms=float(write_stats["package_write_sm_ms"]) if generate_report else None,
+                    package_write_meta_ms=float(write_stats["package_write_meta_ms"]) if generate_report else None,
                     package_load_wall_ms=package_load_wall_ms,
                     loader_meta_read_ms=loader_meta_read_ms,
                     loader_payload_read_ms=loader_payload_read_ms,
@@ -1581,7 +1584,7 @@ def write_outputs(results_dir: Path, runs: Sequence[WeightFlowRun], meta: dict[s
     eprint(f"Wrote JSON: {meta_path}")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Run paired raw/BFTC weight restore flows for one requested model scope. "
@@ -1596,6 +1599,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--iters", type=positive_int, default=1)
+    parser.add_argument("--compression-mode", choices=("none", "direct", "exp", "sm", "both"), default="exp")
     parser.add_argument(
         "--representations",
         type=cm.lower_token,
@@ -1688,7 +1692,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cascaded-use-bp", type=zero_or_one_int, default=None)
     parser.add_argument("--decompress-backend", type=cm.lower_token, choices=cm.DECOMPRESS_BACKEND_CHOICES, default=None)
     parser.add_argument("--sort-before-hw-decompress", type=zero_or_one_int, default=None)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> int:
@@ -1790,8 +1794,10 @@ def main() -> int:
                                     )
                                     runs.extend(rows)
 
+    for run in runs:
+        run.compression_mode = args.compression_mode if run.representation == "bftc" else "raw"
     meta = {
-        "result_schema_version": 2,
+        "result_schema_version": 3,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "script": path_for_record(SCRIPT_PATH),
         "model_dir": path_for_record(model_dir),
@@ -1802,6 +1808,7 @@ def main() -> int:
         "gpu": int(args.gpu),
         "iters": int(args.iters),
         "representations": list(args.representations),
+        "compression_mode": args.compression_mode,
         "algorithms": list(args.algorithms),
         "chunk_size": [int(x) for x in chunk_size_overrides if x is not None],
         "batched_codec_backends": list(args.batched_codec_backends),

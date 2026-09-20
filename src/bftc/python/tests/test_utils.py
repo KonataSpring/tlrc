@@ -112,13 +112,55 @@ def assert_selected_equal(
     expected: dict[str, torch.Tensor],
     result_entries: Iterable[bftc.TensorEntry],
 ) -> None:
+    seen: set[str] = set()
     for entry in result_entries:
         assert entry.name in expected
+        assert entry.name not in seen, f"Duplicate restored tensor: {entry.name}"
+        seen.add(entry.name)
         assert entry.tensor.dtype == expected[entry.name].dtype
         assert tuple(entry.tensor.size()) == tuple(expected[entry.name].size())
         assert tuple(entry.tensor.stride()) == tuple(expected[entry.name].stride())
         assert int(entry.tensor.storage_offset()) == int(expected[entry.name].storage_offset())
-        assert torch.equal(entry.tensor, expected[entry.name])
+        # Flatten before the dtype view so scalars and strided tensors are both
+        # supported. Compare bits, including NaN payloads and signed zero.
+        got_bytes = entry.tensor.detach().reshape(-1).view(torch.uint8).cpu()
+        expected_bytes = expected[entry.name].detach().reshape(-1).view(torch.uint8).cpu()
+        assert torch.equal(got_bytes, expected_bytes), f"Bitwise mismatch: {entry.name}"
+    assert seen == set(expected), f"Missing restored tensors: {sorted(set(expected) - seen)}"
+
+
+FLOAT_DTYPES = [torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn, torch.float8_e5m2]
+COMPRESSION_MODES = ["none", "direct", "exp", "sm", "both"]
+
+
+def make_bit_tensor(dtype: torch.dtype, count: int, device: str | torch.device = "cpu") -> torch.Tensor:
+    """No floating-point casts: preserve special encodings on all GPU architectures."""
+    width = torch.empty((), dtype=dtype).element_size()
+    exponent, mantissa = {torch.bfloat16: (8, 7), torch.float16: (5, 10), torch.float32: (8, 23),
+                          torch.float8_e4m3fn: (4, 3), torch.float8_e5m2: (5, 2)}[dtype]
+    sign = 1 << (width * 8 - 1)
+    exp_mask = ((1 << exponent) - 1) << mantissa
+    specials = [0, sign, 1, sign | 1, exp_mask, sign | exp_mask,
+                exp_mask | 1, exp_mask | (1 << (mantissa - 1)), (1 << (width * 8)) - 1]
+    words = (torch.arange(count, dtype=torch.int64) * 1664525 + 1013904223) & ((1 << (width * 8)) - 1)
+    n = min(count, len(specials))
+    words[:n] = torch.tensor(specials[:n], dtype=torch.int64)
+    integer_dtype = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[width]
+    return words.to(integer_dtype).view(dtype).to(device)
+
+
+def make_mixed_bit_tensors(device: str | torch.device) -> dict[str, torch.Tensor]:
+    return {f"layer{i}.bits": make_bit_tensor(dtype, 33, device) for i, dtype in enumerate(FLOAT_DTYPES)}
+
+
+def make_scheduler(backend=None, execution=None, reuse: int = 1):
+    scheduler = bftc.SchedulerOptions()
+    scheduler.batched_codec_backend = backend if backend is not None else bftc.BatchedCodecBackend.LOW_LEVEL
+    scheduler.execution_mode = execution if execution is not None else bftc.ExecutionMode.SINGLE_STREAM
+    scheduler.workspace_reuse = reuse
+    if scheduler.execution_mode == bftc.ExecutionMode.MULTI_STREAM:
+        scheduler.max_concurrent_streams = 2
+    return scheduler
 
 
 def rebuild_package_with_binary_meta(package: object) -> object:

@@ -1,4 +1,5 @@
 #include "top/tensor_view_internal.h"
+#include "top/planner/representation.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -182,6 +183,7 @@ void validate_codec_options(const CodecOptions& opts) {
     case DataType::LONGLONG:
     case DataType::ULONGLONG:
     case DataType::FLOAT16:
+    case DataType::FLOAT8_E4M3:
       break;
     default:
       common::throw_invalid("codec_opts.data_type is invalid");
@@ -365,19 +367,33 @@ void validate_compress_tensor_views_request(const CompressTensorViewsRequest& re
     common::throw_invalid("tensors must not be empty");
   }
 
-  validate_codec_options(req.codec_opts);
+  top::planner::validate_compression_mode(req.compression_mode);
+  if (req.compression_mode != CompressionMode::NONE) validate_codec_options(req.codec_opts);
   validate_split_merge_options(req.split_merge_opts);
   validate_scheduler_options(req.scheduler_opts);
   validate_unique_tensor_indices(req.tensors, "tensors_split_compress");
 
   for (const auto& tensor : req.tensors) {
     validate_tensor_view_common(tensor, req.split_merge_opts.gpu, "tensor view");
+    if (!top::planner::uses_split(req.compression_mode)) {
+      common::validate_range_within(top::planner::raw_part_offset(tensor.precision, tensor.layout),
+          top::planner::raw_part_bytes(tensor.precision, tensor.layout, tensor.storage_byte_size),
+          tensor.storage_byte_size, "raw input tensor extent");
+    }
+    if (req.compression_mode == CompressionMode::DIRECT) {
+      const auto type = top::planner::direct_codec_data_type(req.codec_opts.algorithm, tensor.precision);
+      const std::size_t width = type == DataType::UINT ? 4 :
+          (type == DataType::USHORT || type == DataType::FLOAT16) ? 2 : 1;
+      if (req.codec_opts.chunk_size % width || tensor.storage_byte_size % width) {
+        common::throw_invalid("DIRECT chunk size and storage size must be multiples of codec element width");
+      }
+    }
   }
 }
 
 void validate_compression_package_meta(const CompressionPackageMeta& meta) {
   if (meta.version != kCompressionPackageVersion) {
-    common::throw_invalid("package meta version must be 5 (cluster-packed FP16/FP8); regenerate older packages");
+    common::throw_invalid("package meta version must be 6 (compression modes); regenerate older packages");
   }
   if (meta.tensor_count != meta.tensors.size()) {
     common::throw_invalid("package meta tensor_count does not match tensor descriptor count");
@@ -389,7 +405,8 @@ void validate_compression_package_meta(const CompressionPackageMeta& meta) {
     common::throw_invalid(
         "package meta payload_alignment must be 1 or 8");
   }
-  validate_codec_options(meta.codec_opts);
+  top::planner::validate_compression_mode(meta.compression_mode);
+  if (meta.compression_mode != CompressionMode::NONE) validate_codec_options(meta.codec_opts);
 
   std::vector<std::size_t> tensor_indices;
   tensor_indices.reserve(meta.tensors.size());
@@ -408,26 +425,20 @@ void validate_compression_package_meta(const CompressionPackageMeta& meta) {
     if (t.name.empty()) {
       common::throw_invalid("package meta tensor name must not be empty");
     }
-    if (t.exp_storage_kind != StoredPartKind::COMPRESSED) {
-      common::throw_invalid("package meta requires exp_storage_kind == COMPRESSED");
+    const auto expected_exp_kind = top::planner::compresses_part(meta.compression_mode, PackagePayloadKind::EXP)
+        ? StoredPartKind::COMPRESSED : StoredPartKind::RAW;
+    const auto expected_sm_kind = top::planner::compresses_part(meta.compression_mode, PackagePayloadKind::SM)
+        ? StoredPartKind::COMPRESSED : StoredPartKind::RAW;
+    if (t.exp_storage_kind != expected_exp_kind || t.sm_storage_kind != expected_sm_kind) {
+      common::throw_invalid("part storage kinds do not match compression_mode");
     }
-    switch (t.exp_codec_backend) {
-      case BatchedCodecBackend::HIGH_LEVEL:
-      case BatchedCodecBackend::LOW_LEVEL:
-        break;
-      default:
-        common::throw_invalid("package meta tensor exp_codec_backend must be HIGH_LEVEL or LOW_LEVEL");
+    const auto expected_type = meta.compression_mode == CompressionMode::DIRECT
+        ? top::planner::direct_codec_data_type(meta.codec_opts.algorithm, t.precision) : DataType::CHAR;
+    if (t.exp_codec_data_type != expected_type ||
+        t.direct_byte_fallback != (meta.compression_mode == CompressionMode::DIRECT &&
+            top::planner::direct_byte_fallback(meta.codec_opts.algorithm, t.precision))) {
+      common::throw_invalid("descriptor codec type/fallback does not match representation");
     }
-    if (!have_exp_backend) {
-      package_exp_backend = t.exp_codec_backend;
-      have_exp_backend = true;
-    } else if (t.exp_codec_backend != package_exp_backend) {
-      common::throw_invalid("package meta requires a uniform exp_codec_backend across all tensors");
-    }
-    if (t.sm_storage_kind != StoredPartKind::RAW) {
-      common::throw_invalid("package meta requires sm_storage_kind == RAW");
-    }
-
     const auto storage_elem_bytes = storage_element_size(t.precision);
     const auto required_storage_elems = t.layout.required_storage_elems();
     const auto required_storage_bytes = common::checked_mul(required_storage_elems, storage_elem_bytes, "required tensor storage bytes");
@@ -436,8 +447,10 @@ void validate_compression_package_meta(const CompressionPackageMeta& meta) {
     }
 
     const auto enc = split_encoding_for_precision(t.precision);
-    const auto expected_exp_logical_bytes = enc.exp_bytes(t.layout.numel());
-    const auto expected_sm_logical_bytes = enc.sm_bytes(t.layout.numel());
+    const auto expected_exp_logical_bytes = top::planner::uses_split(meta.compression_mode)
+        ? enc.exp_bytes(t.layout.numel()) : top::planner::raw_part_bytes(t.precision, t.layout, t.source_storage_byte_size);
+    const auto expected_sm_logical_bytes = top::planner::uses_split(meta.compression_mode)
+        ? enc.sm_bytes(t.layout.numel()) : 0;
     if (t.exp_logical_bytes != expected_exp_logical_bytes) {
       common::throw_invalid("tensor exp_logical_bytes does not match precision/layout");
     }
@@ -447,47 +460,49 @@ void validate_compression_package_meta(const CompressionPackageMeta& meta) {
     if (t.layout.numel() == 0 && t.source_storage_byte_size != 0) {
       common::throw_invalid("drop_span mode requires source_storage_byte_size == 0 when tensor layout.numel() == 0");
     }
-    if (t.exp_stored_bytes != 0 && t.exp_logical_bytes == 0) {
-      common::throw_invalid("tensor exp_stored_bytes must be 0 when exp_logical_bytes is 0");
-    }
-    if (t.exp_codec_backend == BatchedCodecBackend::HIGH_LEVEL &&
-        !t.exp_low_level_subchunk_compressed_sizes.empty()) {
-      common::throw_invalid("HIGH_LEVEL tensor metadata must not include low-level sub-chunk sizes");
-    }
-    if (t.exp_codec_backend == BatchedCodecBackend::LOW_LEVEL) {
-      const std::size_t expected_subchunks =
-          expected_low_level_subchunk_count(t.exp_logical_bytes, meta.codec_opts.chunk_size);
-      if (expected_subchunks == 0) {
-        if (!t.exp_low_level_subchunk_compressed_sizes.empty()) {
-          common::throw_invalid("zero-size LOW_LEVEL tensor metadata must not include sub-chunk sizes");
-        }
-        if (t.exp_stored_bytes != 0) {
-          common::throw_invalid("zero-size LOW_LEVEL tensor metadata must have exp_stored_bytes == 0");
-        }
+    const auto validate_part = [&](StoredPartKind kind, BatchedCodecBackend backend,
+        std::size_t logical, std::size_t stored, const std::vector<std::uint32_t>& sizes) {
+      if (backend != BatchedCodecBackend::HIGH_LEVEL && backend != BatchedCodecBackend::LOW_LEVEL) {
+        common::throw_invalid("invalid part codec backend");
+      }
+      if (kind == StoredPartKind::RAW) {
+        if (stored != logical || !sizes.empty()) common::throw_invalid("invalid RAW part size/sidecar");
+        return;
+      }
+      if (logical == 0) {
+        if (stored != 0 || !sizes.empty()) common::throw_invalid("nonempty compressed storage for empty part");
+        return;
+      }
+      if (stored == 0) common::throw_invalid("empty compressed storage for nonempty part");
+      if (!have_exp_backend) { package_exp_backend = backend; have_exp_backend = true; }
+      else if (package_exp_backend != backend) common::throw_invalid("package requires a uniform codec backend");
+      if (backend == BatchedCodecBackend::HIGH_LEVEL) {
+        if (!sizes.empty()) common::throw_invalid("HIGH_LEVEL part must not contain LOW_LEVEL sidecar");
       } else {
-        if (t.exp_low_level_subchunk_compressed_sizes.empty()) {
-          common::throw_invalid("LOW_LEVEL tensor metadata requires low-level sub-chunk sizes");
-        }
-        if (t.exp_low_level_subchunk_compressed_sizes.size() != expected_subchunks) {
-          common::throw_invalid("tensor low-level sub-chunk metadata count does not match exp_logical_bytes/chunk_size");
-        }
-        const std::size_t expected_packed_bytes =
-            low_level_packed_bytes_from_sizes(t.exp_low_level_subchunk_compressed_sizes);
-        if (expected_packed_bytes != t.exp_stored_bytes) {
-          common::throw_invalid("tensor low-level sub-chunk metadata does not match exp_stored_bytes");
+        if (sizes.size() != expected_low_level_subchunk_count(logical, meta.codec_opts.chunk_size) ||
+            stored != low_level_packed_bytes_from_sizes(sizes)) {
+          common::throw_invalid("LOW_LEVEL part sidecar does not match logical/stored bytes");
         }
       }
+    };
+    validate_part(t.exp_storage_kind, t.exp_codec_backend, t.exp_logical_bytes,
+        t.exp_stored_bytes, t.exp_low_level_subchunk_compressed_sizes);
+    validate_part(t.sm_storage_kind, t.sm_codec_backend, t.sm_logical_bytes,
+        t.sm_stored_bytes, t.sm_low_level_subchunk_compressed_sizes);
+    if (meta.compression_mode == CompressionMode::DIRECT) {
+      const auto type = t.exp_codec_data_type;
+      const std::size_t width = type == DataType::UINT ? 4 :
+          (type == DataType::USHORT || type == DataType::FLOAT16) ? 2 : 1;
+      if (t.exp_logical_bytes % width || meta.codec_opts.chunk_size % width) {
+        common::throw_invalid("DIRECT payload/chunk size is not codec-element aligned");
+      }
     }
-    if (t.sm_stored_bytes != t.sm_logical_bytes) {
-      common::throw_invalid("tensor sm_stored_bytes must equal sm_logical_bytes for RAW storage");
-    }
-
     common::validate_range_within(
         t.exp_payload_offset,
         t.exp_stored_bytes,
         meta.exp_payload_bytes,
         "tensor exp payload range");
-    if (t.exp_stored_bytes != 0 &&
+    if (t.exp_storage_kind == StoredPartKind::COMPRESSED && t.exp_stored_bytes != 0 &&
         (t.exp_payload_offset % static_cast<std::size_t>(meta.payload_alignment)) != 0) {
       common::throw_invalid("tensor exp payload offset does not satisfy payload_alignment");
     }
@@ -496,6 +511,10 @@ void validate_compression_package_meta(const CompressionPackageMeta& meta) {
         t.sm_stored_bytes,
         meta.sm_payload_bytes,
         "tensor sm payload range");
+    if (t.sm_storage_kind == StoredPartKind::COMPRESSED && t.sm_stored_bytes != 0 &&
+        t.sm_payload_offset % static_cast<std::size_t>(meta.payload_alignment) != 0) {
+      common::throw_invalid("SM payload offset does not satisfy payload_alignment");
+    }
     common::validate_range_within(
         t.source_storage_byte_offset,
         t.source_storage_byte_size,
@@ -625,10 +644,19 @@ void validate_decompress_into_tensor_views_request(
     }
 
     const auto& output = *it->second;
+    if (!top::planner::uses_split(req.package.meta.compression_mode)) {
+      common::validate_range_within(top::planner::raw_part_offset(output.precision, output.layout),
+          desc.exp_logical_bytes, output.storage_byte_size, "raw output tensor extent");
+    }
     if (output.precision != desc.precision) {
       common::throw_invalid(
           "output tensor precision does not match package meta for tensor_index " +
           std::to_string(desc.tensor_index));
+    }
+    if (!top::planner::uses_split(req.package.meta.compression_mode) && !desc.layout.is_contiguous &&
+        (output.layout.storage_offset != desc.layout.storage_offset ||
+         output.storage_byte_size < desc.source_storage_byte_size)) {
+      common::throw_invalid("NONE/DIRECT restore requires the original storage offset and sufficient storage span");
     }
     if (!output_layout_matches_package_layout(output.layout, desc.layout)) {
       common::throw_invalid(

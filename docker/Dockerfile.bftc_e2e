@@ -22,20 +22,23 @@ ARG NVIDIA_DOWNLOAD_BASE_URL=https://developer.download.nvidia.com
 ARG NVIDIA_CUDA_APT_BASE_URL=""
 ARG PYPI_INDEX_URL=https://pypi.org/simple
 ARG PYTORCH_CUDA_INDEX_BASE_URL=https://download.pytorch.org/whl
-# Optional extra index for deployments that need NVIDIA-only Python wheels.
-ARG NVIDIA_PYPI_INDEX_URL=""
+# GPU dependency installs only: cuda-tile's release-candidate wheel is here.
+ARG NVIDIA_PYPI_INDEX_URL=https://pypi.nvidia.com
+ARG FLASHINFER_INDEX_URL=https://flashinfer.ai/whl
+ARG FLASHINFER_VERSION=0.6.18
 ARG CUDA_SHORT=130
-ARG VLLM_VERSION=0.24.0
-ARG SGLANG_VERSION=0.5.14
+ARG VLLM_VERSION=0.29.0
+ARG SGLANG_VERSION=0.5.20
 ARG DATASETS_VERSION=4.8.5
 ARG FSSPEC_VERSION=2026.2.0
+ARG PYTEST_VERSION=8.4.2
 ARG LMCACHE_TORCH_CUDA_ARCH_LIST="8.6"
 ARG BFTC_CUDA_ARCHS="86"
 # nvCOMP 5.3.0 release; CUDA 13 archive version/digests from redistrib_5.3.0.json.
 ARG NVCOMP_VERSION=5.3.0.16
 ARG NVCOMP_SHA256_AMD64=2c36f5af63c37e4afe13d14f912e84130e6a05f07b066547b3e028c4ca54c866
 ARG NVCOMP_SHA256_ARM64=d0b42d81db2eed6725058359e6eb287b5d4748dcccc95c93f337bce15fc8c3bf
-ARG LMCACHE_VERSION_OVERRIDE=0.5.0+bftc.local
+ARG LMCACHE_VERSION_OVERRIDE=0.5.5+bftc.local
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda \
@@ -154,25 +157,34 @@ ENV nvcomp_DIR=/opt/nvcomp/lib/cmake/nvcomp \
     CMAKE_PREFIX_PATH=/opt/nvcomp:${CMAKE_PREFIX_PATH} \
     LD_LIBRARY_PATH=/opt/nvcomp/lib:${LD_LIBRARY_PATH}
 
+# Co-resolve each serving stack with LMCache before building either extension.
+COPY src/LMCache-v0.5.5/requirements /tmp/lmcache-requirements
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --python "${VLLM_PYTHON}" --upgrade setuptools wheel \
-    && UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}}" \
+    UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}} ${FLASHINFER_INDEX_URL}" \
        UV_INDEX_STRATEGY=unsafe-best-match \
        uv pip install --python "${VLLM_PYTHON}" \
+        -r /tmp/lmcache-requirements/build.txt \
+        -r /tmp/lmcache-requirements/common.txt \
+        -r /tmp/lmcache-requirements/cuda13_core.txt \
         "vllm==${VLLM_VERSION}" \
+        "flashinfer-cubin==${FLASHINFER_VERSION}" \
         "datasets==${DATASETS_VERSION}" \
         "fsspec[http]==${FSSPEC_VERSION}" \
         --only-binary=vllm
 
-# SGLang 0.5.14 pins this prerelease; make it a direct requirement so uv opts
-# in for flash-attn-4 without enabling prereleases for the entire environment.
+# Opt in only to SGLang's two prerelease dependencies, not all prereleases.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --python "${SGLANG_PYTHON}" --upgrade setuptools wheel html5lib six \
-    && UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}}" \
+    UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}} ${FLASHINFER_INDEX_URL}" \
        UV_INDEX_STRATEGY=unsafe-best-match \
        uv pip install --python "${SGLANG_PYTHON}" \
+        -r /tmp/lmcache-requirements/build.txt \
+        -r /tmp/lmcache-requirements/common.txt \
+        -r /tmp/lmcache-requirements/cuda13_core.txt \
+        html5lib six \
         "sglang[all]==${SGLANG_VERSION}" \
-        "flash-attn-4==4.0.0b15" \
+        "flash-attn-4>=4.0.0b18" \
+        "cuda-tile==1.6.0rc5" \
+        "flashinfer-cubin==${FLASHINFER_VERSION}" \
         "datasets==${DATASETS_VERSION}" \
         "fsspec[http]==${FSSPEC_VERSION}" \
         --only-binary=sglang
@@ -185,6 +197,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         ninja \
         "pybind11>=2.12" \
         "scikit-build-core>=0.10" \
+        "pytest==${PYTEST_VERSION}" \
     && TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
        uv pip install --python "${VLLM_PYTHON}" --no-cache -v --no-build-isolation --no-deps \
         --config-settings=cmake.define.BFTC_CUDA_ARCHITECTURES="${BFTC_CUDA_ARCHS}" \
@@ -197,47 +210,46 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         ninja \
         "pybind11>=2.12" \
         "scikit-build-core>=0.10" \
+        "pytest==${PYTEST_VERSION}" \
     && TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
        uv pip install --python "${SGLANG_PYTHON}" --no-cache -v --no-build-isolation --no-deps \
         --config-settings=cmake.define.BFTC_CUDA_ARCHITECTURES="${BFTC_CUDA_ARCHS}" \
         . \
     && rm -rf build
 
-COPY src/LMCache-v0.5.0 /opt/bftc/LMCache-v0.5.0
-WORKDIR /opt/bftc/LMCache-v0.5.0
-RUN grep -vE '^[[:space:]]*torch([[:space:]]*(#.*)?)?$' requirements/common.txt \
-        > /tmp/lmcache-common-no-torch.txt \
-    && printf 'fsspec==%s\n' "${FSSPEC_VERSION}" > /tmp/bftc-constraints.txt \
-    && uv pip install --python "${VLLM_PYTHON}" -r requirements/build.txt \
-    && UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}}" \
-       UV_INDEX_STRATEGY=unsafe-best-match \
-       uv pip install --python "${VLLM_PYTHON}" \
-        -c /tmp/bftc-constraints.txt \
-        -r requirements/cuda13_core.txt \
-        -r /tmp/lmcache-common-no-torch.txt \
-    && SETUPTOOLS_SCM_PRETEND_VERSION="${LMCACHE_VERSION_OVERRIDE}" \
-       SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${LMCACHE_VERSION_OVERRIDE}" \
-       TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
-       uv pip install --python "${VLLM_PYTHON}" --no-cache --no-build-isolation --no-deps . \
+COPY src/LMCache-v0.5.5 /opt/bftc/LMCache-v0.5.5
+WORKDIR /opt/bftc/LMCache-v0.5.5
+RUN --mount=type=cache,target=/root/.cache/uv \
+    SETUPTOOLS_SCM_PRETEND_VERSION="${LMCACHE_VERSION_OVERRIDE}" \
+    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${LMCACHE_VERSION_OVERRIDE}" \
+    TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
+    uv pip install --python "${VLLM_PYTHON}" --no-cache --no-build-isolation --no-deps . \
     && rm -rf build \
-    && uv pip install --python "${SGLANG_PYTHON}" -r requirements/build.txt \
-    && UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}}" \
-       UV_INDEX_STRATEGY=unsafe-best-match \
-       uv pip install --python "${SGLANG_PYTHON}" \
-        -c /tmp/bftc-constraints.txt \
-        -r requirements/cuda13_core.txt \
-        -r /tmp/lmcache-common-no-torch.txt \
     && SETUPTOOLS_SCM_PRETEND_VERSION="${LMCACHE_VERSION_OVERRIDE}" \
        SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${LMCACHE_VERSION_OVERRIDE}" \
        TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
        uv pip install --python "${SGLANG_PYTHON}" --no-cache --no-build-isolation --no-deps . \
-    && rm -rf build \
-    && rm /tmp/lmcache-common-no-torch.txt /tmp/bftc-constraints.txt
+    && rm -rf build
 
 RUN uv pip check --python "${VLLM_PYTHON}" \
     && uv pip check --python "${SGLANG_PYTHON}" \
-    && "${VLLM_PYTHON}" -c "import lmcache, bftc, vllm" \
-    && "${SGLANG_PYTHON}" -c "import lmcache, sglang, bftc"
+    && "${VLLM_PYTHON}" -c "import lmcache, bftc, vllm; from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector" \
+    && "${SGLANG_PYTHON}" -c "import lmcache, sglang, bftc; from lmcache.integration.sglang.multi_process_adapter import LMCacheMPConnector"
+
+# Normal builds have no GPU entitlement. Validate the installed extension's
+# CPU contracts in both environments, without claiming CUDA validation.
+RUN --network=none mkdir -p /opt/bftc/test-results \
+    && CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+       "${VLLM_PYTHON}" -m pytest -q -x -ra --strict-markers -m "not cuda" \
+        -c /opt/bftc/bftc/python/pyproject.toml \
+        --junitxml=/opt/bftc/test-results/cpu-vllm.xml \
+        /opt/bftc/bftc/python/tests \
+    && CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+       "${SGLANG_PYTHON}" -m pytest -q -x -ra --strict-markers -m "not cuda" \
+        -c /opt/bftc/bftc/python/pyproject.toml \
+        --junitxml=/opt/bftc/test-results/cpu-sglang.xml \
+        /opt/bftc/bftc/python/tests \
+    && echo "BFTC CPU pytest passed in both environments; CUDA tests were not run."
 
 RUN <<'EOF'
 cat >/usr/local/bin/bftc-vllm <<'SCRIPT'

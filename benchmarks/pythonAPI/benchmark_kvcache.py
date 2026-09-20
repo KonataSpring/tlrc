@@ -20,6 +20,7 @@ from typing import Any, Iterable, Mapping, Sequence
 import benchmark_common as cm
 import benchmark_paths as layout
 import benchmark_weight as ready
+import model_adapter
 
 torch = ready.torch
 bftc = ready.bftc
@@ -40,7 +41,7 @@ except Exception as exc:  # pragma: no cover
     ) from exc
 
 try:
-    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoConfig, AutoTokenizer
 except Exception as exc:  # pragma: no cover
     raise SystemExit(
         "Missing Python dependency: transformers. Install it first, for example: pip install transformers"
@@ -125,6 +126,7 @@ class GeneratedKvcacheSample:
     tensor_count: int
     original_kv_bytes: int
     dtype: str
+    cache_layout: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -265,6 +267,7 @@ class KvcacheFlowRun:
     effective_fetch_gbs: float | None
     verify_passed: int
     notes: str
+    compression_mode: str = "exp"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -333,7 +336,9 @@ def layer_names_for_kvcache(tensors: Mapping[str, Any]) -> dict[str, str]:
 def package_bytes(package: Any) -> tuple[int, int, int]:
     exp_bytes = bytes_for_tensor(package.exp_payload)
     sm_bytes = bytes_for_tensor(package.sm_payload)
-    return exp_bytes, sm_bytes, exp_bytes + sm_bytes
+    prefix = bftc.serialize_compression_package_container_prefix(package.meta)
+    total = len(prefix) + int(package.meta.exp_payload_bytes) + int(package.meta.sm_payload_bytes)
+    return exp_bytes, sm_bytes, int(total)
 
 
 def logical_level_for_representation(representation: str, tier: str) -> str:
@@ -650,9 +655,9 @@ def dataset_download_message(dataset_repo: str, dataset_dir: Path) -> str:
     return (
         f"Dataset directory does not exist: {dataset_dir}\n"
         "Download it first, for example:\n"
-        f"  huggingface-cli download {dataset_repo} --repo-type dataset --local-dir {local_dir}\n"
+        f"  hf download {dataset_repo} --repo-type dataset --local-dir {local_dir}\n"
         "If Hugging Face is unreachable, use:\n"
-        f"  HF_ENDPOINT=https://hf-mirror.com huggingface-cli download {dataset_repo} "
+        f"  HF_ENDPOINT=https://hf-mirror.com hf download {dataset_repo} "
         f"--repo-type dataset --local-dir {local_dir}"
     )
 
@@ -730,7 +735,7 @@ def dtype_name(dtype: torch.dtype) -> str:
 
 
 def infer_dtype_name_from_config(config: Mapping[str, Any]) -> str:
-    value = str(config.get("torch_dtype", "")).strip().lower()
+    value = str(config.get("dtype") or config.get("torch_dtype", "")).strip().lower()
     return CONFIG_DTYPE_TO_NAME.get(value, "bf16")
 
 
@@ -765,7 +770,7 @@ def load_model_and_tokenizer(
         local_files_only=True,
         trust_remote_code=trust_remote_code,
     )
-    config_dict = dict(config.to_dict())
+    config_dict = model_adapter.text_config(dict(config.to_dict()))
     dtype = DTYPE_BY_NAME[
         infer_dtype_name_from_config(config_dict) if dtype_name_value == "auto" else dtype_name_value
     ]
@@ -774,12 +779,12 @@ def load_model_and_tokenizer(
         local_files_only=True,
         trust_remote_code=trust_remote_code,
     )
-    model = AutoModelForCausalLM.from_pretrained(
+    model = model_adapter.model_class(config).from_pretrained(
         str(model_dir),
         config=config,
         local_files_only=True,
         trust_remote_code=trust_remote_code,
-        torch_dtype=dtype,
+        dtype=dtype,
         low_cpu_mem_usage=False,
         device_map=None,
     )
@@ -879,101 +884,6 @@ def tokenize_to_target(
     return truncate_token_ids(list(token_ids), target_tokens, truncate_strategy)
 
 
-def cache_layers_from_output(cache: Any) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    if cache is None:
-        raise RuntimeError("Model output did not contain past_key_values")
-    to_legacy = getattr(cache, "to_legacy_cache", None)
-    if callable(to_legacy):
-        cache = to_legacy()
-    if hasattr(cache, "key_cache") and hasattr(cache, "value_cache"):
-        return list(zip(list(cache.key_cache), list(cache.value_cache)))
-    layers: list[tuple[torch.Tensor, torch.Tensor]] = []
-    for item in cache:
-        if not isinstance(item, (tuple, list)) or len(item) < 2:
-            raise RuntimeError(f"Unsupported cache layer item type: {type(item)!r}")
-        layers.append((item[0], item[1]))
-    return layers
-
-
-def normalize_kv_tensor(
-    tensor: torch.Tensor,
-    expected_kv_heads: int | None,
-    expected_head_dim: int | None,
-) -> torch.Tensor:
-    if tensor.ndim != 4:
-        raise RuntimeError(f"Expected 4D KV tensor, got shape={tuple(tensor.shape)}")
-    out = tensor
-    if expected_head_dim is not None and int(out.shape[-1]) != int(expected_head_dim):
-        raise RuntimeError(
-            f"Unexpected KV head_dim: got {int(out.shape[-1])}, expected {expected_head_dim}"
-        )
-    if expected_kv_heads is not None:
-        if int(out.shape[1]) == int(expected_kv_heads):
-            pass
-        elif int(out.shape[2]) == int(expected_kv_heads):
-            out = out.transpose(1, 2)
-        else:
-            raise RuntimeError(
-                "Could not identify KV heads dimension in shape "
-                f"{tuple(out.shape)} with expected heads={expected_kv_heads}"
-            )
-    return out.contiguous()
-
-
-def materialize_cache_tensors(
-    cache_layers: Sequence[tuple[torch.Tensor, torch.Tensor]],
-    *,
-    chunk_tokens: int,
-    expected_kv_heads: int | None,
-    expected_head_dim: int | None,
-) -> tuple[OrderedDict[str, torch.Tensor], dict[str, Any]]:
-    tensors: OrderedDict[str, torch.Tensor] = OrderedDict()
-    batch_size: int | None = None
-    kv_heads: int | None = None
-    head_dim: int | None = None
-    sequence_tokens: int | None = None
-
-    for layer_index, (key_tensor, value_tensor) in enumerate(cache_layers):
-        for kv_kind, source in (("key", key_tensor), ("value", value_tensor)):
-            normalized = normalize_kv_tensor(
-                source,
-                expected_kv_heads,
-                expected_head_dim,
-            )
-            bsz, heads, seq_len, dim = [int(v) for v in normalized.shape]
-            if batch_size is None:
-                batch_size = bsz
-                kv_heads = heads
-                head_dim = dim
-                sequence_tokens = seq_len
-            elif (batch_size, kv_heads, head_dim, sequence_tokens) != (bsz, heads, dim, seq_len):
-                raise RuntimeError(
-                    "Inconsistent KV shape across cache layers: "
-                    f"got {(bsz, heads, seq_len, dim)}, expected "
-                    f"{(batch_size, kv_heads, sequence_tokens, head_dim)}"
-                )
-            chunk_count = max(1, math.ceil(seq_len / chunk_tokens))
-            for chunk_index in range(chunk_count):
-                begin = chunk_index * chunk_tokens
-                end = min(begin + chunk_tokens, seq_len)
-                name = f"layer_{layer_index:02d}.{kv_kind}.chunk_{chunk_index:04d}"
-                tensors[name] = normalized[:, :, begin:end, :].detach().cpu().contiguous()
-
-    if not tensors:
-        raise RuntimeError("No KV tensors were materialized from cache")
-    bytes_total = sum(int(t.numel()) * int(t.element_size()) for t in tensors.values())
-    return tensors, {
-        "layers": len(cache_layers),
-        "batch_size": int(batch_size or 0),
-        "kv_heads": int(kv_heads or 0),
-        "head_dim": int(head_dim or 0),
-        "sequence_tokens": int(sequence_tokens or 0),
-        "chunk_tokens": int(chunk_tokens),
-        "chunk_count": max(1, math.ceil(int(sequence_tokens or 0) / chunk_tokens)),
-        "tensor_count": len(tensors),
-        "original_kv_bytes": int(bytes_total),
-        "dtype": dtype_name(next(iter(tensors.values())).dtype),
-    }
 
 
 def sample_identifier(row: Mapping[str, Any], fallback_index: int) -> str:
@@ -1057,6 +967,7 @@ def write_package_to_file(
 ) -> dict[str, Any]:
     temp_dir.mkdir(parents=True, exist_ok=True)
     package_path = temp_dir / "package.bftc"
+    start = time.perf_counter()
     result = bftc.save_compression_package_to_file(
         package,
         package_path,
@@ -1065,7 +976,7 @@ def write_package_to_file(
     )
     return {
         "package_path": package_path,
-        "package_write_ms": float(result.total_wall_ms),
+        "package_write_ms": (time.perf_counter() - start) * 1000.0,
         "package_write_exp_ms": float(result.payload_write_ms),
         "package_write_sm_ms": 0.0,
         "package_write_meta_ms": float(result.meta_write_ms),
@@ -1096,51 +1007,41 @@ def materialize_samples(
     device: torch.device,
 ) -> list[GeneratedKvcacheSample]:
     samples: list[GeneratedKvcacheSample] = []
-    expected_kv_heads = first_int_config_value(
-        config,
-        "num_key_value_heads",
-        "multi_query_group_num",
-        "num_attention_heads",
-        "n_head",
-    )
-    expected_head_dim = first_int_config_value(config, "head_dim")
-
     for row_index, row in iter_dataset_rows(dataset, int(args.max_dataset_rows)):
         if len(samples) >= int(args.sample_limit):
             break
         row_dict = dict(row)
         text = prompt_from_longbench_row(row_dict, bool(args.include_question))
+        selection_tokens = int(getattr(args, "selection_context_tokens", args.context_tokens))
         token_ids = tokenize_to_target(
             tokenizer,
             text,
-            int(args.context_tokens),
+            selection_tokens,
             str(args.truncate_strategy),
             bool(args.add_special_tokens),
             int(args.chars_per_token),
         )
         min_tokens = max(
             int(args.min_context_tokens),
-            int(int(args.context_tokens) * float(args.min_token_fill_ratio)),
+            int(selection_tokens * float(args.min_token_fill_ratio)),
         )
         if len(token_ids) < min_tokens:
             continue
+        token_ids = truncate_token_ids(token_ids, int(args.context_tokens), str(args.truncate_strategy))
 
         input_ids = torch.tensor([token_ids], dtype=torch.long, device=device)
         attention_mask = torch.ones_like(input_ids, device=device)
         torch.cuda.synchronize(device)
         forward_t0 = time.perf_counter()
         with torch.inference_mode():
-            outputs = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=True)
+            outputs = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=True,
+                            logits_to_keep=1)
         torch.cuda.synchronize(device)
         forward_ms = (time.perf_counter() - forward_t0) * 1000.0
 
-        cache_layers = cache_layers_from_output(outputs.past_key_values)
-        tensors, tensor_meta = materialize_cache_tensors(
-            cache_layers,
-            chunk_tokens=int(args.chunk_tokens),
-            expected_kv_heads=expected_kv_heads,
-            expected_head_dim=expected_head_dim,
-        )
+        tensors, tensor_meta = model_adapter.materialize(outputs.past_key_values, int(args.chunk_tokens))
+        tensor_meta["model_layer_types"] = config.get("layer_types")
+        tensor_meta["declared_model_layers"] = config.get("num_hidden_layers")
         sample_id = (
             f"tokens{int(args.context_tokens)}:"
             f"row{row_index:06d}:"
@@ -1151,6 +1052,9 @@ def materialize_samples(
             f"row{row_index:06d}.safetensors"
         )
         safe_save_file(dict(tensors), str(raw_kv_path))
+        (raw_kv_root / (raw_kv_path.stem + ".json")).write_text(
+            json.dumps(tensor_meta, indent=2), encoding="utf-8"
+        )
         samples.append(
             GeneratedKvcacheSample(
                 sample_id=sample_id,
@@ -1172,6 +1076,7 @@ def materialize_samples(
                 tensor_count=int(tensor_meta["tensor_count"]),
                 original_kv_bytes=int(tensor_meta["original_kv_bytes"]),
                 dtype=str(tensor_meta["dtype"]),
+                cache_layout=tensor_meta,
             )
         )
         eprint(
@@ -1227,6 +1132,7 @@ def compress_for_tier(
         scheduler=scheduler,
         output_location=output_location,
         generate_report=bool(args.generate_report),
+        compression_mode=getattr(args, "compression_mode", "exp"),
     )
     compress_call_ms = (time.perf_counter() - call_t0) * 1000.0
     post_sync_t0 = time.perf_counter()
@@ -1299,7 +1205,6 @@ def run_one_compressed_flow(
     gpu_tensors = move_tensors_to_gpu(cpu_tensors, device)
     torch.cuda.synchronize(device)
 
-    store_t0 = time.perf_counter()
     (
         package,
         compress_report,
@@ -1347,13 +1252,13 @@ def run_one_compressed_flow(
                 collect_io_metrics=bool(args.generate_report),
             )
             package_write_ms = float(write_result["package_write_ms"])
-            package_write_exp_ms = float(write_result["package_write_exp_ms"])
-            package_write_sm_ms = float(write_result["package_write_sm_ms"])
-            package_write_meta_ms = float(write_result["package_write_meta_ms"])
+            package_write_exp_ms = float(write_result["package_write_exp_ms"]) if args.generate_report else None
+            package_write_sm_ms = float(write_result["package_write_sm_ms"]) if args.generate_report else None
+            package_write_meta_ms = float(write_result["package_write_meta_ms"]) if args.generate_report else None
             del package
             package = None
             clean_cuda(device)
-            store_total_ms = (time.perf_counter() - store_t0) * 1000.0
+            store_total_ms = compress_api_ms + package_write_ms
             output_entries = make_preallocated_kv_outputs(cpu_tensors, device)
             torch.cuda.synchronize(device)
             del cpu_tensors
@@ -1372,12 +1277,12 @@ def run_one_compressed_flow(
             )
             package_load_wall_ms = (time.perf_counter() - load_t0) * 1000.0
             package_for_fetch = load_result.package
-            loader_meta_read_ms = float(load_result.meta_read_ms)
-            loader_payload_read_ms = float(load_result.payload_read_ms)
-            loader_host_to_device_ms = float(load_result.host_to_device_ms)
-            loader_total_wall_ms = float(load_result.total_wall_ms)
+            loader_meta_read_ms = float(load_result.meta_read_ms) if args.generate_report else None
+            loader_payload_read_ms = float(load_result.payload_read_ms) if args.generate_report else None
+            loader_host_to_device_ms = float(load_result.host_to_device_ms) if args.generate_report else None
+            loader_total_wall_ms = float(load_result.total_wall_ms) if args.generate_report else None
         else:
-            store_total_ms = (time.perf_counter() - store_t0) * 1000.0
+            store_total_ms = compress_api_ms
             output_entries = make_preallocated_kv_outputs(cpu_tensors, device)
             torch.cuda.synchronize(device)
             del cpu_tensors
@@ -1533,6 +1438,7 @@ def run_one_compressed_flow(
         effective_fetch_gbs=bytes_per_second_to_gbs(sample.original_kv_bytes, fetch_ready_ms),
         verify_passed=verify_passed,
         notes=notes,
+        compression_mode=getattr(args, "compression_mode", "exp"),
     )
 
 
@@ -1553,8 +1459,9 @@ def run_one_raw_flow(
         if args.verify
         else None
     )
-    raw_layout = build_raw_container_layout(cpu_tensors) if tier == "l4_ssd" else None
-    gpu_source: OrderedDict[str, torch.Tensor] | None = None
+    raw_layout = None
+    gpu_source: OrderedDict[str, torch.Tensor] | None = move_tensors_to_gpu(cpu_tensors, device)
+    torch.cuda.synchronize(device)
     restored_entries: list[RawRestoredEntry] = []
     temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
     raw_container_load_ms: float | None = None
@@ -1564,9 +1471,17 @@ def run_one_raw_flow(
 
     try:
         store_t0 = time.perf_counter()
+        if tier != "l1_gpu":
+            cpu_tensors = OrderedDict(
+                (name, torch.empty_like(tensor, device="cpu", pin_memory=True))
+                for name, tensor in gpu_source.items()
+            )
+            for name, tensor in gpu_source.items():
+                cpu_tensors[name].copy_(tensor, non_blocking=True)
+            torch.cuda.current_stream(device).synchronize()
+            del tensor
+            gpu_source = None
         if tier == "l1_gpu":
-            gpu_source = move_tensors_to_gpu(cpu_tensors, device)
-            torch.cuda.synchronize(device)
             store_total_ms = (time.perf_counter() - store_t0) * 1000.0
             output_entries = make_preallocated_kv_outputs(cpu_tensors, device)
             torch.cuda.synchronize(device)
@@ -1590,8 +1505,7 @@ def run_one_raw_flow(
                 output_entries,
             )
         elif tier == "l4_ssd":
-            if raw_layout is None:
-                raise AssertionError("L4 raw flow requires a raw container layout")
+            raw_layout = build_raw_container_layout(cpu_tensors)
             temp_dir_obj = tempfile.TemporaryDirectory(prefix="kvcache-raw-", dir=str(temp_root))
             raw_path = Path(temp_dir_obj.name) / "raw.bftcraw"
             write_raw_container_to_file(cpu_tensors, raw_layout, raw_path)
@@ -1652,7 +1566,8 @@ def run_one_raw_flow(
             codec_chunk_size=0,
             package_exp_bytes=0,
             package_sm_bytes=0,
-            package_total_bytes=sample.original_kv_bytes,
+            package_total_bytes=(sample.original_kv_bytes if raw_layout is None else
+                                 RAW_CONTAINER_HEADER.size + len(raw_layout.metadata) + raw_layout.payload_bytes),
             compression_ratio_vs_raw=1.0,
             offline_encode_ms=0.0,
             tier_publish_ms=store_total_ms,
@@ -1706,12 +1621,13 @@ def run_one_raw_flow(
             **ready.empty_planner_summary("decompress_planner_"),
             effective_store_gbs=(
                 None
-                if tier == "l2_cpu"
+                if tier == "l1_gpu"
                 else bytes_per_second_to_gbs(sample.original_kv_bytes, store_total_ms)
             ),
             effective_fetch_gbs=bytes_per_second_to_gbs(sample.original_kv_bytes, fetch_ready_ms),
             verify_passed=verify_passed,
             notes=notes,
+            compression_mode="raw",
         )
     finally:
         if temp_dir_obj is not None:
@@ -1906,7 +1822,7 @@ def write_rows_csv(path: Path, rows: Sequence[KvcacheFlowRun]) -> None:
             writer.writerow(row.to_dict())
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Paired raw/BFTC KV-cache benchmark: materialize a real KV cache from "
@@ -1932,6 +1848,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--gpu", type=non_negative_int, default=0)
     parser.add_argument("--iters", type=positive_int, default=1)
+    parser.add_argument("--compression-mode", choices=("none", "direct", "exp", "sm", "both"), default="exp")
     parser.add_argument(
         "--tiers",
         type=lower_token,
@@ -2007,7 +1924,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cascaded-use-bp", type=zero_or_one_int, default=None)
     parser.add_argument("--decompress-backend", type=lower_token, choices=cm.DECOMPRESS_BACKEND_CHOICES, default=None)
     parser.add_argument("--sort-before-hw-decompress", type=zero_or_one_int, default=None)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> int:
@@ -2122,7 +2039,7 @@ def main() -> int:
     write_rows_csv(csv_path, runs)
     summary_path.write_text(json.dumps(summarize_runs(runs), indent=2), encoding="utf-8")
     meta = {
-        "result_schema_version": 5,
+        "result_schema_version": 6,
         "script": path_for_record(SCRIPT_PATH),
         "model_name": model_name,
         "model_dir": path_for_record(model_dir),
@@ -2134,9 +2051,11 @@ def main() -> int:
         "context_tokens": int(args.context_tokens),
         "chunk_tokens": int(args.chunk_tokens),
         "sample_limit": int(args.sample_limit),
+        "cache_layouts": {sample.sample_id: sample.cache_layout for sample in samples},
         "iters": int(args.iters),
         "max_position_embeddings": max_position_embeddings,
         "representations": list(args.representations),
+        "compression_mode": args.compression_mode,
         "tiers": list(args.tiers),
         "package_loader": list(args.package_loader),
         "generate_report": int(args.generate_report),

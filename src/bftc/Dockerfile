@@ -43,6 +43,7 @@ ARG NVIDIA_DOWNLOAD_BASE_URL=https://developer.download.nvidia.com
 # path does not expose GPUs to the build container, and `native` would then
 # resolve against zero GPUs and fall back to nvcc's baseline sm_75.
 ARG BFTC_CUDA_ARCHS="86"
+ARG PYTEST_VERSION=8.4.2
 
 # nvCOMP CUDA 13 tarball pinned to a known-good release. Bump these values
 # together when upgrading nvCOMP. The SHA-256 values must match the entries in
@@ -102,7 +103,7 @@ ENV LD_LIBRARY_PATH=/opt/nvcomp/lib:${LD_LIBRARY_PATH}
 
 # 4) Python build helpers required by bftc's scikit-build-core setup.
 #    The PyTorch in the NGC image is preinstalled and intentionally not touched.
-RUN pip install scikit-build-core "cmake>=3.24" ninja "pybind11>=2.12" pytest
+RUN pip install scikit-build-core "cmake>=3.24" ninja "pybind11>=2.12" "pytest==${PYTEST_VERSION}"
 
 # 5) Copy the source tree. Build context is the bftc/ directory.
 WORKDIR /opt/bftc_src
@@ -124,6 +125,15 @@ RUN cd python \
     && cd .. \
     && rm -rf python/build
 
-# 8) Default to /workspace so users can mount their benchmark / model dirs there.
+# 8) CPU-only regression checks against the installed extension. GPU validation
+# must run in a GPU-enabled container, with pytest --require-cuda.
+RUN --network=none mkdir -p /opt/bftc/test-results \
+    && CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest \
+        -q -x -ra --strict-markers -m "not cuda" \
+        -c /opt/bftc_src/python/pyproject.toml \
+        --junitxml=/opt/bftc/test-results/cpu-core.xml /opt/bftc_src/python/tests \
+    && echo "BFTC CPU pytest passed; CUDA tests were not run."
+
+# 9) Default to /workspace so users can mount their benchmark / model dirs there.
 WORKDIR /workspace
 CMD ["/bin/bash"]

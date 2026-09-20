@@ -1,312 +1,127 @@
-# LMCache + BFTC E2E Benchmarks
+# BFTC Serving Experiments
 
-This folder compares:
+The matrix uses LMCache 0.5.5, vLLM 0.29.0 (primary), and SGLang 0.5.20
+(optional). Models, datasets, and results are resolved relative to the workspace.
+The configuration is [../matrix_config.json](../matrix_config.json); the shared
+standard-library scheduler is [../run_matrix.py](../run_matrix.py).
 
-- `baseline`: vLLM/SGLang + LMCache storing raw KV objects.
-- `bftc`: vLLM/SGLang + LMCache storing losslessly compressed KV objects with BFTC.
-
-Run commands from this directory:
-
-```bash
-cd <workspace>/benchmarks/LMCache_e2e
-```
-
-Relative paths are resolved from `<workspace>/`.
-
-Matrix scripts launch each engine through its dedicated Python interpreter:
+## Run and Inspect
 
 ```bash
-/opt/venvs/vllm/bin/python ...
-/opt/venvs/sglang/bin/python ...
+cd <workspace>
+export PYTHON_BIN=${PYTHON_BIN:-/opt/venvs/vllm/bin/python}
+
+# Preview only: no CUDA, model imports, servers, or result directories.
+"$PYTHON_BIN" benchmarks/run_matrix.py --groups e2e --dry-run
+
+# First paired SCBench run: one model, raw/BFTC, one clean restart per variant.
+"$PYTHON_BIN" benchmarks/run_matrix.py --groups e2e --sources scbench \
+  --models Qwen/Qwen3.5-4B --run-repeats 1 --run-id scbench_initial
+
+# Main matrix. Resume requires the identical manifest.
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --run-id serving_main
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --run-id serving_main --resume
+
+# Optional sensitivity groups; overlapping cases are deduplicated.
+"$PYTHON_BIN" benchmarks/run_matrix.py \
+  --groups e2e-context e2e-concurrency --run-id serving_sensitivity
+"$PYTHON_BIN" benchmarks/run_matrix.py \
+  --groups e2e-prefix e2e-tier --run-id serving_controlled
+
+# Supply calibrated absolute CPU-L1 budgets, not a workload-size multiplier.
+"$PYTHON_BIN" benchmarks/run_matrix.py --groups e2e-retention \
+  --l1-budgets-gib 8 16 32 --run-id serving_capacity
 ```
 
-The Docker image provides these uv-managed environments. Override the interpreter
-paths for a non-Docker installation:
+The last budget list is an example, not a measured working set for these models.
+Calibrate with a baseline fill at a sufficiently large L1 budget first. Use its
+committed L1 bytes only when eviction and admission-rejection counters are zero;
+choose the final absolute budgets around that working set. The same synthetic
+source count, token limit, seed, and trace are then reused at every budget.
+There is no tokens-per-GiB architecture estimate or working-set-ratio argument.
 
-```bash
-VLLM_PYTHON=/path/to/vllm/bin/python \
-SGLANG_PYTHON=/path/to/sglang/bin/python \
-ENGINES="vllm" \
-./run_qwen3_4b_2507_matrix.sh
-```
+## Matrix
 
-Verify the resolved launchers before a long run:
+All four configured models participate in the main group:
+Qwen3.5-4B/9B, Gemma-4-E4B-it/12B-it. Sensitivity groups use Qwen3.5-4B and
+Gemma-4-E4B-it. The default engine is vLLM. BFTC uses EXP, ANS, 64 KiB,
+LOW_LEVEL + SINGLE_STREAM, workspace reuse, and no core report collection.
 
-```bash
-DRY_RUN=1 ENGINES="vllm" ./run_qwen3_4b_2507_matrix.sh
-```
+| Group | Default design | Cases including 3 independent repeats |
+| --- | --- | ---: |
+| e2e | Four models; SCBench + LongBench-v2 + ShareGPT; raw/BFTC | 120 |
+| e2e-context | Two models; input caps 4K/16K/32K; concurrency 4 | 180 |
+| e2e-concurrency | Two models; concurrency 1/2/4; input cap 16K | 180 |
+| e2e-prefix | Synthetic; offered prefix fractions 0/0.5/0.9 | 36 |
+| e2e-tier | Synthetic; cold/L1/L2 probes | 36 |
+| e2e-retention | Three explicit budgets; raw/BFTC x temporary/retain | 72 |
 
-## Files
+ShareGPT retains round_robin, session_burst, and zipf schedules. These explain
+why the main group has more than a single two-workload comparison.
+Groups are opt-in, not one giant Cartesian product; selecting all non-capacity
+E2E groups together yields 432 unique cases, not the sum of table rows.
+Use --sources and --models to narrow a group. --run-repeats changes independent
+server restarts; --iters belongs to the direct runner and means measured passes,
+not independent repetitions.
 
-- `benchmark_vllm_lmcache_bftc.py`: vLLM entrypoint.
-- `benchmark_sglang_lmcache_bftc.py`: SGLang entrypoint.
-- `benchmark_lmcache_bftc_common.py`: shared runner, workload generation, metrics.
-- `engine_python.sh`: shared vLLM/SGLang interpreter resolution for shell entrypoints.
-- `run_qwen3_4b_2507_matrix.sh`: primary Qwen3-4B matrix.
-- `run_gemma4_e4b_it_matrix.sh`: supplementary Gemma matrix.
-- `run_synthetic.sh`, `run_scbench.sh`, `run_longbench_v2.sh`, `run_sharegpt.sh`: smaller stage-specific sweeps.
+The vLLM GPU KV budget is explicitly 8 GiB per paired case by default; adjust
+gpu_kv_cache_gib in the config for the hardware, keeping raw/BFTC equal.
+No automatic shortening, precision change, or concurrency reduction occurs on OOM.
+Text-only serving uses --language-model-only. Full-checkpoint weight benchmarks
+are a different scope and include all supported checkpoint tensors.
 
-## Data Layout
+## Protocol and Metrics
 
-Expected local layout:
+- Long-document QA is quiescent: a document-fill pass followed by reuse passes,
+  draining store work after each pass. Multi-round chat is continuous: only the
+  complete window gets a final drain. Foreground and committed throughput differ.
+- Chat history is replayed from reference turns (or a fixed synthetic response),
+  not generated answers, so variants see identical inputs. Thinking is disabled.
+  Successful request records include an input-message digest for pair auditing.
+- Streaming reads server usage. Missing completion counts stay null, never
+  retokenized estimates. TTFT is first content/reasoning output; visible TTFT is
+  separate. TPOT is a client request-level first-to-last-output mean divided by
+  completion_tokens - 1. It is not token-level ITL; SSE chunks can contain many tokens.
+- Request records permit P50/P95 recomputation. Per-pass P99 is emitted only with
+  at least 1,000 valid samples. This threshold alone does not establish a reliable
+  tail estimate; final inference must account for session/run dependence.
+- Native LMCache metrics are enabled symmetrically for both variants, with logging
+  subscribers disabled. Core generate_report remains off. Lookup token counters
+  distinguish L1 from L2; missing counters or dropped events invalidate token
+  deltas. Existing object-hit, eviction, admission, FS I/O, and backlog metrics remain.
+- A prefix experiment has exactly two passes: truncated-prefix prime and probe.
+  The manifest records actual chat-template token overlap and chunk-aligned overlap.
+  Offered reuse is not the measured cache hit rate.
+- Tier probes use vLLM with local prefix caching disabled. Cold has one fresh pass.
+  L1/L2 have prime + probe; L2 clears L1 only after draining, preserving FS data.
+  Counter evidence must show hits in the requested tier and none in the other tier;
+  otherwise the case fails. This confirms hit location, not 100% hit coverage.
+- Raw and BFTC use the same native --prefetch-policy default/retain option.
+  BFTC's retain_prefetched is derived from that option. No eviction-policy rewrite.
 
-```text
-<workspace>/model/Qwen/Qwen3-4B-Instruct-2507/
-<workspace>/dataset/microsoft/SCBench/
-<workspace>/dataset/THUDM/LongBench-v2/
-<workspace>/dataset/anon8231489123/ShareGPT_Vicuna_unfiltered/ShareGPT_V3_unfiltered_cleaned_split.json
-```
+## Results and Safety
 
-Prepare datasets with:
+Matrix output is BM_results/<run_id>/manifest.json, cases/<case_id>/, and logs/.
+Cases contain the exact config, runs.csv, requests.jsonl, telemetry.jsonl,
+native runner manifests, server logs, and status.json. Failed cases are not
+successful zero-latency rows; failures.jsonl records worker failures.
+Worker logs also include 200-ms device-memory samples and their sampled peak,
+including native allocations. This is not an exact peak or process attribution;
+request and telemetry timestamps distinguish serving from startup/cleanup.
+Standalone runners retain their existing BM_results/LMCache_e2e defaults.
 
-```bash
-cd <workspace>/benchmarks/helper
-bash prepare_e2e_datasets.sh
-```
+The scheduler waits for GPU idle at experiment boundaries, records temperature
+and utilization, and stops on fatal CUDA/native crashes. Ctrl-C allows worker
+finally blocks to terminate servers before temporary FS cleanup.
+Resume skips only complete cases with an identical manifest, benchmark source
+identity and input-file metadata. It does not hash large input payloads.
 
-The runner never downloads models or datasets during timed runs.
+Model/connector support still requires server-side verification. The benchmark
+does not claim that mixed recurrent/attention state is fully supported merely
+because the model starts; missing required status/counter data is an error.
+SGLang remains available via --engine sglang and SGLANG_PYTHON, but controlled
+tier probes are vLLM-only. No Llama/Mistral or datacenter-GPU evidence is implied.
 
-## Workloads
-
-- `long-doc-qa_synthetic`: controlled LMCache-style long-document Q&A. Best for L1 capacity sweeps.
-- `multi-round-chat_synthetic`: controlled stateful chat. Best for session reuse-distance sweeps.
-- `long-doc-qa_scbench`: real shared-context workload from SCBench. The loader
-  reads each HF config (for example `scbench_qa_eng`) separately with split
-  `test`; it does not merge all parquet files into one table. Matrix uses a
-  single LDQA stage (no duplicate multi-request/multi-turn labels). Sampling is
-  balanced with `--scbench-samples-per-config` (default 1 per config, capped by
-  `--sample-limit` default 8). Real LDQA stages use a fixed ~36 GiB raw KV
-  working set; the matrix sweeps L1 at **16 / 32 / 48 GiB** (under-provisioned /
-  compression-crossover / well-provisioned).
-- `long-doc-qa_longbenchv2`: supplementary real long-context Q&A from LongBench-v2.
-  Uses the same **16 / 32 / 48 GiB** L1 sweep as SCBench.
-- `multi-round-chat_sharegpt`: real multi-session chat from ShareGPT.
-
-Measured-pass semantics follow the workload structure used by LMCache's official
-long-document and multi-round benchmarks:
-
-- Before measurement, the runner sends five unrelated, shorter-than-one-LMCache-
-  chunk requests with `max_tokens=1`. This warms the serving engine without
-  priming any measured document or chat session. The runner then waits for storage
-  activity to finish, clears L1, verifies that L1 is empty, and takes the counter
-  baseline. The run is rejected if store/prefetch high-watermarks or eviction /
-  admission counters show that warmup exercised the measured storage pipeline.
-- `--iters N` means exactly **N measured passes**. Engine warmup is fixed and is
-  never included in this count or written to the CSV.
-- `long-doc-qa` uses **quiescent** storage semantics. Pass 1 (`fill`) sends each
-  document once and measures the cold document-prime round. Passes 2 through N
-  (`reuse`) send the document-query workload. Every pass waits for compressed L1
-  publication, prefetch, and L2 store work to finish before its terminal status
-  snapshot, so each row is independently committed.
-- `multi-round-chat` uses **continuous** storage semantics. All N passes run
-  without an intermediate `/status` request, L2 directory scan, or storage drain;
-  asynchronous store work may overlap subsequent chat traffic. Only the final
-  pass drains storage and records the terminal LMCache snapshot. Intermediate
-  rows therefore contain request latency/TTFT metrics but intentionally leave
-  storage snapshots empty.
-
-The runs CSV records `storage_mode`, `storage_metric_scope`, `storage_settle_ms`,
-and committed-window throughput separately from request-only `wall_ms`. It also
-records cumulative and delta counters for actual L1 eviction-controller outcomes
-and capacity-driven L1 store admission rejections. Store and prefetch pending /
-in-flight high-watermarks preserve the peak asynchronous backlog even though the
-final drain returns the current queue depths to zero. For continuous MRC, the
-final row's committed fields and LMCache deltas cover the complete N-pass window.
-
-## Primary Qwen Run
-
-```bash
-ENGINES="vllm" \
-CUDA_VISIBLE_DEVICES=0 \
-./run_qwen3_4b_2507_matrix.sh
-```
-
-Useful overrides:
-
-```bash
-DRY_RUN=1 ENGINES="vllm" ./run_qwen3_4b_2507_matrix.sh
-STAGES="scbench longbenchv2" ENGINES=vllm ./run_qwen3_4b_2507_matrix.sh
-SCB_L1_SIZE_GB_LIST="16 32 48" LB_L1_SIZE_GB_LIST="16 32 48" ./run_qwen3_4b_2507_matrix.sh
-SCENARIOS="baseline bftc" ./run_qwen3_4b_2507_matrix.sh
-SYN_L1_SIZE_GB_LIST="8 16 32" ./run_qwen3_4b_2507_matrix.sh
-RETAIN_PREFETCHED_SWEEP="0 1" ./run_qwen3_4b_2507_matrix.sh
-TOKENS_PER_GB_KVCACHE=<empirical_tokens_per_GiB> ./run_qwen3_4b_2507_matrix.sh
-TENSOR_PARALLEL_SIZE=2 CUDA_VISIBLE_DEVICES=0,1 ./run_qwen3_4b_2507_matrix.sh
-BFTC_BATCHED_CODEC_BACKEND=low_level STAGES=scbench SCB_L1_SIZE_GB_LIST=48 SCENARIOS=bftc ./run_qwen3_4b_2507_matrix.sh
-```
-
-The matrix scripts keep BFTC report collection disabled. For a one-off
-diagnostic run, call `benchmark_vllm_lmcache_bftc.py` or
-`benchmark_sglang_lmcache_bftc.py` directly with
-`--bftc-generate-report`; do not use that mode for final latency
-numbers.
-
-`BFTC_BATCHED_CODEC_BACKEND=low_level` selects the default symmetric
-compress/decompress path that sub-chunks each tensor by `codec_opts.chunk_size`.
-Set `BFTC_BATCHED_CODEC_BACKEND=high_level` only when explicitly
-comparing against nvCOMP high-level batched managers.
-`chunk_size` must not exceed the selected nvCOMP low-level algorithm's
-per-chunk limit.
-
-`STAGES` selects which matrix dataset stages run. Leave it unset to run all five
-stages. Stage names match the script headers; short aliases are accepted:
-
-| Stage | Aliases |
-|-------|---------|
-| `long-doc-qa_synthetic` | `ldqa_synthetic`, `syn_ldqa` |
-| `multi-round-chat_synthetic` | `mrc_synthetic`, `syn_mrc` |
-| `long-doc-qa_scbench` | `scbench` |
-| `long-doc-qa_longbenchv2` | `longbench`, `longbenchv2` |
-| `multi-round-chat_sharegpt` | `sharegpt` |
-
-`PYTHON_BIN` is only used by matrix scripts for lightweight helper calculations
-such as synthetic KV-cache sizing. Engine benchmarks use `VLLM_PYTHON` or
-`SGLANG_PYTHON`; their Docker defaults are `/opt/venvs/vllm/bin/python` and
-`/opt/venvs/sglang/bin/python`.
-
-The Qwen script estimates synthetic working-set size with:
-
-```text
-tokens_per_GiB ~= 2^30 / (2 * 36 layers * 8 kv_heads * 128 head_dim * 2 bytes / TP)
-               ~= 7281 * TP tokens/GiB
-```
-
-This estimate only controls synthetic source count. Override `TOKENS_PER_GB_KVCACHE` if your measured LMCache bytes/token differs.
-
-## Supplementary Gemma Run
-
-```bash
-ENGINES="vllm" \
-CUDA_VISIBLE_DEVICES=0 \
-GPU_MEMORY_UTILIZATION=0.85 \
-./run_gemma4_e4b_it_matrix.sh
-```
-
-Gemma uses the same matrix grid as Qwen (`session=4 8 16`, `round_robin zipf`, L1 `8 16 20 24 32` on synthetic stages) but keeps Gemma-specific serving defaults: vLLM-only, BF16 weights/KV, `TRUST_REMOTE_CODE=1`, lower request concurrency, and a hybrid-attention `tokens_per_GB_KVCACHE` estimate from `google/gemma-4-E4B-it` (`42` layers with `18` KV-shared layers, `2` sliding KV heads, global `K=V` at `head_dim=512`). Treat it as robustness evidence rather than the primary dense-decoder result.
-
-## Smaller Sweeps
-
-These stage-specific wrappers are convenience entrypoints. The primary Qwen
-matrix defaults to vLLM only; pass `ENGINES="vllm sglang"` explicitly here only
-when you want to include SGLang.
-
-```bash
-ENGINES="vllm sglang" L1_SIZE_GB_LIST="8 16 32" ./run_synthetic.sh
-ENGINES="vllm sglang" ./run_scbench.sh
-SAMPLE_LIMIT=8 ./run_longbench_v2.sh
-MRC_SESSION_COUNTS="4 8 16" MRC_SCHEDULE_POLICY=round_robin ./run_sharegpt.sh
-```
-
-## Direct Entrypoint Example
-
-```bash
-/opt/venvs/vllm/bin/python benchmark_vllm_lmcache_bftc.py \
-  --model-name Qwen/Qwen3-4B-Instruct-2507 \
-  --workload long-doc-qa \
-  --data-source synthetic \
-  --sample-limit 8 \
-  --iters 3 \
-  --token-pairs "(32768,256)" \
-  --lmcache-l1-size-gb 8 \
-  --scenarios baseline bftc
-```
-
-Use `/opt/venvs/sglang/bin/python benchmark_sglang_lmcache_bftc.py`
-for SGLang with the same common arguments. The runner starts the LMCache MP
-server for SGLang as well and passes `--lmcache-config-file` to the SGLang
-server.
-
-## Results
-
-Direct Python entrypoints write to:
-
-```text
-<workspace>/BM_results/LMCache_e2e/direct/<org>/<model>/<engine>/<run_id>/
-```
-
-Matrix scripts create one root per invocation:
-
-```text
-<workspace>/BM_results/LMCache_e2e/matrices/<matrix_name>/<run_id>/
-  <stage_label>/
-  logs/
-    <stage_label>.log
-    failures.txt
-```
-
-Within each stage directory, aggregate CSV/JSON files stay at the stage root;
-token-pair/scenario process logs are nested below that stage:
-
-```text
-<stage_label>/<token_pair>/<scenario>/logs/{lmcache,<engine>}.log
-```
-
-The matrix `failures.txt` is created at startup and remains empty when all cells
-succeed. Set `BM_RESULTS_ROOT` to move the complete matrix tree, or set
-`OUTPUT_ROOT` and optional `LOG_ROOT` for one matrix invocation. Direct Python
-entrypoints can use `--output-dir`.
-
-## Key Metrics
-
-Most useful CSV columns:
-
-- Latency and throughput: `mean_ttft_ms`, `p50_latency_ms`, `p95_latency_ms`, `request_throughput_rps`, `input_throughput_tokens_s`, `output_throughput_tokens_s`.
-- Measurement scope and commit cost: `phase`, `storage_mode`,
-  `storage_metric_scope`, `storage_settle_ms`, `storage_settle_poll_count`,
-  `committed_request_count`, `committed_wall_ms`, and
-  `committed_request_throughput_rps`.
-- Capacity and cache state: `lmcache_l1_used_bytes`, `lmcache_l1_total_bytes`, `lmcache_l1_object_count`, `lmcache_l1_temporary_count`.
-- Asynchronous pressure high-watermarks:
-  `lmcache_store_pending_keys_high_watermark`,
-  `lmcache_store_inflight_tasks_high_watermark`,
-  `lmcache_prefetch_pending_queue_high_watermark`, and
-  `lmcache_prefetch_inflight_requests_high_watermark`.
-- L1 capacity decisions per committed window:
-  `lmcache_l1_eviction_trigger_count_delta`,
-  `lmcache_l1_eviction_evicted_keys_delta`,
-  `lmcache_l1_eviction_failed_keys_delta`,
-  `lmcache_l1_store_oom_rejection_event_count_delta`, and
-  `lmcache_l1_store_oom_rejected_keys_delta`.
-- Prefix hit metrics, when exposed by LMCache `/status`: `lmcache_prefetch_l1_hit_keys_delta`, `lmcache_prefetch_l1_hit_rate_delta`, `lmcache_prefetch_overall_hit_rate_delta`.
-- BFTC metrics: `lmcache_bftc_store_compression_ratio`, `lmcache_bftc_retrieve_compressed_compression_ratio`, `lmcache_bftc_store_total_ms_delta`, `lmcache_bftc_retrieve_compressed_total_ms_delta`.
-
-Prefix-hit counts use LMCache semantics: matching stops at the first missing chunk.
-
-## Important Knobs
-
-- `ENGINES`: `vllm`, `sglang`, or both.
-- `SCENARIOS`: `baseline`, `bftc`, or both.
-- `L1_SIZE_GB_LIST` / stage-specific `*_L1_SIZE_GB_LIST`: LMCache L1 capacity sweep.
-- `DEFAULT_TOKEN_PAIRS`: prompt/output budget, default `(32768,256)`.
-- `RETAIN_PREFETCHED_SWEEP`: BFTC prefetch retention off/on.
-- `CONTINUE_ON_ERROR`: keep running matrix after a failed sub-run, default `1`.
-- `DRY_RUN`: print commands without running them.
-- `BM_RESULTS_ROOT`: matrix result/log root, default `<workspace>/BM_results`.
-- `OUTPUT_ROOT`: explicit result root for one matrix invocation; `LOG_ROOT` optionally relocates its shell logs.
-
-## Troubleshooting
-
-### SGLang fails before serving starts
-
-This is usually an environment or LMCache MP connectivity issue, not a timed
-benchmark failure. First check that the released SGLang wheel imports and that
-`sglang.launch_server` exposes `--enable-lmcache` and `--lmcache-config-file`:
-
-```bash
-bftc-sglang python -c "import sglang; print('sglang ok')"
-bftc-sglang python -m sglang.launch_server --help |
-  grep -E 'enable-lmcache|lmcache-config-file'
-```
-
-If you need to continue the matrix while fixing SGLang:
-
-```bash
-ENGINES=vllm STAGES="scbench longbenchv2" ./run_qwen3_4b_2507_matrix.sh
-```
-
-## Correctness Rules
-
-- Shared content must precede per-query content so prefix reuse is meaningful.
-- Baseline and bftc use the same prompt order, seed, token pair, L1 size, and concurrency.
-- No hidden downloads happen during timed runs.
-- vLLM and SGLang both use LMCache MP `/status` metrics in this rebase.
+The old model-named matrices and environment-variable sweeps were removed.
+Small workload shell scripts now forward to the same scheduler; pass CLI options
+rather than obsolete STAGES/ENGINES/RETAIN_PREFETCHED_SWEEP variables.

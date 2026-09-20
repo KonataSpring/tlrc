@@ -17,7 +17,15 @@
 
 namespace bftc {
 
-inline constexpr int kCompressionPackageVersion = 5;
+inline constexpr int kCompressionPackageVersion = 6;
+
+enum class CompressionMode {
+  NONE = 0,   // Preserve original storage bytes; no split or codec.
+  EXP = 1,    // Split; compress EXP, keep SM raw (default).
+  SM = 2,     // Split; keep EXP raw, compress SM.
+  BOTH = 3,   // Split; compress EXP and SM independently.
+  DIRECT = 4  // Compress original storage bytes without split/merge.
+};
 
 enum class ExecutionMode {
   SEQUENTIAL = 0,
@@ -138,12 +146,16 @@ struct TensorPartDescriptor {
 
   StoredPartKind exp_storage_kind = StoredPartKind::COMPRESSED;
   BatchedCodecBackend exp_codec_backend = BatchedCodecBackend::LOW_LEVEL;
+  DataType exp_codec_data_type = DataType::CHAR;
+  bool direct_byte_fallback = false;
   std::size_t exp_logical_bytes = 0;
   std::size_t exp_stored_bytes = 0;
   std::size_t exp_payload_offset = 0;
   std::vector<std::uint32_t> exp_low_level_subchunk_compressed_sizes;
 
   StoredPartKind sm_storage_kind = StoredPartKind::RAW;
+  BatchedCodecBackend sm_codec_backend = BatchedCodecBackend::LOW_LEVEL;
+  std::vector<std::uint32_t> sm_low_level_subchunk_compressed_sizes;
   std::size_t sm_logical_bytes = 0;
   std::size_t sm_stored_bytes = 0;
   std::size_t sm_payload_offset = 0;
@@ -151,6 +163,7 @@ struct TensorPartDescriptor {
 
 struct CompressionPackageMeta {
   int version = kCompressionPackageVersion;
+  CompressionMode compression_mode = CompressionMode::EXP;
 
   CodecOptions codec_opts{};
 
@@ -421,6 +434,10 @@ struct BatchPlannerReport {
 };
 
 struct LibraryRunReport {
+  CompressionMode compression_mode = CompressionMode::EXP;
+  // Per original tensor, in report.per_tensor order; DIRECT may mix dtypes.
+  std::vector<DataType> codec_data_types;
+  std::vector<bool> direct_byte_fallbacks;
   RunMetrics summary{};
   std::vector<TensorTaskMetrics> per_tensor;
   BatchPlannerReport batch_planner{};
@@ -430,6 +447,7 @@ struct LibraryRunReport {
 
 struct CompressTensorViewsRequest {
   std::vector<TensorInputView> tensors;
+  CompressionMode compression_mode = CompressionMode::EXP;
   // Input tensor view locations are auto-detected from each view ptr. The
   // library stages HOST inputs to DEVICE when required by the execution path.
   MemoryLocation output_location = MemoryLocation::DEVICE;

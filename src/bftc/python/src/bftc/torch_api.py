@@ -125,7 +125,12 @@ def inspect_compression_package_container(
 
 
 def compression_package_container_declared_size(container: Any) -> int:
-    """Read and validate a BFTCPK01 header without decoding its metadata."""
+    """Validate a complete BFTCPK01 backing buffer without decoding metadata.
+
+    Extra buffer capacity is allowed, but a header/metadata prefix alone is not
+    sufficient. For an existing package, its canonical serialized size is the
+    prefix length plus meta.exp_payload_bytes plus meta.sm_payload_bytes.
+    """
     return int(_C._compression_package_container_declared_size(container))
 
 
@@ -182,7 +187,15 @@ def tensors_split_compress(
     scheduler: Any | None = None,
     output_location: str = "cuda",
     generate_report: bool = False,
+    compression_mode: str | Any = "exp",
 ) -> CompressionResult:
+    if not isinstance(compression_mode, _C.CompressionMode):
+        if not isinstance(compression_mode, str):
+            raise TypeError("compression_mode must be a string or bftc.CompressionMode")
+        name = str(compression_mode).strip().upper()
+        if name not in {"NONE", "EXP", "SM", "BOTH", "DIRECT"}:
+            raise ValueError("compression_mode must be none/exp/sm/both/direct")
+        compression_mode = getattr(_C.CompressionMode, name)
     package, report = _C._tensors_split_compress(
         entries,
         _ensure_layer_names(layer_names),
@@ -190,6 +203,7 @@ def tensors_split_compress(
         _ensure_scheduler_options(scheduler),
         _normalize_output_location(output_location),
         bool(generate_report),
+        compression_mode,
     )
     return CompressionResult(package=package, report=report)
 

@@ -29,6 +29,7 @@ inline std::size_t data_type_size(DataType t) {
   switch (t) {
     case DataType::CHAR:
     case DataType::UCHAR:
+    case DataType::FLOAT8_E4M3:
       return 1;
     case DataType::SHORT:
     case DataType::USHORT:

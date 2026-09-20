@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "models": [
+    {"id": "Qwen/Qwen3.5-4B", "sensitivity": true},
+    {"id": "Qwen/Qwen3.5-9B", "sensitivity": false},
+    {"id": "google/gemma-4-E4B-it", "sensitivity": true},
+    {"id": "google/gemma-4-12B-it", "sensitivity": false}
+  ],
+  "micro": {
+    "iters": 5,
+    "warmup": 1,
+    "sample_limit": 3,
+    "context_tokens": 16384,
+    "chunk_tokens": 256,
+    "contexts": [4096, 16384, 32768],
+    "logical_chunks": [128, 256],
+    "tiers": ["gpu", "cpu", "ssd"],
+    "representations": ["raw", "bftc"],
+    "compression_mode": "exp",
+    "algorithm": "ans",
+    "codec_chunk_size": 65536,
+    "workspace_reuse": 1,
+    "verify": 1,
+    "generate_report": 0
+  },
+  "e2e": {
+    "engine": "vllm",
+    "run_repeats": 3,
+    "passes": 3,
+    "sample_limit": 8,
+    "queries_per_document": 2,
+    "max_queries_per_document": 4,
+    "mrc_rounds": 3,
+    "context_tokens": 16384,
+    "output_tokens": 256,
+    "concurrency": 4,
+    "contexts": [4096, 16384, 32768],
+    "concurrencies": [1, 2, 4],
+    "l1_size_gib": 16,
+    "gpu_kv_cache_gib": 8,
+    "capacity_gib": [],
+    "prefix_fractions": [0.0, 0.5, 0.9],
+    "schedules": ["round_robin", "session_burst", "zipf"]
+  },
+  "seed": 42,
+  "cooldown_seconds": 10
+}

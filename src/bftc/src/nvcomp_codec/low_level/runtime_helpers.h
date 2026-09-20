@@ -61,6 +61,7 @@ inline void validate_low_level_subchunk_inputs(
           " exceeds per-chunk limit of " + std::to_string(max_chunk) + " bytes");
     }
     switch (opts.algorithm) {
+      case CodecAlgorithm::ANS:
       case CodecAlgorithm::BITCOMP:
       case CodecAlgorithm::CASCADED:
       case CodecAlgorithm::LZ4:

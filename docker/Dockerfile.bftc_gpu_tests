@@ -1,0 +1,18 @@
+# syntax=docker/dockerfile:1.27
+# Optional validation layer over a built deployment image. Requires a
+# GPU/CDI-enabled BuildKit builder; does not change the ordinary build path.
+ARG TEST_IMAGE=bftc_e2e:local
+FROM ${TEST_IMAGE}
+
+RUN --network=none --device=nvidia.com/gpu=all,required \
+    mkdir -p /opt/bftc/test-results \
+    && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "${VLLM_PYTHON}" -m pytest \
+        -q -x -ra --strict-markers --require-cuda \
+        -c /opt/bftc/bftc/python/pyproject.toml \
+        --junitxml=/opt/bftc/test-results/cuda-vllm.xml \
+        /opt/bftc/bftc/python/tests \
+    && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "${SGLANG_PYTHON}" -m pytest \
+        -q -x -ra --strict-markers --require-cuda \
+        -c /opt/bftc/bftc/python/pyproject.toml \
+        --junitxml=/opt/bftc/test-results/cuda-sglang.xml \
+        /opt/bftc/bftc/python/tests

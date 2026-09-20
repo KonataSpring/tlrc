@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import random
@@ -12,8 +13,6 @@ import signal
 import statistics
 import subprocess
 import sys
-import tempfile
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -28,6 +27,8 @@ SCRIPT_PATH = Path(__file__).resolve()
 SCRIPT_DIR = SCRIPT_PATH.parent
 BENCHMARKS_DIR = SCRIPT_DIR.parent
 PROJECT_ROOT = BENCHMARKS_DIR.parent
+sys.path.insert(0, str(BENCHMARKS_DIR))
+from experiment_utils import runtime_info
 
 DEFAULT_MODEL_DIR = PROJECT_ROOT / "model"
 DEFAULT_DATASET_ROOT = PROJECT_ROOT / "dataset"
@@ -54,7 +55,7 @@ DEFAULT_SHAREGPT_RELATIVE_PATH = (
     Path(DEFAULT_SHAREGPT_REPO) / DEFAULT_SHAREGPT_FILENAME
 )
 DEFAULT_DATASET_SPLIT = "train"
-DEFAULT_MODEL_NAME = "Qwen/Qwen3-4B-Instruct-2507"
+DEFAULT_MODEL_NAME = "Qwen/Qwen3.5-4B"
 DEFAULT_TOKEN_PAIR_SPECS = ("(32768,256)",)
 DEFAULT_LDQA_DOCUMENT_LENGTH = 10000
 DEFAULT_LDQA_QUESTION_TOKEN_RESERVE = 512
@@ -325,6 +326,14 @@ class RequestMetric:
     ttft_ms: float | None
     ok: int
     error: str
+    tpot_ms: float | None = None
+    visible_ttft_ms: float | None = None
+    engine_prompt_tokens: int | None = None
+    completion_tokens_source: str = "unavailable"
+    finish_reason: str | None = None
+    input_trace_sha256: str = ""
+    started_at_unix_ns: int | None = None
+    finished_at_unix_ns: int | None = None
 
 
 @dataclass
@@ -612,6 +621,17 @@ class IterationMetric:
     engine_rss_bytes: int | None
     lmcache_rss_bytes: int | None
     notes: str
+    p50_ttft_ms: float | None = None
+    p95_ttft_ms: float | None = None
+    p99_ttft_ms: float | None = None
+    p50_tpot_ms: float | None = None
+    p95_tpot_ms: float | None = None
+    p99_tpot_ms: float | None = None
+    p99_latency_ms: float | None = None
+    lookup_requested_tokens_delta: float | None = None
+    lookup_l1_hit_tokens_delta: float | None = None
+    lookup_l2_hit_tokens_delta: float | None = None
+    lookup_token_hit_rate: float | None = None
 
 
 class ManagedProcess:
@@ -758,9 +778,9 @@ def model_download_message(model_name: str, model_dir: Path) -> str:
     return (
         f"Model directory does not exist: {model_dir}\n"
         "Download it first from the workspace root, for example:\n"
-        f"  huggingface-cli download {model_name} --local-dir model/{model_name}\n"
+        f"  hf download {model_name} --local-dir model/{model_name}\n"
         "If Hugging Face is unreachable, use:\n"
-        f"  HF_ENDPOINT=https://hf-mirror.com huggingface-cli download {model_name} "
+        f"  HF_ENDPOINT=https://hf-mirror.com hf download {model_name} "
         f"--local-dir model/{model_name}"
     )
 
@@ -922,10 +942,10 @@ def dataset_download_message(dataset_repo: str, dataset_dir: Path) -> str:
     return (
         f"Dataset directory does not exist: {dataset_dir}\n"
         "Download it first from the workspace root, for example:\n"
-        f"  huggingface-cli download {dataset_repo} --repo-type dataset "
+        f"  hf download {dataset_repo} --repo-type dataset "
         f"--local-dir {local_dir}\n"
         "If Hugging Face is unreachable, use:\n"
-        f"  HF_ENDPOINT=https://hf-mirror.com huggingface-cli download {dataset_repo} "
+        f"  HF_ENDPOINT=https://hf-mirror.com hf download {dataset_repo} "
         f"--repo-type dataset --local-dir {local_dir}"
     )
 
@@ -1172,7 +1192,8 @@ def messages_to_text(messages: Sequence[dict[str, str]]) -> str:
 
 
 def count_messages_tokens(tokenizer: Any, messages: Sequence[dict[str, str]]) -> int:
-    return len(tokenizer.encode(messages_to_text(messages), add_special_tokens=False))
+    return len(tokenizer.apply_chat_template(list(messages), tokenize=True,
+                                            add_generation_prompt=True, enable_thinking=False))
 
 
 def synthetic_text_for_tokens(tokenizer: Any, target_tokens: int, seed_text: str) -> str:
@@ -1196,22 +1217,26 @@ def fit_messages_to_max_input(
     tokenizer: Any, messages: Sequence[dict[str, str]], max_input_tokens: int
 ) -> tuple[list[dict[str, str]], int]:
     fitted = [dict(message) for message in messages]
-    while len(fitted) > 1 and count_messages_tokens(tokenizer, fitted) > max_input_tokens:
-        remove_idx = 1 if fitted[0].get("role") == "system" else 0
-        del fitted[remove_idx]
-    token_count = count_messages_tokens(tokenizer, fitted)
-    if token_count <= max_input_tokens:
-        return fitted, token_count
-    if not fitted:
-        return fitted, 0
-    last = dict(fitted[-1])
-    content, _ = truncate_prompt(
-        tokenizer,
-        str(last.get("content", "")),
-        max(1, max_input_tokens),
-    )
-    last["content"] = content
-    fitted[-1] = last
+    while count_messages_tokens(tokenizer, fitted) > max_input_tokens:
+        first = 1 if fitted and fitted[0].get("role") == "system" else 0
+        if len(fitted) - first >= 3 and fitted[first]["role"] == "user" and fitted[first + 1]["role"] == "assistant":
+            del fitted[first:first + 2]
+            continue
+        encoded = [tokenizer.encode(message.get("content", ""), add_special_tokens=False) for message in fitted]
+        index = max(range(len(encoded)), key=lambda i: len(encoded[i]))
+        tokens = encoded[index]
+        if not tokens:
+            raise ValueError("Input budget is smaller than the model's empty chat template")
+        lo, hi, best = 0, len(tokens) - 1, ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = tokenizer.decode(tokens[:mid], skip_special_tokens=True)
+            fitted[index]["content"] = candidate
+            if count_messages_tokens(tokenizer, fitted) <= max_input_tokens:
+                best, lo = candidate, mid + 1
+            else:
+                hi = mid - 1
+        fitted[index]["content"] = best
     return fitted, count_messages_tokens(tokenizer, fitted)
 
 
@@ -1647,25 +1672,11 @@ def load_longbench_source_texts(args: argparse.Namespace) -> list[SourceText]:
     return texts
 
 
-def synthetic_source_count(args: argparse.Namespace, target_tokens: int) -> int:
-    count = int(args.sample_limit)
-    tokens_per_gb = getattr(args, "tokens_per_gb_kvcache", None)
-    if tokens_per_gb:
-        target_total_tokens = float(args.lmcache_l1_size_gb) * float(tokens_per_gb)
-        count = max(1, int((target_total_tokens + max(1, target_tokens) - 1) // max(1, target_tokens)))
-        print(
-            "[dataset] synthetic source count from LMCache L1 size: "
-            f"lmcache_l1_size_gb={args.lmcache_l1_size_gb}, tokens_per_gb={tokens_per_gb}, "
-            f"target_tokens_per_source={target_tokens}, count={count}"
-        )
-    return count
-
-
 def make_synthetic_source_texts(
     args: argparse.Namespace, tokenizer: Any, *, target_tokens: int
 ) -> list[SourceText]:
     texts: list[SourceText] = []
-    count = synthetic_source_count(args, target_tokens)
+    count = int(args.sample_limit)
     for idx in range(count):
         texts.append(
             SourceText(
@@ -2050,11 +2061,11 @@ def clear_lmcache_l1_after_engine_warmup(
     """Clear warmup objects after storage is idle, then verify an empty L1."""
     response = http_request_json(
         "POST",
-        f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/clear-cache",
+        f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/cache/clear",
         timeout_s=30.0,
     )
     if not isinstance(response, dict) or response.get("status") != "ok":
-        raise RuntimeError(f"LMCache clear-cache failed: {response!r}")
+        raise RuntimeError(f"LMCache /cache/clear failed: {response!r}")
     result = settle_lmcache_storage(args)
     metrics = extract_lmcache_status(result.status)
     if metrics["lmcache_l1_object_count"] != 0:
@@ -2222,85 +2233,83 @@ def wait_for_url(
     raise TimeoutError(f"Timed out waiting for {label} at {url}; last_error={last_error}")
 
 
-def stream_chat_completion(
-    *,
-    base_url: str,
-    model_name: str,
-    messages: Sequence[dict[str, str]],
-    max_tokens: int,
-    temperature: float,
-    timeout_s: float,
-) -> tuple[str, float | None]:
+@dataclass
+class Completion:
+    text: str
+    ttft_ms: float | None
+    visible_ttft_ms: float | None
+    output_tokens: int | None
+    prompt_tokens: int | None
+    tpot_ms: float | None
+    finish_reason: str | None
+
+
+def chat_completion(
+    *, base_url: str, model_name: str, messages: Sequence[dict[str, str]],
+    max_tokens: int, temperature: float, timeout_s: float, stream: bool, seed: int,
+) -> Completion:
     payload = {
-        "model": model_name,
-        "messages": list(messages),
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "stream": True,
+        "model": model_name, "messages": list(messages), "max_tokens": max_tokens,
+        "temperature": temperature, "stream": stream, "seed": seed,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    text_parts: list[str] = []
+    if not stream:
+        body = http_request_json("POST", base_url.rstrip("/") + "/v1/chat/completions",
+                                 payload, timeout_s=timeout_s)
+        choice = (body.get("choices") or [{}])[0]
+        usage = body.get("usage") or {}
+        return Completion(str((choice.get("message") or {}).get("content") or ""),
+                          None, None, usage.get("completion_tokens"), usage.get("prompt_tokens"),
+                          None, choice.get("finish_reason"))
+    payload["stream_options"] = {"include_usage": True}
+    request = urllib.request.Request(base_url.rstrip("/") + "/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"), method="POST", headers={"Content-Type": "application/json"})
+    parts = []
     start = time.perf_counter()
-    first_token_time: float | None = None
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
+    first = visible_first = last = None
+    usage = {}
+    finish_reason = None
+    completed = False
+    with urllib.request.urlopen(request, timeout=timeout_s) as response:
+        for raw_line in response:
+            line = raw_line.decode("utf-8").strip()
             if not line.startswith("data:"):
                 continue
             data = line[5:].strip()
-            if not data or data == "[DONE]":
-                if data == "[DONE]":
-                    break
+            if data == "[DONE]":
+                completed = True
+                break
+            if not data:
                 continue
-            try:
-                event = json.loads(data)
-            except json.JSONDecodeError:
-                continue
+            event = json.loads(data)
+            if event.get("error"):
+                raise RuntimeError(str(event["error"]))
+            if event.get("usage"):
+                usage = event["usage"]
             choices = event.get("choices") or []
             if not choices:
                 continue
-            delta = choices[0].get("delta") or {}
+            choice = choices[0]
+            finish_reason = choice.get("finish_reason") or finish_reason
+            delta = choice.get("delta") or {}
             content = delta.get("content")
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if content or reasoning:
+                now = time.perf_counter()
+                first = now if first is None else first
+                last = now
             if content:
-                if first_token_time is None:
-                    first_token_time = time.perf_counter()
-                text_parts.append(str(content))
-    ttft_ms = None if first_token_time is None else (first_token_time - start) * 1000.0
-    return "".join(text_parts), ttft_ms
-
-
-def non_stream_chat_completion(
-    *,
-    base_url: str,
-    model_name: str,
-    messages: Sequence[dict[str, str]],
-    max_tokens: int,
-    temperature: float,
-    timeout_s: float,
-) -> tuple[str, None]:
-    payload = {
-        "model": model_name,
-        "messages": list(messages),
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "stream": False,
-    }
-    body = http_request_json(
-        "POST",
-        base_url.rstrip("/") + "/v1/chat/completions",
-        payload,
-        timeout_s=timeout_s,
-    )
-    choices = body.get("choices") or []
-    if not choices:
-        return "", None
-    message = choices[0].get("message") or {}
-    return str(message.get("content") or ""), None
+                visible_first = now if visible_first is None else visible_first
+                parts.append(str(content))
+    if not completed:
+        raise RuntimeError("Incomplete SSE response: missing [DONE]")
+    tokens = usage.get("completion_tokens")
+    # Request-level mean only. SSE events can contain multiple tokens and are not ITL samples.
+    tpot = ((last - first) * 1000 / (tokens - 1)
+            if isinstance(tokens, int) and tokens > 1 and first is not None and last is not None else None)
+    return Completion("".join(parts), None if first is None else (first - start) * 1000,
+                      None if visible_first is None else (visible_first - start) * 1000,
+                      tokens, usage.get("prompt_tokens"), tpot, finish_reason)
 
 
 def run_one_request(
@@ -2320,28 +2329,15 @@ def run_one_request(
     stream: bool,
     tokenizer: Any,
 ) -> tuple[RequestMetric, str]:
+    started_ns = time.time_ns()
     t0 = time.perf_counter()
     try:
-        if stream:
-            output_text, ttft_ms = stream_chat_completion(
-                base_url=base_url,
-                model_name=model_name,
-                messages=prompt.messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                timeout_s=timeout_s,
-            )
-        else:
-            output_text, ttft_ms = non_stream_chat_completion(
-                base_url=base_url,
-                model_name=model_name,
-                messages=prompt.messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                timeout_s=timeout_s,
-            )
+        completion = chat_completion(base_url=base_url, model_name=model_name,
+            messages=prompt.messages, max_tokens=max_tokens, temperature=temperature,
+            timeout_s=timeout_s, stream=stream, seed=args.seed)
+        output_text, ttft_ms = completion.text, completion.ttft_ms
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        output_tokens = len(tokenizer.encode(output_text, add_special_tokens=False))
+        output_tokens = completion.output_tokens
         return RequestMetric(
             scenario=scenario,
             engine=engine,
@@ -2361,6 +2357,14 @@ def run_one_request(
             ttft_ms=ttft_ms,
             ok=1,
             error="",
+            tpot_ms=completion.tpot_ms,
+            visible_ttft_ms=completion.visible_ttft_ms,
+            engine_prompt_tokens=completion.prompt_tokens,
+            completion_tokens_source="engine_usage" if output_tokens is not None else "unavailable",
+            finish_reason=completion.finish_reason,
+            input_trace_sha256=hashlib.sha256(json.dumps(prompt.messages, sort_keys=True).encode()).hexdigest(),
+            started_at_unix_ns=started_ns,
+            finished_at_unix_ns=time.time_ns(),
         ), output_text
     except Exception as exc:
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -2383,6 +2387,8 @@ def run_one_request(
             ttft_ms=None,
             ok=0,
             error=repr(exc),
+            started_at_unix_ns=started_ns,
+            finished_at_unix_ns=time.time_ns(),
         ), ""
 
 
@@ -2399,14 +2405,57 @@ def percentile(values: Sequence[float], pct: float) -> float | None:
     return ordered[lo] * (1.0 - weight) + ordered[hi] * weight
 
 
+def read_lookup_counters(args: argparse.Namespace, *, fresh_server: bool = False) -> dict[str, float] | None:
+    if args.disable_lmcache_prometheus_observability:
+        return None
+    from prometheus_client.parser import text_string_to_metric_families
+    url = f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/metrics"
+    names = {"requested": "lmcache_mp_lookup_requested", "l1": "lmcache_mp_lookup_hit_l1",
+             "l2": "lmcache_mp_lookup_hit_l2", "dropped": "lmcache_mp_event_bus_dropped_events"}
+    previous = None
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            body = response.read().decode("utf-8")
+        result: dict[str, float] = {}
+        queue_depth = None
+        for family in text_string_to_metric_families(body):
+            for sample in family.samples:
+                if sample.name.startswith("lmcache_mp_event_bus_queue_depth"):
+                    queue_depth = sample.value
+                for key, prefix in names.items():
+                    if sample.name.startswith(prefix) and sample.name.endswith("_total"):
+                        result[key] = result.get(key, 0.0) + sample.value
+        if fresh_server and queue_depth == 0 and result.get("dropped") == 0:
+            # OTel publishes counters only after their first add. The caller has
+            # validated a newly started, empty server after sub-chunk warmup.
+            for key in ("requested", "l1", "l2"):
+                result.setdefault(key, 0.0)
+        if all(key in result for key in names) and queue_depth == 0 and result == previous:
+            return result
+        previous = result
+        time.sleep(0.05)
+    # Missing or still-draining counters are unavailable, never inferred to be zero.
+    return None
+
+
+def lookup_delta(current: Any, previous: Any) -> dict[str, float] | None:
+    now = (current or {}).get("benchmark_lookup_counters")
+    before = (previous or {}).get("benchmark_lookup_counters")
+    if not now or not before or now["dropped"] != before["dropped"]:
+        return None
+    delta = {key: now[key] - before[key] for key in ("requested", "l1", "l2")}
+    return delta if all(value >= 0 for value in delta.values()) else None
+
+
 def mean_optional(values: Iterable[float | None]) -> float | None:
     filtered = [value for value in values if value is not None]
     return None if not filtered else statistics.mean(filtered)
 
 
 def sum_optional_int(values: Iterable[int | None]) -> int | None:
-    filtered = [value for value in values if value is not None]
-    return None if not filtered else int(sum(filtered))
+    items = list(values)
+    return None if not items or any(value is None for value in items) else int(sum(items))
 
 
 def bytes_in_dir(path: Path | None) -> int | None:
@@ -2915,143 +2964,56 @@ def make_multi_round_user_message(
     )
 
 
-def run_multi_round_chat_batch(
-    *,
-    args: argparse.Namespace,
-    scenario: str,
-    engine: str,
-    phase: str,
-    iteration: int,
-    base_url: str,
-    tokenizer: Any,
-    source_texts: Sequence[SourceText],
-    max_tokens_override: int | None = None,
-) -> tuple[list[RequestMetric], float]:
-    """Run stateful chat sessions with controllable reuse distance.
-
-    This follows LMCache's multi-round-chat idea (stateful sessions) and
-    SGLang's online-serving benchmark discipline: requests
-    are sent to the running OpenAI-compatible endpoint, streaming TTFT is
-    measured, and no two requests from the same session are issued concurrently.
-    """
-    max_tokens = args.max_tokens if max_tokens_override is None else max_tokens_override
-    t0 = time.perf_counter()
+def build_mrc_batches(args: argparse.Namespace, tokenizer: Any, source_texts: Sequence[SourceText]) -> list[list[PromptRecord]]:
     session_count = args.mrc_session_count or args.sample_limit
-    sessions = [
-        make_multi_round_session_messages(args, tokenizer, session_idx, source_texts)
-        for session_idx in range(session_count)
-    ]
+    sessions = [make_multi_round_session_messages(args, tokenizer, index, source_texts) for index in range(session_count)]
     order = build_mrc_order(args, session_count)
-    all_results: list[RequestMetric] = []
-
-    idx = 0
-    while idx < len(order):
-        batch_pairs: list[tuple[int, int, int]] = []  # request_index, round_idx, session_idx
-        used_sessions: set[int] = set()
-        while idx < len(order) and len(batch_pairs) < max(1, args.request_concurrency):
-            round_idx, session_idx = order[idx]
-            idx += 1
-            if session_idx in used_sessions:
-                # Preserve per-session causality; handle this request in the next batch.
-                idx -= 1
+    batches = []
+    index = 0
+    while index < len(order):
+        batch, used = [], set()
+        while index < len(order) and len(batch) < args.request_concurrency:
+            round_index, session = order[index]
+            if session in used:
                 break
-            used_sessions.add(session_idx)
-            batch_pairs.append((idx - 1, round_idx, session_idx))
+            used.add(session)
+            source = source_texts[session % len(source_texts)]
+            user = make_multi_round_user_message(args, tokenizer, session, round_index, source_texts)
+            messages, tokens = fit_messages_to_max_input(tokenizer,
+                sessions[session] + [{"role": "user", "content": user}], args.max_input_tokens)
+            batch.append(PromptRecord(
+                prompt_id=f"mrc_session{session:04d}_round{round_index:03d}_req{index:05d}",
+                dataset_row_index=source.row_index,
+                dataset_config=f"multi-round-chat/{args.data_source}/{args.mrc_schedule_policy}",
+                dataset_split=args.data_source, prompt=messages_to_text(messages),
+                messages=messages, input_tokens=tokens))
+            references = [turn["content"] for turn in source.conversation if turn["role"] == "assistant"]
+            offset = args.mrc_prefill_turns + round_index
+            reference = references[offset % len(references)] if references else "Acknowledged. Continue with the next question."
+            sessions[session] += [{"role": "user", "content": user}, {"role": "assistant", "content": reference}]
+            index += 1
+        batches.append(batch)
+    return batches
 
-        records: list[tuple[int, int, str, PromptRecord]] = []
-        for request_index, round_idx, session_idx in batch_pairs:
-            user_message = make_multi_round_user_message(
-                args, tokenizer, session_idx, round_idx, source_texts
-            )
-            messages, input_tokens = fit_messages_to_max_input(
-                tokenizer,
-                sessions[session_idx] + [{"role": "user", "content": user_message}],
-                args.max_input_tokens,
-            )
-            prompt = messages_to_text(messages)
-            split_name = args.dataset_split if args.data_source in {"longbench", "scbench"} else args.data_source
-            records.append(
-                (
-                    session_idx,
-                    round_idx,
-                    user_message,
-                    PromptRecord(
-                        prompt_id=f"mrc_session{session_idx:04d}_round{round_idx:03d}_req{request_index:05d}",
-                        dataset_row_index=source_texts[session_idx % len(source_texts)].row_index,
-                        dataset_config=f"multi-round-chat/{args.data_source}/{args.mrc_schedule_policy}",
-                        dataset_split=split_name,
-                        prompt=prompt,
-                        messages=messages,
-                        input_tokens=input_tokens,
-                    ),
-                )
-            )
 
-        round_outputs: list[tuple[int, int, RequestMetric, str, str]] = []
-        if len(records) == 1:
-            session_idx, round_idx, user_message, record = records[0]
-            metric, output_text = run_one_request(
-                args=args,
-                scenario=scenario,
-                engine=engine,
-                phase=phase,
-                iteration=iteration,
-                request_index=len(all_results),
-                prompt=record,
-                base_url=base_url,
-                model_name=args.served_model_name,
-                max_tokens=max_tokens,
-                temperature=args.temperature,
-                timeout_s=args.request_timeout_s,
-                stream=args.stream,
-                tokenizer=tokenizer,
-            )
-            round_outputs.append((session_idx, round_idx, metric, output_text, user_message))
-        else:
-            with ThreadPoolExecutor(max_workers=len(records)) as pool:
-                futures = []
-                for session_idx, round_idx, user_message, record in records:
-                    futures.append(
-                        (
-                            session_idx,
-                            round_idx,
-                            user_message,
-                            pool.submit(
-                                run_one_request,
-                                args=args,
-                                scenario=scenario,
-                                engine=engine,
-                                phase=phase,
-                                iteration=iteration,
-                                request_index=len(all_results) + len(futures),
-                                prompt=record,
-                                base_url=base_url,
-                                model_name=args.served_model_name,
-                                max_tokens=max_tokens,
-                                temperature=args.temperature,
-                                timeout_s=args.request_timeout_s,
-                                stream=args.stream,
-                                tokenizer=tokenizer,
-                            ),
-                        )
-                    )
-                for session_idx, round_idx, user_message, future in futures:
-                    metric, output_text = future.result()
-                    round_outputs.append((session_idx, round_idx, metric, output_text, user_message))
-
-        round_outputs.sort(key=lambda item: item[2].request_index)
-        for session_idx, round_idx, metric, output_text, user_message in round_outputs:
-            del round_idx
-            all_results.append(metric)
-            sessions[session_idx].append({"role": "user", "content": user_message})
-            if metric.ok:
-                sessions[session_idx].append(
-                    {
-                        "role": "assistant",
-                        "content": output_text or "The assistant produced an empty benchmark response.",
-                    }
-                )
-    return all_results, (time.perf_counter() - t0) * 1000.0
+def run_multi_round_chat_batch(
+    *, args: argparse.Namespace, scenario: str, engine: str, phase: str, iteration: int,
+    base_url: str, tokenizer: Any, source_texts: Sequence[SourceText],
+    max_tokens_override: int | None = None,
+    prepared_batches: list[list[PromptRecord]] | None = None,
+) -> tuple[list[RequestMetric], float]:
+    batches = prepared_batches if prepared_batches is not None else build_mrc_batches(args, tokenizer, source_texts)
+    results = []
+    start = time.perf_counter()
+    for batch in batches:
+        metrics, _ = run_prompt_batch(args=args, scenario=scenario, engine=engine,
+            phase=phase, iteration=iteration, prompts=batch, base_url=base_url,
+            tokenizer=tokenizer, max_tokens_override=max_tokens_override)
+        offset = len(results)
+        for metric in metrics:
+            metric.request_index += offset
+        results.extend(metrics)
+    return results, (time.perf_counter() - start) * 1000
 
 
 def run_warmup_prompts(
@@ -3111,6 +3073,7 @@ def run_workload_batch(
     tokenizer: Any,
     source_texts: Sequence[SourceText],
     max_tokens_override: int | None = None,
+    prepared_mrc_batches: list[list[PromptRecord]] | None = None,
 ) -> tuple[list[RequestMetric], float]:
     if args.workload == "multi-round-chat":
         return run_multi_round_chat_batch(
@@ -3123,6 +3086,7 @@ def run_workload_batch(
             tokenizer=tokenizer,
             source_texts=source_texts,
             max_tokens_override=max_tokens_override,
+            prepared_batches=prepared_mrc_batches,
         )
     return run_prompt_batch(
         args=args,
@@ -3225,6 +3189,9 @@ def aggregate_iteration(
 ) -> IterationMetric:
     ok_metrics = [item for item in request_metrics if item.ok]
     latencies = [item.latency_ms for item in ok_metrics]
+    ttfts = [item.ttft_ms for item in ok_metrics if item.ttft_ms is not None]
+    tpots = [item.tpot_ms for item in ok_metrics if item.tpot_ms is not None]
+    token_delta = lookup_delta(lmcache_status, previous_lmcache_status)
     total_input = sum(item.input_tokens for item in request_metrics)
     total_output = sum_optional_int(item.output_tokens for item in ok_metrics)
     lmcache = extract_lmcache_status(lmcache_status)
@@ -3277,6 +3244,18 @@ def aggregate_iteration(
         mean_latency_ms=None if not latencies else statistics.mean(latencies),
         p50_latency_ms=percentile(latencies, 0.50),
         p95_latency_ms=percentile(latencies, 0.95),
+        p99_latency_ms=percentile(latencies, 0.99) if len(latencies) >= 1000 else None,
+        p50_ttft_ms=percentile(ttfts, 0.50),
+        p95_ttft_ms=percentile(ttfts, 0.95),
+        p99_ttft_ms=percentile(ttfts, 0.99) if len(ttfts) >= 1000 else None,
+        p50_tpot_ms=percentile(tpots, 0.50),
+        p95_tpot_ms=percentile(tpots, 0.95),
+        p99_tpot_ms=percentile(tpots, 0.99) if len(tpots) >= 1000 else None,
+        lookup_requested_tokens_delta=None if token_delta is None else token_delta["requested"],
+        lookup_l1_hit_tokens_delta=None if token_delta is None else token_delta["l1"],
+        lookup_l2_hit_tokens_delta=None if token_delta is None else token_delta["l2"],
+        lookup_token_hit_rate=(None if token_delta is None or token_delta["requested"] <= 0 else
+                               (token_delta["l1"] + token_delta["l2"]) / token_delta["requested"]),
         mean_ttft_ms=mean_optional(item.ttft_ms for item in ok_metrics),
         request_throughput_rps=None if elapsed_s <= 0 else len(ok_metrics) / elapsed_s,
         input_throughput_tokens_s=None if elapsed_s <= 0 else total_input / elapsed_s,
@@ -3904,7 +3883,7 @@ def bftc_mode_json(args: argparse.Namespace) -> str:
         "workspace_reuse": args.workspace_reuse,
         "generate_report": bool(args.bftc_generate_report),
         "store_batch_chunks": args.bftc_store_batch_chunks,
-        "retain_prefetched": args.bftc_retain_prefetched,
+        "retain_prefetched": args.prefetch_policy == "retain",
     }
     if args.batch_memory_fraction is not None:
         payload["batch_memory_fraction"] = args.batch_memory_fraction
@@ -3960,7 +3939,7 @@ def build_lmcache_mp_command(
         "--l2-store-policy",
         "default",
         "--l2-prefetch-policy",
-        "default",
+        args.prefetch_policy,
         "--l2-prefetch-max-in-flight",
         "8",
         "--l2-adapter",
@@ -3970,12 +3949,15 @@ def build_lmcache_mp_command(
         cmd.extend(["--bftc-mode", bftc_mode_json(args)])
     if args.disable_lmcache_prometheus_observability:
         cmd.append("--disable-observability")
+    else:
+        cmd.append("--disable-logging")
     return cmd
 
 
 def build_vllm_command(args: argparse.Namespace, model_dir: Path) -> list[str]:
     kv_transfer_config = {
         "kv_connector": "LMCacheMPConnector",
+        "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
         "kv_role": "kv_both",
         "kv_load_failure_policy": "recompute",
         "kv_connector_extra_config": {
@@ -3985,7 +3967,9 @@ def build_vllm_command(args: argparse.Namespace, model_dir: Path) -> list[str]:
         },
     }
     cmd = [
-        "vllm",
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.cli.main",
         "serve",
         str(model_dir),
         "--served-model-name",
@@ -3995,6 +3979,7 @@ def build_vllm_command(args: argparse.Namespace, model_dir: Path) -> list[str]:
         "--port",
         str(args.port),
         "--no-enable-prefix-caching",
+        "--language-model-only",
         "--kv-transfer-config",
         json.dumps(kv_transfer_config, separators=(",", ":")),
     ]
@@ -4004,6 +3989,8 @@ def build_vllm_command(args: argparse.Namespace, model_dir: Path) -> list[str]:
         cmd.extend(["--max-model-len", str(args.max_model_len)])
     if args.gpu_memory_utilization is not None:
         cmd.extend(["--gpu-memory-utilization", str(args.gpu_memory_utilization)])
+    if args.kv_cache_memory_bytes is not None:
+        cmd.extend(["--kv-cache-memory-bytes", str(args.kv_cache_memory_bytes)])
     if args.tensor_parallel_size is not None:
         cmd.extend(["--tensor-parallel-size", str(args.tensor_parallel_size)])
     cmd.extend(args.server_extra_args)
@@ -4017,11 +4004,6 @@ def write_sglang_lmcache_config(
     lines = [
         f"mp_host: {args.lmcache_connect_host}",
         f"mp_port: {args.lmcache_mp_port}",
-        f"chunk_size: {args.lmcache_chunk_size}",
-        "local_cpu: true",
-        "use_layerwise: true",
-        f"max_local_cpu_size: {args.lmcache_l1_size_gb}",
-        "remote_serde: naive",
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -4176,8 +4158,10 @@ def run_engine_scenario(
         )
         validate_cold_storage_baseline(warmup_cleanup.status)
         previous_lmcache_status = warmup_cleanup.status
+        previous_lmcache_status["benchmark_lookup_counters"] = read_lookup_counters(args, fresh_server=True)
         continuous_started_at: float | None = None
         continuous_ok_request_count = 0
+        mrc_batches = build_mrc_batches(args, tokenizer, source_texts) if args.workload == "multi-round-chat" else None
 
         def append_measured_pass(
             *,
@@ -4199,6 +4183,7 @@ def run_engine_scenario(
                 base_url=f"http://{args.host}:{args.port}",
                 tokenizer=tokenizer,
                 source_texts=source_texts,
+                prepared_mrc_batches=mrc_batches,
             )
             ok_request_count = sum(item.ok for item in req_metrics)
             settle_result = settle_lmcache_storage(args) if settle_after else None
@@ -4226,6 +4211,7 @@ def run_engine_scenario(
                     ) * 1000.0
                     storage_metric_scope = "continuous_final"
             if status is not None:
+                status["benchmark_lookup_counters"] = read_lookup_counters(args)
                 validate_lmcache_metrics_available(
                     engine=engine,
                     scenario=scenario,
@@ -4234,6 +4220,9 @@ def run_engine_scenario(
                     status=status,
                 )
             all_req.extend(req_metrics)
+            with (output_dir / "requests.jsonl").open("a", encoding="utf-8") as handle:
+                for metric in req_metrics:
+                    handle.write(json.dumps(asdict(metric), ensure_ascii=False) + "\n")
             all_iter.append(
                 aggregate_iteration(
                     scenario=scenario,
@@ -4267,6 +4256,19 @@ def run_engine_scenario(
                 )
             )
             if status is not None:
+                with (output_dir / "telemetry.jsonl").open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"scenario": scenario, "phase": phase, "iteration": iteration,
+                                             "recorded_at_unix_ns": time.time_ns(),
+                                             "status": status}, ensure_ascii=False) + "\n")
+                if phase == "reuse" and args.cache_state in ("l1", "l2"):
+                    delta = lookup_delta(status, previous_lmcache_status)
+                    other = "l2" if args.cache_state == "l1" else "l1"
+                    if delta is None or delta[args.cache_state] <= 0 or delta[other] != 0:
+                        raise RuntimeError(f"Invalid controlled {args.cache_state} probe: token counters={delta}")
+                if args.cache_state == "cold":
+                    delta = lookup_delta(status, previous_lmcache_status)
+                    if delta is None or delta["l1"] + delta["l2"] != 0:
+                        raise RuntimeError(f"Invalid controlled cold probe: token counters={delta}")
                 previous_lmcache_status = status
 
         if args.workload == "long-doc-qa":
@@ -4276,6 +4278,10 @@ def run_engine_scenario(
                 )
             for iteration in range(1, args.iters + 1):
                 is_fill = iteration == 1
+                if not is_fill and args.cache_state == "l2":
+                    # Drain is complete after fill. Clear L1 only; preserve the committed FS tier.
+                    previous_lmcache_status = clear_lmcache_l1_after_engine_warmup(args).status
+                    previous_lmcache_status["benchmark_lookup_counters"] = read_lookup_counters(args)
                 append_measured_pass(
                     phase="fill" if is_fill else "reuse",
                     storage_mode="quiescent",
@@ -4386,7 +4392,6 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--sample-limit", type=positive_int, default=8)
-    parser.add_argument("--tokens-per-gb-kvcache", type=positive_float, default=None, help="Model-specific tokens per GiB of KV cache. For synthetic data, this makes the generated working set match --lmcache-l1-size-gb.")
     parser.add_argument("--row-offset", type=nonnegative_int, default=0, **hidden)
     parser.add_argument("--seed", type=int, default=42, **hidden)
     parser.add_argument("--disable-dataset-shuffle", action="store_true", **hidden)
@@ -4417,6 +4422,13 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--request-concurrency", type=positive_int, default=1)
+    parser.add_argument("--kv-cache-memory-bytes", type=positive_int, default=None,
+                        help="Explicit vLLM GPU KV cache budget, held fixed across paired scenarios")
+    parser.add_argument("--prefetch-policy", choices=("default", "retain"), default="default",
+                        help="Native LMCache L2 policy, identical for raw and BFTC scenarios")
+    parser.add_argument("--cache-state", choices=("natural", "cold", "l1", "l2"), default="natural")
+    parser.add_argument("--synthetic-prefix-fraction", type=float, default=None,
+                        help="Target prefilled prefix fraction; actual token-prefix overlap is recorded, not assumed hit rate")
     parser.add_argument("--request-timeout-s", type=positive_float, default=900.0, **hidden)
     parser.add_argument("--no-stream", dest="stream", action="store_false", default=True, **hidden)
     parser.add_argument("--trust-remote-code", action="store_true", **hidden)
@@ -4485,13 +4497,6 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "applying --sample-limit. Balances task mix across scbench_* configs."
         ),
     )
-    parser.add_argument(
-        "--scbench-mode",
-        choices=["auto", "multi-turn", "multi-request", "single-turn"],
-        default="auto",
-        help="Legacy no-op filter: HF SCBench rows do not expose mode metadata.",
-    )
-    parser.add_argument("--scbench-task-filter", type=str, nargs="*", default=None, **hidden)
 
     parser.add_argument("--mrc-session-count", type=positive_int, default=None)
     parser.add_argument("--mrc-rounds", type=positive_int, default=3)
@@ -4522,7 +4527,7 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--disable-lmcache-prometheus-observability",
         dest="disable_lmcache_prometheus_observability",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         **hidden,
     )
     parser.add_argument("--keep-lmcache-l2-fs", action="store_true", **hidden)
@@ -4562,17 +4567,6 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "overhead and should not be used for final latency numbers."
         ),
     )
-    parser.add_argument(
-        "--bftc-retain-prefetched",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help=(
-            "Only affects the vLLM/LMCache MP bftc scenario. When "
-            "enabled, L2-prefetched compressed blobs stay in L1 after retrieve; "
-            "when disabled, LMCache's default temporary-prefetch behavior is "
-            "preserved. SGLang's layerwise path ignores this option."
-        ),
-    )
 
     parser.add_argument("--sglang-page-size", type=positive_int, default=32, **hidden)
     parser.add_argument("--enforce-eager", action="store_true", **hidden)
@@ -4580,6 +4574,15 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
+    if args.synthetic_prefix_fraction is not None:
+        if not 0 <= args.synthetic_prefix_fraction <= 1:
+            raise ValueError("synthetic-prefix-fraction must be in [0, 1]")
+        if args.data_source != "synthetic" or args.workload != "long-doc-qa" or args.iters != 2:
+            raise ValueError("Controlled prefix experiments require synthetic long-doc-qa and exactly two passes")
+    if args.cache_state != "natural":
+        expected = 1 if args.cache_state == "cold" else 2
+        if args.workload != "long-doc-qa" or args.iters != expected:
+            raise ValueError(f"Controlled {args.cache_state} requires long-doc-qa and iters={expected}")
     args.model_dir = resolve_workspace_path(args.model_dir)
     args.dataset_root = resolve_workspace_path(args.dataset_root)
     args.dataset_repo_explicit = args.dataset_repo is not None
@@ -4602,6 +4605,8 @@ def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
 
 def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequence[Scenario]) -> int:
     args = normalize_args(args)
+    if engine != "vllm" and args.cache_state != "natural":
+        raise ValueError("Controlled cache-tier probes currently require vLLM with local prefix caching disabled")
     model_dir = resolve_model_dir(args.model_dir, args.model_name)
     output_dir = (
         resolve_workspace_path(args.output_dir)
@@ -4609,6 +4614,8 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
         else default_output_dir(args.model_name, args.run_id, engine)
     )
     output_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("requests.jsonl", "telemetry.jsonl"):
+        (output_dir / name).write_text("", encoding="utf-8")
 
     tokenizer = load_tokenizer_for_counting(model_dir, args.trust_remote_code)
 
@@ -4627,6 +4634,32 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
             if runtime_args.workload == "long-doc-qa"
             else []
         )
+        for prompt in prompts + fill_prompts:
+            prompt.messages, prompt.input_tokens = fit_messages_to_max_input(
+                tokenizer, prompt.messages, runtime_args.max_input_tokens)
+            prompt.prompt = prompt.messages[0]["content"] if len(prompt.messages) == 1 else messages_to_text(prompt.messages)
+        prefix_overlap = []
+        if runtime_args.synthetic_prefix_fraction is not None:
+            fill_prompts = []
+            for index, probe in enumerate(prompts):
+                tokens = tokenizer.encode(probe.prompt, add_special_tokens=False)
+                keep = int(len(tokens) * runtime_args.synthetic_prefix_fraction)
+                text = tokenizer.decode(tokens[:keep]) if keep else f"Unrelated prime document {index}."
+                prime = make_single_user_prompt_record(prompt_id=f"prefix_prime_{index}", dataset_row_index=index,
+                    dataset_config="synthetic_prefix", dataset_split="synthetic", prompt=text, input_tokens=keep)
+                fill_prompts.append(prime)
+                prime_ids = tokenizer.apply_chat_template(prime.messages, tokenize=True, add_generation_prompt=True,
+                                                         enable_thinking=False)
+                probe_ids = tokenizer.apply_chat_template(probe.messages, tokenize=True, add_generation_prompt=True,
+                                                         enable_thinking=False)
+                shared = 0
+                for left, right in zip(prime_ids, probe_ids):
+                    if left != right:
+                        break
+                    shared += 1
+                prefix_overlap.append({"prompt_id": probe.prompt_id, "offered_fraction": runtime_args.synthetic_prefix_fraction,
+                    "input_tokens": len(probe_ids), "shared_prefix_tokens": shared,
+                    "chunk_aligned_shared_tokens": shared // args.lmcache_chunk_size * args.lmcache_chunk_size})
         prompt_sets.append(
             {
                 "workload": runtime_args.workload,
@@ -4648,6 +4681,7 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
                     prompt_record_for_manifest(prompt) for prompt in fill_prompts
                 ],
                 "prompts": [prompt_record_for_manifest(prompt) for prompt in prompts],
+                "controlled_prefix_overlap": prefix_overlap,
             }
         )
         for scenario in scenarios:
@@ -4671,9 +4705,11 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
     requests_csv = output_dir / f"{engine}_lmcache_bftc_requests.csv"
     manifest_path = output_dir / f"{engine}_lmcache_bftc_manifest.json"
     write_csv(runs_csv, [asdict(row) for row in all_iterations])
+    write_csv(output_dir / "runs.csv", [asdict(row) for row in all_iterations])
     write_csv(requests_csv, [asdict(row) for row in all_requests])
     manifest = {
         "script": SCRIPT_PATH.name,
+        "runtime": runtime_info(),
         "engine": engine,
         "model_name": args.model_name,
         "model_dir": path_for_record(model_dir),
@@ -4699,4 +4735,12 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
     print(f"Wrote {runs_csv}")
     print(f"Wrote {requests_csv}")
     print(f"Wrote {manifest_path}")
-    return 0
+    missing_usage = sum(row.ok and row.output_tokens is None for row in all_requests)
+    missing_lookup = sum(row.storage_mode == "quiescent" and row.lookup_requested_tokens_delta is None
+                         or row.storage_metric_scope == "continuous_final" and row.lookup_requested_tokens_delta is None
+                         for row in all_iterations) if not args.disable_lmcache_prometheus_observability else 0
+    if missing_usage:
+        print(f"Incomplete token accounting: {missing_usage} successful responses omitted completion usage", file=sys.stderr)
+    if missing_lookup:
+        print(f"Incomplete lookup accounting: {missing_lookup} committed windows lack reliable token counters", file=sys.stderr)
+    return 1 if missing_usage or missing_lookup or any(not row.ok for row in all_requests) else 0

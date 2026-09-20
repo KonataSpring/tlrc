@@ -52,6 +52,7 @@ std::shared_ptr<nvcomp::nvcompManagerBase> make_high_level_manager_for_batched_c
       nvcompBatchedANSDecompressOpts_t d = nvcompBatchedANSDecompressDefaultOpts;
       c.type = to_nvcomp_ans_type(opts.codec_opts.ans_scheme);
       c.data_type = to_nvcomp_type(opts.codec_opts.data_type);
+      d.data_type = to_nvcomp_type(opts.codec_opts.data_type);
       d.backend = to_nvcomp_decompress_backend(opts.codec_opts.decompress_backend);
       return std::make_shared<nvcomp::ANSManager>(chunk_size, c, d, stream, checksum, bitstream);
     }

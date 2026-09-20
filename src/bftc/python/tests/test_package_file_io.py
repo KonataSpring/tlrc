@@ -9,10 +9,10 @@ import bftc
 from test_utils import assert_selected_equal, layer_names_for, make_codec, make_sample_tensors
 
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.cuda, pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason="bftc package I/O tests require a CUDA-capable runtime",
-)
+)]
 
 
 def _make_cuda_package() -> tuple[object, dict[str, torch.Tensor]]:

@@ -7,10 +7,10 @@ import bftc
 from test_utils import assert_selected_equal, layer_names_for, make_codec, make_sample_tensors
 
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.cuda, pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason="bftc backend scheduler matrix tests require a CUDA-capable runtime",
-)
+)]
 
 
 @pytest.mark.parametrize(

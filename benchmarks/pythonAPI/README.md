@@ -1,312 +1,247 @@
-# BFTC PythonAPI Benchmarks
+# BFTC Python API Experiments
 
-This folder contains benchmarks that call the public `bftc` Python API directly. Run commands from this directory:
+The public BFTC API is measured directly. All relative input/output paths start
+at the workspace, not the current shell directory. Use the Docker vLLM Python
+environment or another environment with BFTC, PyTorch, Transformers, datasets,
+safetensors and a supported GPU.
 
-```bash
-cd <workspace>/benchmarks/pythonAPI
-```
+## Experiment Groups
 
-Relative paths passed on the command line are resolved from `<workspace>/`. Models are expected under `<workspace>/model`.
+| Group | Scope | Default measured cases |
+| --- | --- | ---: |
+| dtype | Five floating-point types x five representations; no model/inference | 25 |
+| ablation | One existing real-data snapshot, capped at 64 MiB; no inference | 14 |
+| weight | Four complete checkpoints x raw/BFTC | 8 |
+| kv | Four models x GPU/CPU/SSD x raw/BFTC, 16K context, 256-token blocks | 24 |
+| kv-context | Two representative models x 4K/16K/32K x tiers x raw/BFTC | 36 |
+| kv-chunk | Two representative models x 128/256-token blocks x tiers x raw/BFTC | 24 |
 
-Commands below use `PYTHON_BIN` for the selected environment. In the project
-Docker image the default is the vLLM environment:
+Selecting weight + all three KV groups deduplicates to **68 cases** (8 weight,
+60 KV). Cases are not iterations: each performance case has one discarded warmup
+and five measured iterations; each KV case also has three distinct LongBench-v2
+samples. Mainline settings are EXP, ANS 64 KiB, LOW_LEVEL + SINGLE_STREAM,
+workspace_reuse=1, verify=1, generate_report=0. No algorithm/execution-mode
+Cartesian sweep is added to the system experiments.
 
-```bash
-PYTHON_BIN=${PYTHON_BIN:-/opt/venvs/vllm/bin/python}
-```
+Models: Qwen/Qwen3.5-4B, Qwen/Qwen3.5-9B, google/gemma-4-E4B-it,
+google/gemma-4-12B-it. Sensitivity uses Qwen3.5-4B and Gemma E4B.
 
-For a non-Docker environment, set `PYTHON_BIN` to that environment's Python
-interpreter before running a command.
-
-## Files
-
-- `benchmark_weight.py`: paired raw/BFTC weight restore benchmark. It compares selected raw `safetensors` tensors with a scope-matched temporary BFTC package, restores both into the same fresh GPU layout, records offline and online timings separately, then deletes the package for that flow.
-- `benchmark_kvcache.py`: paired raw/BFTC KV-cache restore benchmark. It generates real KV cache from a local model and LongBench-v2, measures L0/L1/L2/L4 restore paths, restores a fresh GPU target layout, records offline and online timing separately, then removes temporary artifacts.
-- `benchmark_tlr_entropy.py`: small deterministic characterization of byte-wise Shannon entropy in the raw, EXP, and SM streams for native model weights and real LongBench-v2 KV cache.
-- `benchmark_common.py`: shared codec, scheduler, report, and model-tensor helpers used by the benchmark entry points.
-- `benchmark_paths.py`: shared path and token-sanitizing helpers used by both weight and KV-cache benchmarks.
-- `run_weight_matrix.sh`: convenience sweep for the weight benchmark with per-run logs.
-- `run_kvcache_matrix.sh`: convenience sweep for the KV-cache benchmark with per-run logs.
-
-## Weight Package Benchmark
-
-The weight benchmark is a paired storage-representation experiment. For every
-selected restore scope, it constructs two independent sources and restores both
-to a preallocated GPU tensor layout with the same names, dtypes, shapes, strides,
-and storage offsets:
-
-```text
-raw: selected safetensors tensors
-  -> materialize selected source tensors
-  -> direct copy into fresh GPU targets
-
-BFTC: selected tensors
-  -> offline tensors_split_compress + temporary .bftc write
-  -> package loader + tensors_decompress_merge into fresh GPU targets
-  -> delete the temporary .bftc after this scope-and-codec flow
-```
-
-`online_restore_total_ms` is the primary paired latency metric. It excludes
-BFTC's offline `split_compress_api_ms` and `package_write_ms`, which
-models an at-rest package prepared before model loading. Raw is emitted once per
-`(scope, iteration)` because it does not depend on codec parameters; the
-BFTC path is emitted for every requested codec configuration.
-`end_to_end_flow_ms` is retained as a diagnostic preparation-plus-restore field;
-it is not the cross-representation latency metric used for reporting.
-
-The run CSV distinguishes representation payload from backing files:
-`stored_payload_bytes` is the byte count of the selected raw tensor scope or
-the corresponding BFTC package, whereas `source_backing_file_bytes`
-records physical files touched by the loader. For a partial raw scope, the latter
-can include a whole safetensors shard containing unrelated tensors and should
-not be used as the compression-ratio denominator.
-
-When both representations are enabled, the JSON summary also reports
-`mean_paired_raw_over_bftc_online_speedup` for each BFTC
-configuration. It pairs the same `iteration` and restore scope, rather than
-dividing unrelated aggregate means.
-
-Without `--run-id`, direct runs write to a stable per-configuration directory
-and a repeated run overwrites those files:
-
-```text
-<workspace>/BM_results/pythonAPI/weight/results/<model_name>/<scope>/
-  bftc_weight_runs.csv
-  bftc_weight_summary.json
-  bftc_weight_meta.json
-```
-
-`run_weight_matrix.sh` always passes its timestamped run ID, so matrix results
-are isolated under `.../<model_name>/<scope>/runs/<run_id>/`. Passing
-`--run-id NAME` to `benchmark_weight.py` directly uses the same rule.
-
-Basic example:
+## Run the System Experiments
 
 ```bash
-"$PYTHON_BIN" benchmark_weight.py \
-  --model-name Qwen/Qwen3-1.7B \
-  --representations raw bftc \
-  --algorithms ans bitcomp zstd \
-  --chunk-size 65536 \
-  --batched-codec-backends low_level \
-  --execution-modes single_stream \
-  --scope full_model
+cd <workspace>
+export PYTHON_BIN=${PYTHON_BIN:-/opt/venvs/vllm/bin/python}
+
+"$PYTHON_BIN" benchmarks/run_matrix.py \
+  --groups weight kv kv-context kv-chunk --dry-run
+
+bash benchmarks/pythonAPI/run_weight_matrix.sh --run-id weight_main
+bash benchmarks/pythonAPI/run_kvcache_matrix.sh --run-id kv_main
+
+# Narrow a matrix without changing source, then resume exactly that manifest.
+bash benchmarks/pythonAPI/run_weight_matrix.sh \
+  --models Qwen/Qwen3.5-4B --iters 5 --run-id weight_qwen4b
+bash benchmarks/pythonAPI/run_weight_matrix.sh \
+  --models Qwen/Qwen3.5-4B --iters 5 --run-id weight_qwen4b --resume
 ```
 
-Useful sweeps:
+The matrix config is [../matrix_config.json](../matrix_config.json).
+run_matrix.py is standard-library-only: dry-run does not import GPU packages,
+load models, or create result folders. Shell scripts only delegate to it;
+old MODELS/ALGORITHMS/EXECUTION_MODES environment-variable sweeps are removed.
+
+## Dtype Support
+
+This independent entrypoint constructs no model and runs no prefill/decode.
+It needs a GPU to execute the real BFTC codecs and split/merge kernels.
 
 ```bash
-"$PYTHON_BIN" benchmark_weight.py \
-  --model-name Qwen/Qwen3-1.7B \
-  --algorithms ans bitcomp zstd \
-  --chunk-size 32768 65536 \
-  --batched-codec-backends high_level low_level \
-  --execution-modes sequential single_stream \
-  --scope layer_window \
-  --layer-range 0:8 \
-  --layer-window-size 2 \
-  --iters 3
+bash benchmarks/pythonAPI/run_dtype_matrix.sh \
+  --results-dir BM_results/dtype_support
 ```
 
-Important options:
+Dtype support covers BF16, FP16, FP32, E4M3FN and E5M2. It exhausts 8/16-bit
+encodings and samples FP32 bit patterns, including special values and short
+cluster tails. Comparison is byte-exact, so NaN payloads and signed zero matter.
+Default: one verification iteration, no warmup. These artificial distributions
+are not compression-ratio or model-quality evidence.
 
-- `--model-name`: required model path relative to `<workspace>/model`.
-- `--representations`: `raw`, `bftc`, or both. The default runs both representations. `raw` uses original safetensors shards; BFTC writes one temporary scope-matched `.bftc` package.
-- `--algorithms`: `ans`, `bitcomp`, `cascaded`, `gdeflate`, `deflate`, `lz4`, `snappy`, `zstd`.
-- `--chunk-size`: one or more nvCOMP chunk sizes in bytes.
-- `--batched-codec-backends`: codec API/backend dimension: `high_level` or `low_level`.
-- `--execution-modes`: scheduler execution dimension: `sequential`, `single_stream`, or `multi_stream`.
-- `--scope`: defaults to `full_model`. Partial scopes (`single_layer`,
-  `layer_window`, `all_layers`, and `tensor_names`) are retained only for
-  focused diagnostics and are not part of the default matrix.
-- `--package-loader`: `cpp_device`, `cpp_device_pageable`, or `cpp_mmap`. Weight and KV-cache benchmarks default to `cpp_mmap`.
-- `--workspace-reuse`: defaults to `1` for the weight and KV-cache benchmarks.
-- `--generate-report`: defaults to `0`. Enable it only for diagnostic runs that need BFTC internal report fields. Package loader/save I/O metrics are automatically enabled with `collect_io_metrics=generate_report`.
-- `--verify`: defaults to `0`. Set to `1` to compare restored tensors with the source tensors after timing, including dtype, shape, stride, storage offset, and values.
+## Codec Ablation
 
-The temporary package file is deleted after each measured flow, not at the end of the whole benchmark.
-
-Default full sweep:
+This separate entrypoint only reads existing real-data slices. It never generates
+KV or runs inference. Replace the example paths with actual files:
 
 ```bash
-bash run_weight_matrix.sh
+bash benchmarks/pythonAPI/run_ablation_matrix.sh \
+  --snapshots /path/to/existing_weight_shard.safetensors \
+  --max-bytes 67108864 --results-dir BM_results/ablation_weights
+bash benchmarks/pythonAPI/run_ablation_matrix.sh \
+  --snapshots /path/to/existing_kv_snapshot.safetensors \
+  --max-bytes 67108864 --results-dir BM_results/ablation_kv
 ```
 
-This sweeps `Qwen/Qwen3-1.7B` and `Qwen/Qwen3-4B-Instruct-2507`, a raw
-safetensors baseline plus all BFTC algorithms, chunk sizes
-`16384 32768 65536`, LOW_LEVEL backend, and `sequential` and `single_stream`.
-Every matrix cell restores the full model; partial scopes are excluded. Logs
-are written under:
+The two CLIs have no study selector. Dtype-only options belong to
+benchmark_dtype.py; snapshot, algorithm and chunk-size options belong to
+benchmark_ablation.py. Both require an explicit output directory.
 
-```text
-<workspace>/BM_results/pythonAPI/weight/logs/<run_id>/
+Ablation keeps native snapshot dtype and reads deterministic leading rows before
+GPU timing. It runs NONE/DIRECT/EXP/SM/BOTH at ANS 64 KiB, eight codecs for EXP
+at 64 KiB, and EXP/ANS at 16/32/64 KiB. Overlapping configurations are removed:
+14 unique configurations, one warmup and five measurements. Inputs are reused;
+no persistent compressed packages are written.
+
+NONE leaves the original tensor representation unchanged; it is not a split-but-
+uncompressed control. DIRECT uses the core's datatype-aware automatic codec
+selection. Native ANS FLOAT16 versus EXP's byte mode is a confound, so the whole
+difference cannot be attributed solely to splitting. Metadata records selected
+codec datatypes and byte fallback counts. No independent shuffle experiment or
+forced-byte DIRECT implementation is introduced in this benchmark change.
+
+The output directory must be new/empty. Results include canonical container
+bytes (header, metadata, padding, EXP/SM), encode/decode wall times, decimal GB/s,
+byte equality, and a PyTorch allocator peak increment. Partial measured rows are
+checkpointed; failure.log/status.json preserve failures.
+Canonical size is computed from the serialized prefix length and the metadata's
+actual EXP/SM payload sizes. The full-container inspection API is not called on
+prefix-only buffers, and no dummy payload allocation or GPU-to-CPU payload copy
+is needed just to collect the size.
+
+## Weight Workflow
+
+Original safetensors -> CPU tensors -> raw online load or offline BFTC encoding
+and temporary package write -> online load/restore -> byte comparison -> cleanup.
+
+The comparison is full-checkpoint weight readiness, not service startup:
+model construction, server initialization and graph capture are not measured.
+There is no resident duplicate model in the GPU weight benchmark.
+Unsupported checkpoint tensor types fail explicitly instead of silently omitting
+parameters. Original mixed floating-point dtypes are retained.
+
+Both variants restore into the same preallocated target layout. Offline
+compression/write time is separate from online_restore_total_ms. The BFTC package
+is removed at the end of each flow, including exceptions. Filesystem page-cache
+state is **uncontrolled**, not claimed to be a cold SSD read; mmap setup is not
+itself a full payload read. Global drop_caches is never invoked.
+
+Direct diagnostic entrypoint (single config, no matrix warmup):
+```bash
+"$PYTHON_BIN" benchmarks/pythonAPI/benchmark_weight.py \
+  --model-name Qwen/Qwen3.5-4B --scope full_model --representations raw bftc \
+  --algorithms ans --chunk-size 65536 --execution-modes single_stream \
+  --batched-codec-backends low_level --compression-mode exp --verify 1
 ```
 
-## KV-Cache Package Benchmark
+## KV Workflow
 
-The KV-cache benchmark is a LongBench-v2-only paired restore flow. It compares
-a raw tensor baseline with the BFTC package while keeping tensor names,
-shapes, dtypes, target GPU layout, and tier source aligned:
-
-```text
-local LongBench-v2 prompt
-  -> model forward with use_cache=True
-  -> materialized 32K-token KV tensors
-  -> raw source: direct GPU layout copy / CPU H2D / mmap raw container
-  -> BFTC source: offline split-compress, then GPU / CPU / file package placement
-  -> online restore: raw layout copy or tensors_decompress_merge into a fresh target KV layout
-  -> delete temporary L4 artifacts for that flow
-```
-
-`offline_encode_ms` is recorded separately and is not part of
-`online_restore_total_ms`. This models prefix reuse and other at-rest use cases
-where compression happens before an online cache hit. The raw GPU baseline also
-copies into fresh output tensors; it is never treated as a zero-cost pointer alias.
-For every tier, target GPU tensors are allocated before the online timer starts;
-the compressed path passes those exact targets to `tensors_decompress_merge`.
-Consequently, `online_restore_total_ms` compares source fetch and restoration,
-not unequal output-allocation behavior.
-
-Without `--run-id`, direct runs write to a stable per-configuration directory
-and a repeated run overwrites those files:
-
-```text
-<workspace>/BM_results/pythonAPI/kvcache/results/<model_name>/kvchunk<chunk_tokens>/
-  bftc_kvcache_runs.csv
-  bftc_kvcache_summary.json
-  bftc_kvcache_meta.json
-```
-
-`run_kvcache_matrix.sh` always passes its timestamped run ID, so matrix results
-are isolated under `.../<model_name>/kvchunk<chunk_tokens>/runs/<run_id>/`.
-Passing `--run-id NAME` directly uses the same rule.
-
-The dataset is fixed to LongBench-v2 and loaded from:
-
-```text
-<workspace>/dataset/THUDM/LongBench-v2/
-```
-
-Basic example:
+The [total entrypoint](../run_all.sh) enables one small ablation export. Standalone
+KV runs keep the old no-persistent-KV default; request the export explicitly:
 
 ```bash
-cd <workspace>/benchmarks/pythonAPI
-
-"$PYTHON_BIN" benchmark_kvcache.py \
-  --model-name Qwen/Qwen3-4B-Instruct-2507 \
-  --context-tokens 32768 \
-  --sample-limit 1 \
-  --iters 3 \
-  --algorithms ans bitcomp zstd \
-  --chunk-size 65536 \
-  --batched-codec-backends low_level \
-  --execution-modes single_stream \
-  --representations raw bftc \
-  --tiers l1_gpu l2_cpu l4_ssd \
-  --package-loader cpp_device cpp_device_pageable cpp_mmap
+bash benchmarks/pythonAPI/run_kvcache_matrix.sh --run-id kv_with_sample \
+  --export-kv-snapshot --snapshot-model Qwen/Qwen3.5-4B \
+  --snapshot-max-bytes 67108864
 ```
 
-Useful sweep:
+This writes `BM_results/kv_with_sample/snapshots/kv.safetensors` and `kv.json`,
+using the first generated sample at the configured base context and logical
+block size (16K and 256 by default). It samples **attention K/V only**, retaining
+native dtype; recurrent/conv states remain in the main KV experiments but are
+excluded from this small ablation corpus. Selection is deterministic leading
+rows in tensor-name order, not a claim of statistical coverage of the model.
+The JSON records the source model, LongBench-v2 row, seed, token length, logical
+block size, tensor names/shapes/dtypes, selected payload size and completion
+receipt. A temporary file is published first, then its receipt; an interrupted
+pair is not considered a completed export. Export runs outside measurement and
+does not trigger another prefill. The small artifact is retained intentionally.
+
+For a separate ablation rerun:
 
 ```bash
-"$PYTHON_BIN" benchmark_kvcache.py \
-  --model-name Qwen/Qwen3-4B-Instruct-2507 \
-  --context-tokens 32768 \
-  --sample-limit 1 \
-  --iters 3 \
-  --algorithms ans bitcomp zstd \
-  --chunk-size 32768 65536 \
-  --batched-codec-backends high_level low_level \
-  --execution-modes sequential single_stream \
-  --representations raw bftc \
-  --tiers l1_gpu l2_cpu l4_ssd \
-  --package-loader cpp_device_pageable cpp_mmap
+bash benchmarks/pythonAPI/run_ablation_matrix.sh \
+  --snapshots BM_results/kv_with_sample/snapshots/kv.safetensors \
+  --results-dir BM_results/ablation_from_export
 ```
 
-Important options:
+The matrix loads one model per worker and keeps it resident. For each context
+and dataset sample it runs text prefill once, temporarily saves the actual
+cache state, then derives 128/256-token attention blocks on CPU for all dependent
+cases. Changing representation, medium, or logical block size does not rerun
+that prefill. Different context lengths are separate prefills. The matrix selects
+documents long enough for the largest configured context (32K by default), so
+length comparisons use the same eligible source rows and exact token lengths.
 
-- `--dataset-root`: parent dataset directory. LongBench-v2 is always resolved as `<dataset-root>/THUDM/LongBench-v2`; the script does not download datasets.
-- `--context-tokens`: target prompt length used for KV generation. Default is `32768`.
-- `--chunk-tokens`: logical KV slicing granularity before compression. Default is `256`.
-- `--representations`: `raw`, `bftc`, or both. The default runs both. Raw is emitted once per `(sample, iteration, tier)` because it is algorithm-independent.
-- `--tiers`: `l1_gpu`, `l2_cpu`, `l4_ssd`.
-- `--package-loader`: L4 loader sweep, one or more of `cpp_device`, `cpp_device_pageable`, `cpp_mmap`. Default is `cpp_mmap`.
-- `--workspace-reuse`: defaults to `1`.
-- `--batched-codec-backends`: codec API/backend dimension: `high_level` or `low_level`.
-- `--execution-modes`: scheduler execution dimension: `sequential`, `single_stream`, or `multi_stream`.
-- `--generate-report`: defaults to `0`. Enable it only for diagnostic runs that need BFTC internal report fields. Package loader/save I/O metrics are automatically enabled with `collect_io_metrics=generate_report`.
-- `--verify`: defaults to `0`. Set to `1` to compare restored KV tensors against the generated raw KV tensors after timing, including dtype, shape, stride, storage offset, and values.
+The model adapter selects a Transformers loader by config registration.
+Attention K/V may have different retained lengths and head dimensions across
+layers. Recurrent/conv state is stored whole, not sliced along a fictional token
+axis. Exact tensor aliases are stored once, with an alias map. Result snapshots
+record actual shapes, dtypes, attention/state bytes and empty layer indices.
+This characterizes materialized cache tensors, not a proof of serving-connector
+coverage or an independently restartable inference session.
 
-With reports enabled, the KV run CSV includes stable package-assembly and
-codec-finalize timings plus compression/decompression planner batch, scratch,
-and OOM-retry summaries. These fields remain `null` when reports are disabled,
-so the default performance path does not pay their collection cost.
+Raw and BFTC store timing starts with original tensors already on GPU:
+GPU -> representation preparation -> chosen medium. CPU/SSD raw store includes
+D2H into pinned host buffers. Fetch starts after the source is resident in its
+tier and after fresh GPU targets are allocated. Verification is outside timing.
+Raw GPU residence is a no-op store; fetching a fresh GPU target still measures
+the copy. Do not interpret its near-zero store time as a codec throughput.
+BFTC store time sums the compression API and optional file-publication wall time,
+excluding harness GC and result bookkeeping. File write wall time is always
+measured externally; disabled internal I/O timers remain null, not zero-cost I/O.
+Standalone result schemas are now weight v3 and KV v6 (independent of the core
+package version). Old raw store timings omit D2H and are not directly comparable
+to the new boundary. Canonical package bytes now include metadata and padding.
 
-The benchmark records model forward time separately as `materialize_forward_ms`. The primary online metric is `online_restore_total_ms` (also retained as `fetch_ready_ms` for compatibility). It includes source fetch plus raw layout copy or decompression-merge, but excludes `offline_encode_ms`.
+Physical tiers are gpu/cpu/ssd; compatibility fields map raw GPU to L0,
+compressed GPU to L1, local CPU to L2 and SSD to L4. No remote L3 is simulated.
+Snapshots are removed after their dependent context cases; each intermediate
+raw/compressed package is removed after its individual flow.
 
-When both representations are enabled, the summary reports
-`mean_paired_raw_over_bftc_online_speedup` for each compressed
-configuration by pairing the same KV sample, iteration, and tier.
-
-Raw KV tensors are saved to temporary `.safetensors` files after materialization, then loaded per measured flow and deleted automatically when the benchmark exits. The model remains resident on GPU for the whole benchmark of that model, which better matches a live serving process.
-
-Default full sweep:
-
+Direct entrypoint:
 ```bash
-bash run_kvcache_matrix.sh
+"$PYTHON_BIN" benchmarks/pythonAPI/benchmark_kvcache.py \
+  --model-name Qwen/Qwen3.5-4B --context-tokens 16384 --sample-limit 3 \
+  --chunk-tokens 256 --representations raw bftc --tiers l1_gpu l2_cpu l4_ssd \
+  --algorithms ans --chunk-size 65536 --execution-modes single_stream \
+  --batched-codec-backends low_level --compression-mode exp --verify 1
 ```
 
-This sweeps `Qwen/Qwen3-4B-Instruct-2507`, LongBench-v2 32K KV generation, `chunk_tokens=128 256`, a matched raw baseline plus all BFTC algorithms, chunk sizes `16384 32768 65536`, LOW_LEVEL backend, `sequential` and `single_stream`, and the L0/L1/L2/L4 restore paths. L3 is intentionally excluded because no physical remote-memory path is measured in this benchmark. Logs are written under:
+## Results, Safety and Files
 
-```text
-<workspace>/BM_results/pythonAPI/kvcache/logs/<run_id>/
-```
+Matrix results go to BM_results/<run_id>/cases/<case_id>/ with config.json,
+runtime.json, snapshot.json, runs.jsonl/runs.csv, boundaries.jsonl and status.json.
+Worker stdout/stderr is under the run's logs/; each case contains its log pointer.
+The same worker has a 200-ms nvidia-smi device-memory trace and sampled peak.
+It includes native allocations but is device-wide, may miss short peaks, and is
+not a per-flow ownership measurement. Iteration timestamps locate each case's
+window within that shared trace; startup is recorded separately in the timeline.
+Identical manifests may resume completed cases; changed settings need a new run.
+Resume also checks benchmark source identity and input file names/sizes/mtimes;
+it does not hash large model/dataset payloads. Generated Arrow shuffle caches are excluded.
+A process/native/GPU crash stops execution rather than silently continuing.
 
-## TLR Entropy Characterization
+Measured case order is shuffled reproducibly per iteration. GPU idle/temperature
+is recorded between cases. PyTorch peak allocated/reserved memory includes the
+resident model and outputs, but **excludes some native nvCOMP allocations**;
+it is not total device peak memory. Core report collection remains opt-in and
+I/O collection follows generate_report in higher-level measurement wrappers.
 
-This is a small representation experiment, not a performance benchmark. It
-reads native checkpoint weights, generates real KV cache with the same
-LongBench-v2 prompts under the requested floating-point precisions, reproduces
-BFTC's exact byte split, verifies bit-exact reconstruction, and reports
-pooled byte-wise Shannon entropy. It does not call nvCOMP or create a package.
+Standalone weight/KV entrypoints retain their BM_results/pythonAPI defaults;
+pass --results-dir/--run-id for an isolated diagnostic. Matrix case identities
+and configs distinguish compression modes even though legacy raw/BFTC row labels
+are retained.
 
-```bash
-"$PYTHON_BIN" benchmark_tlr_entropy.py \
-  --model-name Qwen/Qwen3-1.7B \
-  --context-tokens 4096 \
-  --sample-limit 3 \
-  --kv-precisions bf16 fp16 fp32 \
-  --gpu 0
-```
+- benchmark_suite.py: shares model/snapshots and calls existing weight/KV flows.
+- benchmark_weight.py / benchmark_kvcache.py: individual measured workflows.
+- model_adapter.py: model loading and heterogeneous cache extraction.
+- benchmark_dtype.py / run_dtype_matrix.sh: independent dtype correctness checks.
+- benchmark_ablation.py / run_ablation_matrix.sh: independent snapshot-based codec ablation.
+- benchmark_snapshots.py: bounded sampling and atomic, opt-in KV snapshot export; no inference.
+- benchmark_codec_common.py: shared internal measurement, verification and result-writing functions; no CLI.
+- benchmark_common.py / benchmark_paths.py: public API, metadata and path helpers.
+- benchmark_tlr_entropy.py: separate entropy characterization; it can generate
+  real attention KV and is not part of either lightweight group. It reuses the
+  model/cache adapter but excludes recurrent/conv state from attention entropy.
 
-The script loads one KV precision at a time and releases the model before the
-next precision. Native checkpoint tensors are never cast to manufacture
-FP16/FP32 weight statistics. Before model loading, the script validates the
-safetensors index against the available shard headers; an inconsistent index is
-replaced only inside a temporary linked checkpoint view, leaving the source
-model directory unchanged. Results are isolated under:
-
-```text
-<workspace>/BM_results/pythonAPI/tlr_entropy/results/<model_name>/runs/<timestamp>/
-  tlr_entropy.csv
-  tlr_entropy_summary.json
-  tlr_entropy_meta.json
-```
-
-The reported split follows metadata version 5: `BF16=1+1` and `FP32=1+3`
-bytes per element, `FP16=5+11` bytes per eight elements, `FP8 E5M2=5+3`
-bytes per eight elements, and `FP8 E4M3FN=1+1` bytes per two elements.
-Tail fields are tightly packed, with zero padding only in their final byte.
-Entropy is measured over the resulting packed bytes, not over unpacked
-exponent symbols; older FP16 entropy results therefore use a different layout.
-`sm_lane*` diagnostics are populated only for BF16/FP32, whose SM fields have
-whole-byte element lanes. Native FP8 checkpoint tensors are accepted by the
-weight and entropy readers. KV generation still uses BF16/FP16/FP32 model
-compute dtypes; core FP8 storage support does not enable FP8 model execution.
-
-## Notes
-
-- Raw GPU is reported as `logical_level=l0_gpu`; a BFTC package resident in GPU memory is `logical_level=l1_gpu`.
-- L2 means the selected raw or compressed representation is resident in local CPU DRAM.
-- L4 uses a temporary single-file representation: `.bftc` plus the selected C++ package loader for BFTC, and a matched `.bftcraw` mmap container for raw tensors.
-- The weight benchmark intentionally deletes its temporary `.bftc` package after each flow.
+Static validation is not CUDA acceptance. These new models must be validated
+on the server before publishing measurements; no new performance or accuracy
+claim follows merely from matrix expansion or syntax checks.

@@ -17,10 +17,10 @@ from test_utils import (
 )
 
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.cuda, pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason="bftc Python smoke tests require a CUDA-capable runtime",
-)
+)]
 
 def test_cpu_input_cuda_output_metadata_and_report_smoke() -> None:
     inputs = _make_sample_tensors("cpu")

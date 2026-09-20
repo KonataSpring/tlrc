@@ -30,7 +30,8 @@ struct BatchedCodecOptions {
   // Internal execution hint. A backend may place all exact-size tensor
   // outputs for one codec batch in a single owning allocation while exposing
   // non-owning per-tensor views through device_chunks. SINGLE_STREAM enables
-  // this; MULTI_STREAM and SEQUENTIAL keep their native ownership models.
+  // this, as do batched representation workers. The default EXP MULTI_STREAM
+  // path and SEQUENTIAL keep their native ownership models.
   int aggregate_compressed_outputs = 0;
 };
 
