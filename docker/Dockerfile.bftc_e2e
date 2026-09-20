@@ -231,10 +231,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
        uv pip install --python "${SGLANG_PYTHON}" --no-cache --no-build-isolation --no-deps . \
     && rm -rf build
 
+# Validate installed wheels, not the source checkout (which has no built .so).
+# Isolated Python also prevents PYTHONPATH/user-site shadowing of either venv.
+WORKDIR /workspace
 RUN uv pip check --python "${VLLM_PYTHON}" \
     && uv pip check --python "${SGLANG_PYTHON}" \
-    && "${VLLM_PYTHON}" -c "import lmcache, bftc, vllm; from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector" \
-    && "${SGLANG_PYTHON}" -c "import lmcache, sglang, bftc; from lmcache.integration.sglang.multi_process_adapter import LMCacheMPConnector"
+    && "${VLLM_PYTHON}" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops, bftc, vllm; from lmcache import device_ops; from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector; print('Installed LMCache:', lmcache.__file__)" \
+    && "${SGLANG_PYTHON}" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops, sglang, bftc; from lmcache import device_ops; from lmcache.integration.sglang.multi_process_adapter import LMCacheMPConnector; print('Installed LMCache:', lmcache.__file__)"
 
 # Normal builds have no GPU entitlement. Validate the installed extension's
 # CPU contracts in both environments, without claiming CUDA validation.
@@ -269,5 +272,4 @@ SCRIPT
 chmod +x /usr/local/bin/bftc-vllm /usr/local/bin/bftc-sglang
 EOF
 
-WORKDIR /workspace
 CMD ["/bin/bash"]

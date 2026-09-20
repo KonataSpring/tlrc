@@ -454,6 +454,11 @@ was run during the local, static-only implementation of this change.
   links against that environment's exact Torch installation.
 - LMCache is likewise rebuilt for each environment, then `uv pip check` and
   import smoke checks validate both dependency stacks during the image build.
+  Import checks run from `/workspace` with Python `-I`, so neither the source
+  checkout nor `PYTHONPATH` can shadow the installed wheels. They explicitly
+  import `lmcache_native`, `cuda_ops`, `device_ops`, and each serving connector,
+  and print the installed LMCache path. Missing native extensions remain fatal;
+  LMCache's CLI-only fallback is not accepted as a successful installation.
   BFTC's CPU pytest subset is then run in each environment; CUDA coverage is separate.
 - uv, managed Python, and nvCOMP downloads support `linux/amd64` and
   `linux/arm64`. The full vLLM/SGLang dependency stack may still contain

@@ -167,7 +167,13 @@ TORCH_CUDA_ARCH_LIST=8.6 \
     --no-build-isolation --no-deps .
 
 uv pip check --python "$PYTHON"
+"$PYTHON" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops; from lmcache import device_ops; print(lmcache.__file__)"
 ```
+
+Use `-I` for this installed-package check even when running it from the source
+directory: a regular `python -c` would import the local `lmcache/` tree, where
+the wheel's compiled extensions are not present. The printed path should be
+inside the serving environment's `site-packages`.
 
 BFTC must be installed in the same Python environment before enabling
 `bftc_mode`. Replace `TORCH_CUDA_ARCH_LIST=8.6` with the compute

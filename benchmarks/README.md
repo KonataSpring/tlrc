@@ -153,12 +153,15 @@ done
 
 uv pip check --python "$VLLM_PYTHON"
 uv pip check --python "$SGLANG_PYTHON"
-"$VLLM_PYTHON" -c "import lmcache, bftc, vllm"
-"$SGLANG_PYTHON" -c "import lmcache, sglang, bftc"
+"$VLLM_PYTHON" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops, bftc, vllm; from lmcache import device_ops; print(lmcache.__file__)"
+"$SGLANG_PYTHON" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops, sglang, bftc; from lmcache import device_ops; print(lmcache.__file__)"
 ```
 
 The explicit interpreter paths keep both installations isolated without shell
-activation. Disabling the uv cache only for local native source installs forces
+activation. The import checks use Python's `-I` isolated mode so the current
+LMCache source directory cannot shadow the installed package and its native
+extensions. The printed path should point into the selected environment's
+`site-packages`, not the source checkout. Disabling the uv cache only for local native source installs forces
 each environment to build against its own Torch. The E2E matrix scripts consume
 the same `VLLM_PYTHON` and `SGLANG_PYTHON` variables.
 
