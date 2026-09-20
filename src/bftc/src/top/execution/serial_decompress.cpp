@@ -132,6 +132,12 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_serial(
     const auto& desc = *plan.tasks[i].package_desc;
     auto& task = plan.tasks[i];
 
+    // Empty tensors retain their metadata/output entry but have no codec work.
+    // Their offsets may still point into a nonempty shared package payload.
+    if (desc.exp_logical_bytes == 0) {
+      continue;
+    }
+
     const uint8_t* d_exp_src =
         common::add_byte_offset(exp_payload_base, desc.exp_payload_offset);
     const uint8_t* d_sm_src =

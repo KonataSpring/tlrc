@@ -179,10 +179,11 @@ void execute_multistream_batched_decompress_exp_and_merge(
           exp_tmps.emplace_back(exp_logical_bytes[idx], stream, true);
         }
         round_batch.outputs.push_back(nvcomp_codec::BatchedOutputBufferView{
-            static_cast<uint8_t*>(exp_tmps.back().ptr),
+            exp_logical_bytes[idx] == 0 ? nullptr : static_cast<uint8_t*>(exp_tmps.back().ptr),
             exp_logical_bytes[idx]});
+        // Preserve the slot/index while canonicalizing empty codec views.
         round_batch.compressed.device_chunks.push_back(DeviceBuffer{
-            const_cast<uint8_t*>(d_exp_payload_ptrs[idx]),
+            exp_stored_bytes[idx] == 0 ? nullptr : const_cast<uint8_t*>(d_exp_payload_ptrs[idx]),
             exp_stored_bytes[idx]});
         round_batch.compressed.compressed_bytes.push_back(exp_stored_bytes[idx]);
         if (uses_low_level_backend) {

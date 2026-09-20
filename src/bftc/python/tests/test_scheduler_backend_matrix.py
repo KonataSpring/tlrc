@@ -4,7 +4,10 @@ import pytest
 import torch
 
 import bftc
-from test_utils import assert_selected_equal, layer_names_for, make_codec, make_sample_tensors
+from test_utils import (
+    assert_selected_equal, layer_names_for, make_bit_tensor,
+    make_codec, make_sample_tensors, make_scheduler,
+)
 
 
 pytestmark = [pytest.mark.cuda, pytest.mark.skipif(
@@ -95,3 +98,46 @@ def test_low_level_sequential_roundtrip_is_explicitly_supported() -> None:
     )
     assert restored.report is not None
     assert_selected_equal(source, restored.entries)
+
+
+@pytest.mark.parametrize("mode", [bftc.ExecutionMode.SEQUENTIAL,
+                                  bftc.ExecutionMode.SINGLE_STREAM,
+                                  bftc.ExecutionMode.MULTI_STREAM])
+@pytest.mark.parametrize("backend", [bftc.BatchedCodecBackend.HIGH_LEVEL,
+                                     bftc.BatchedCodecBackend.LOW_LEVEL])
+@pytest.mark.parametrize("reuse", [0, 1])
+@pytest.mark.parametrize("location", ["cpu", "cuda"])
+def test_empty_exp_entries_in_shared_and_empty_payloads(mode, backend, reuse, location):
+    scheduler = make_scheduler(backend=backend, execution=mode, reuse=reuse)
+    source = {
+        "empty_first": torch.empty(0, dtype=torch.float16, device="cuda"),
+        "nonempty_first": make_bit_tensor(torch.float16, 33, "cuda"),
+        "empty_middle": torch.empty((2, 0, 3), dtype=torch.float16, device="cuda"),
+        "nonempty_last": make_bit_tensor(torch.float16, 17, "cuda"),
+        "empty_last": torch.empty(0, dtype=torch.float16, device="cuda"),
+    }
+    empty = {name: tensor for name, tensor in source.items() if tensor.numel() == 0}
+    for tensors in (source, empty):
+        compressed = bftc.tensors_split_compress(
+            tensors, scheduler=scheduler, codec=make_codec(bftc.CodecAlgorithm.ANS),
+            compression_mode="exp", output_location=location, generate_report=True,
+        )
+        meta = compressed.package.meta
+        assert (meta.exp_payload_bytes > 0) == (tensors is source)
+        for desc in meta.tensors:
+            if tensors[desc.name].numel() == 0:
+                assert desc.exp_logical_bytes == desc.exp_stored_bytes == 0
+                assert desc.sm_logical_bytes == desc.sm_stored_bytes == 0
+                assert not desc.exp_low_level_subchunk_compressed_sizes
+        restored = bftc.tensors_decompress_merge(
+            compressed.package, scheduler=scheduler, generate_report=True,
+        )
+        assert restored.report is not None
+        assert_selected_equal(tensors, restored.entries)
+        # Empty-only selection must also work when its backing payload is nonempty.
+        if tensors is source:
+            selected = bftc.tensors_decompress_merge(
+                compressed.package, scheduler=scheduler,
+                selection={"tensor_names": list(empty), "decompress_all": False},
+            )
+            assert_selected_equal(empty, selected.entries)

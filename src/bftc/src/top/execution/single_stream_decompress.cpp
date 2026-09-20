@@ -255,11 +255,16 @@ DecompressIntoTensorViewsResult execute_decompress_into_tensor_views_single_stre
       const auto& desc = *plan.tasks[i].package_desc;
       const std::size_t local = i - batch.begin;
       batch_outputs.push_back(nvcomp_codec::BatchedOutputBufferView{
-          batch_arena_ptr(batch_exp_arena, batch_exp_layout, local),
+          desc.exp_logical_bytes == 0
+              ? nullptr
+              : batch_arena_ptr(batch_exp_arena, batch_exp_layout, local),
           desc.exp_logical_bytes});
 
+      // A zero-length package slice is an empty codec view, not a payload alias.
       batch_compressed.device_chunks.push_back(DeviceBuffer{
-          const_cast<uint8_t*>(common::add_byte_offset(exp_payload_base, desc.exp_payload_offset)),
+          desc.exp_stored_bytes == 0
+              ? nullptr
+              : const_cast<uint8_t*>(common::add_byte_offset(exp_payload_base, desc.exp_payload_offset)),
           desc.exp_stored_bytes});
       batch_compressed.compressed_bytes.push_back(desc.exp_stored_bytes);
       if (uses_low_level_backend) {
