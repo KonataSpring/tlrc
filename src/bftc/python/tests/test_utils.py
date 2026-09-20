@@ -108,6 +108,16 @@ def make_codec(algorithm: object) -> object:
     return codec
 
 
+def logical_tensor_bytes(tensor: torch.Tensor) -> torch.Tensor:
+    """Return logical element bytes on CPU without changing dtype or source layout."""
+    flat = tensor.detach().reshape(-1)
+    # Reshape can preserve a non-unit stride. Even singleton/empty views may
+    # be considered contiguous with stride != 1, so contiguous() is not enough.
+    if flat.stride(0) != 1:
+        flat = flat.clone(memory_format=torch.contiguous_format)
+    return flat.view(torch.uint8).cpu()
+
+
 def assert_selected_equal(
     expected: dict[str, torch.Tensor],
     result_entries: Iterable[bftc.TensorEntry],
@@ -121,10 +131,10 @@ def assert_selected_equal(
         assert tuple(entry.tensor.size()) == tuple(expected[entry.name].size())
         assert tuple(entry.tensor.stride()) == tuple(expected[entry.name].stride())
         assert int(entry.tensor.storage_offset()) == int(expected[entry.name].storage_offset())
-        # Flatten before the dtype view so scalars and strided tensors are both
-        # supported. Compare bits, including NaN payloads and signed zero.
-        got_bytes = entry.tensor.detach().reshape(-1).view(torch.uint8).cpu()
-        expected_bytes = expected[entry.name].detach().reshape(-1).view(torch.uint8).cpu()
+        # Compare logical bits, including NaN payloads and signed zero, only
+        # after checking that the original layouts match.
+        got_bytes = logical_tensor_bytes(entry.tensor)
+        expected_bytes = logical_tensor_bytes(expected[entry.name])
         assert torch.equal(got_bytes, expected_bytes), f"Bitwise mismatch: {entry.name}"
     assert seen == set(expected), f"Missing restored tensors: {sorted(set(expected) - seen)}"
 

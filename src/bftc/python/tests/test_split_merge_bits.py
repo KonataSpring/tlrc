@@ -4,7 +4,10 @@ import pytest
 import torch
 
 import bftc
-from test_utils import FLOAT_DTYPES, assert_selected_equal, make_bit_tensor, make_codec, make_scheduler
+from test_utils import (
+    FLOAT_DTYPES, assert_selected_equal, logical_tensor_bytes,
+    make_bit_tensor, make_codec, make_scheduler,
+)
 
 pytestmark = [pytest.mark.cuda, pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")]
 FIELD_BITS = {torch.float16: (5, 10), torch.bfloat16: (8, 7), torch.float32: (8, 23),
@@ -12,7 +15,7 @@ FIELD_BITS = {torch.float16: (5, 10), torch.bfloat16: (8, 7), torch.float32: (8,
 
 
 def reference_fields(tensor):
-    raw = tensor.detach().reshape(-1).view(torch.uint8).cpu().tolist()
+    raw = logical_tensor_bytes(tensor).tolist()
     width = tensor.element_size()
     exp_bits, mant_bits = FIELD_BITS[tensor.dtype]
     exponents, residuals = [], []
