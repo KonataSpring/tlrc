@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Literal, Sequence, Mapping
@@ -28,7 +28,7 @@ SCRIPT_DIR = SCRIPT_PATH.parent
 BENCHMARKS_DIR = SCRIPT_DIR.parent
 PROJECT_ROOT = BENCHMARKS_DIR.parent
 sys.path.insert(0, str(BENCHMARKS_DIR))
-from experiment_utils import runtime_info
+from common.experiment_utils import runtime_info, write_json
 
 DEFAULT_MODEL_DIR = PROJECT_ROOT / "model"
 DEFAULT_DATASET_ROOT = PROJECT_ROOT / "dataset"
@@ -246,6 +246,7 @@ L2_FS_COUNTER_DELTA_KEYS = (
     "load_read_bytes_total",
     "load_elapsed_ms_total",
 )
+DEFAULT_SCBENCH_TASKS = DEFAULT_SCBENCH_CONFIGS
 L1_CONTROL_COUNTER_DELTA_KEYS = (
     "eviction_trigger_count",
     "eviction_evicted_keys_total",
@@ -270,6 +271,13 @@ class PromptRecord:
     prompt: str
     messages: list[dict[str, str]]
     input_tokens: int
+    input_preparation: str = "unmodified"
+    source_text_tokens: int | None = None
+    retained_text_tokens: int | None = None
+    previous_request_shared_tokens: int | None = None
+    chunk_aligned_shared_tokens: int | None = None
+    history_turns: int | None = None
+    source_round_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -290,6 +298,8 @@ class SourceText:
     queries: tuple[str, ...] = ()
     conversation: tuple[dict[str, str], ...] = ()
     task_config: str = ""
+    original_text_tokens: int | None = None
+    retained_text_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -334,6 +344,13 @@ class RequestMetric:
     input_trace_sha256: str = ""
     started_at_unix_ns: int | None = None
     finished_at_unix_ns: int | None = None
+    input_preparation: str = "unmodified"
+    source_text_tokens: int | None = None
+    retained_text_tokens: int | None = None
+    previous_request_shared_tokens: int | None = None
+    chunk_aligned_shared_tokens: int | None = None
+    history_turns: int | None = None
+    source_round_index: int | None = None
 
 
 @dataclass
@@ -871,6 +888,7 @@ def parse_token_pairs(specs: Sequence[str] | None) -> list[TokenPair]:
 
 def resolve_model_length_budget(args: argparse.Namespace, model_dir: Path) -> None:
     context_limit = infer_model_context_limit(model_dir)
+    context_limit = min(context_limit, args.context_window_limit) if context_limit is not None else args.context_window_limit
     chat_margin = int(args.chat_template_margin_tokens)
     if args.max_model_len is None:
         requested = args.max_input_tokens + max(
@@ -904,15 +922,28 @@ def resolve_model_length_budget(args: argparse.Namespace, model_dir: Path) -> No
 
 
 def make_token_pair_args(
-    args: argparse.Namespace, model_dir: Path, token_pair: TokenPair
+    args: argparse.Namespace, token_pair: TokenPair
 ) -> argparse.Namespace:
     runtime_args = argparse.Namespace(**vars(args))
     runtime_args.token_pair_label = token_pair.label
     runtime_args.max_input_tokens = token_pair.max_input_tokens
     runtime_args.max_tokens = token_pair.max_tokens
     runtime_args.max_model_len = args.max_model_len
-    resolve_model_length_budget(runtime_args, model_dir)
     return runtime_args
+
+
+def resolve_prepared_length_budget(args: argparse.Namespace, model_dir: Path, records: Sequence[PromptRecord]) -> None:
+    if not records:
+        raise ValueError("Cannot size a serving window without prepared requests")
+    args.selection_input_cap_tokens = args.max_input_tokens
+    peak = max(record.input_tokens for record in records)
+    if peak > args.selection_input_cap_tokens:
+        raise ValueError("Prepared request exceeds the selection input ceiling")
+    args.max_input_tokens = peak
+    args.token_pair_label = f"in{peak}_out{args.max_tokens}"
+    resolve_model_length_budget(args, model_dir)
+    if args.max_model_len > args.context_window_limit:
+        raise ValueError("Explicit max-model-len exceeds context-window-limit")
 
 
 def manifest_arg_value(value: Any) -> Any:
@@ -1191,9 +1222,15 @@ def messages_to_text(messages: Sequence[dict[str, str]]) -> str:
     )
 
 
+def chat_token_ids(tokenizer: Any, messages: Sequence[dict[str, str]], limit: int | None = None) -> list[int]:
+    # Transformers 5 defaults to BatchEncoding, whose len() counts fields, not tokens.
+    bounded = {} if limit is None else {"truncation": True, "max_length": limit}
+    return tokenizer.apply_chat_template(list(messages), tokenize=True, return_dict=False,
+                                         add_generation_prompt=True, enable_thinking=False, **bounded)
+
+
 def count_messages_tokens(tokenizer: Any, messages: Sequence[dict[str, str]]) -> int:
-    return len(tokenizer.apply_chat_template(list(messages), tokenize=True,
-                                            add_generation_prompt=True, enable_thinking=False))
+    return len(chat_token_ids(tokenizer, messages))
 
 
 def synthetic_text_for_tokens(tokenizer: Any, target_tokens: int, seed_text: str) -> str:
@@ -1205,12 +1242,23 @@ def synthetic_text_for_tokens(tokenizer: Any, target_tokens: int, seed_text: str
     )
     unit_ids = tokenizer.encode(unit, add_special_tokens=False)
     if not unit_ids:
-        unit_ids = tokenizer.encode("benchmark token ", add_special_tokens=False)
+        unit = "benchmark token "
+        unit_ids = tokenizer.encode(unit, add_special_tokens=False)
     if not unit_ids:
         raise RuntimeError("Tokenizer produced no tokens for synthetic benchmark text")
     repeats = target_tokens // len(unit_ids) + 2
-    token_ids = (unit_ids * repeats)[:target_tokens]
-    return tokenizer.decode(token_ids, skip_special_tokens=True)
+    # Repeating isolated token IDs changes token boundaries after decode and
+    # re-encode. Tokenize the repeated text first, then take a checked prefix.
+    text = unit * repeats
+    actual = len(tokenizer.encode(text, add_special_tokens=False))
+    while actual < target_tokens:
+        repeats = max(repeats + 1, (repeats * target_tokens + max(actual, 1) - 1) // max(actual, 1) + 1)
+        text = unit * repeats
+        actual = len(tokenizer.encode(text, add_special_tokens=False))
+    fitted, _, _ = fit_text_prefix(
+        tokenizer, text, target_tokens,
+        lambda candidate: len(tokenizer.encode(candidate, add_special_tokens=False)) <= target_tokens)
+    return fitted
 
 
 def fit_messages_to_max_input(
@@ -1323,85 +1371,34 @@ def row_first_text(row: Mapping[str, Any], keys: Sequence[str]) -> str:
     return ""
 
 
-def collect_query_strings(value: Any, *, limit: int = 32) -> list[str]:
-    out: list[str] = []
-
-    def add(text: Any) -> None:
-        if len(out) >= limit:
-            return
-        s = str(text or "").strip()
-        if s and s not in out:
-            out.append(s)
-
-    def walk(obj: Any) -> None:
-        if len(out) >= limit:
-            return
-        if isinstance(obj, str):
-            add(obj)
-        elif isinstance(obj, Mapping):
-            # Prefer explicit prompt/query fields; fall back to compact rendering.
-            for key in (
-                "question",
-                "query",
-                "prompt",
-                "input",
-                "instruction",
-                "task",
-                "user",
-                "content",
-                "value",
-            ):
-                if key in obj:
-                    walk(obj[key])
-                    return
-            parts: list[str] = []
-            for key, val in obj.items():
-                if isinstance(val, str) and val.strip():
-                    parts.append(f"{key}: {val.strip()}")
-            if parts:
-                add("\n".join(parts))
-        elif isinstance(obj, list):
-            for item in obj:
-                walk(item)
-
-    walk(value)
-    return out
-
-
 def extract_scbench_queries(row: Mapping[str, Any]) -> tuple[str, ...]:
+    """Use actual questions/options, never task labels or reference answers."""
+    turns = row.get("multi_turns")
+    if not isinstance(turns, list):
+        turns = row.get("queries") or row.get("questions") or []
+    if not turns:
+        turns = [row]
     queries: list[str] = []
-    multi_turns = row.get("multi_turns")
-    if isinstance(multi_turns, list):
-        for turn in multi_turns:
-            if not isinstance(turn, Mapping):
-                continue
-            for key in ("input", "question", "query", "prompt"):
-                value = turn.get(key)
-                if isinstance(value, str) and value.strip():
-                    queries.append(value.strip())
-                    break
-    for key in (
-        "queries",
-        "questions",
-        "turns",
-        "multi_turns",
-        "multi_turn",
-        "requests",
-        "messages",
-        "conversation",
-        "conversations",
-    ):
-        if key in row:
-            queries.extend(collect_query_strings(row.get(key)))
-    for key in ("question", "query", "prompt", "instruction", "task", "input"):
-        value = row.get(key)
-        if isinstance(value, str) and value.strip():
-            queries.append(value.strip())
-    dedup: list[str] = []
-    for query in queries:
-        if query and query not in dedup:
-            dedup.append(query)
-    return tuple(dedup)
+    for turn in turns:
+        if isinstance(turn, str):
+            question = turn.strip()
+        elif isinstance(turn, Mapping):
+            question = row_first_text(turn, ("input", "question", "query", "prompt"))
+            # A top-level input can be the context in some SCBench tasks.
+            if turn is row:
+                question = row_first_text(turn, ("question", "query", "prompt"))
+            options = turn.get("options") or turn.get("choices")
+            if question and isinstance(options, list):
+                question += "\nChoices:\n" + "\n".join(
+                    f"{chr(65 + i)}. {option}" for i, option in enumerate(options))
+            elif question and isinstance(options, Mapping):
+                question += "\nChoices:\n" + "\n".join(
+                    f"{label}. {option}" for label, option in options.items())
+        else:
+            continue
+        if question and question not in queries:
+            queries.append(question)
+    return tuple(queries)
 
 
 def scbench_context_text(config_name: str, row_dict: Mapping[str, Any]) -> str:
@@ -1478,205 +1475,225 @@ def resolve_optional_dataset_path(
     return None
 
 
-def load_scbench_source_texts(args: argparse.Namespace) -> list[SourceText]:
-    dataset_repo = resolve_dataset_repo_for_source(args)
-    dataset_dir = resolve_dataset_dir(args.dataset_root, dataset_repo)
-    task_filter = set(getattr(args, "scbench_task_filter", None) or [])
-    if args.dataset_config:
-        config_names = [args.dataset_config]
-    elif task_filter:
-        config_names = sorted(task_filter)
-    else:
-        config_names = discover_scbench_configs(dataset_dir)
-    samples_per_config = int(getattr(args, "scbench_samples_per_config", 0) or 0)
-    print(
-        "[dataset] SCBench source load: "
-        f"configs={config_names}, split={args.dataset_split}, dir={dataset_dir}, "
-        f"samples_per_config={samples_per_config or 'off'}, sample_limit={args.sample_limit}"
-    )
-    context_keys = args.prompt_fields or [
-        "shared_context",
-        "context",
-        "document",
-        "documents",
-        "passage",
-        "passages",
-        "article",
-        "content",
-        "repo",
-        "code",
-        "input_context",
-    ]
-    texts: list[SourceText] = []
-    global_row_idx = 0
-    for config_name in config_names:
-        if task_filter and config_name not in task_filter:
+def ordered_dataset_rows(args: argparse.Namespace, dataset: Any, label: str) -> Any:
+    indices = list(range(args.row_offset, len(dataset)))
+    if not args.disable_dataset_shuffle:
+        random.Random(f"{args.seed}:{label}").shuffle(indices)
+    for index in indices:
+        row = dataset[index]
+        if isinstance(row, Mapping):
+            yield index, dict(row)
+
+
+def select_document_sources(
+    args: argparse.Namespace, tokenizer: Any, candidates: Any, count: int, label: str
+) -> list[SourceText]:
+    selected = []
+    scanned = 0
+    synthetic = args.data_source == "synthetic"
+    shortest_per_task = args.data_source == "scbench"
+    target = args.longbench_target_tokens if args.data_source == "longbench" else None
+
+    def order(source: SourceText) -> tuple:
+        size = source.original_text_tokens
+        return (abs(size - target), size, source.source_id) if target is not None else (size, source.source_id)
+
+    for source in candidates:
+        scanned += 1
+        if scanned % 50 == 0:
+            print(f"[selection] {label}: scanned={scanned}, candidates={len(selected)}", flush=True)
+        if not synthetic:
+            # A bounded body encoding eliminates candidates that cannot beat
+            # the current ranking; retained candidates have exact lengths.
+            bound = None if shortest_per_task else args.max_input_tokens
+            if len(selected) == count:
+                worst = selected[-1].original_text_tokens
+                bound = worst if shortest_per_task else min(bound, target + abs(worst - target) if target is not None else worst)
+            encoding_options = {} if bound is None else {"truncation": True, "max_length": bound + 1}
+            ids = tokenizer.encode(source.text, add_special_tokens=False, **encoding_options)
+            if not ids or (bound is not None and len(ids) > bound):
+                continue
+            source = replace(source, original_text_tokens=len(ids), retained_text_tokens=len(ids))
+            if len(selected) == count and order(source) >= order(selected[-1]):
+                continue
+        prepared = source if shortest_per_task else prepare_ldqa_source(args, tokenizer, source)
+        if prepared is None:
             continue
-        dataset = _load_scbench_config_dataset(dataset_dir, config_name, args.dataset_split)
-        per_config_count = 0
-        for row in dataset:
-            row_dict = dict(row) if isinstance(row, dict) else dict(row)
-            row_dict.setdefault("task", config_name)
-            if args.row_offset and global_row_idx < args.row_offset:
-                global_row_idx += 1
-                continue
-            raw_text = scbench_context_text(config_name, row_dict)
-            if not raw_text:
-                raw_text = row_first_text(row_dict, context_keys)
-            if not raw_text:
-                raw_text = row_text_value(row_dict, context_keys).strip()
-            if not raw_text:
-                global_row_idx += 1
-                continue
-            queries = extract_scbench_queries(row_dict)
-            task_name = str(row_dict.get("task") or row_dict.get("task_name") or row_dict.get("dataset") or config_name)
-            row_id = row_dict.get("id") or row_dict.get("_id") or global_row_idx
-            source_id = f"{task_name}_{row_id}" if task_name else f"scbench{global_row_idx:06d}"
-            texts.append(
-                SourceText(
-                    source_id=str(source_id),
-                    row_index=global_row_idx,
-                    text=raw_text.strip(),
-                    domain=str(row_dict.get("category") or row_dict.get("domain") or task_name),
-                    sub_domain=str(row_dict.get("subtask") or row_dict.get("sub_domain") or row_dict.get("ability") or ""),
-                    difficulty=str(row_dict.get("difficulty") or ""),
-                    length_label=str(row_dict.get("length") or row_dict.get("input_length") or ""),
-                    question=queries[0] if queries else "",
-                    answer=str(row_dict.get("answer") or row_dict.get("answers") or ""),
-                    queries=queries,
-                    conversation=normalize_messages(
-                        row_dict.get("messages")
-                        or row_dict.get("conversation")
-                        or row_dict.get("conversations")
-                        or row_dict.get("turns")
-                    ),
-                    task_config=config_name,
-                )
-            )
-            global_row_idx += 1
-            per_config_count += 1
-            if len(texts) >= args.sample_limit:
-                break
-            if samples_per_config > 0 and per_config_count >= samples_per_config:
-                break
-        if len(texts) >= args.sample_limit:
+        selected.append(prepared)
+        if synthetic and len(selected) == count:
             break
-    if not texts:
-        raise RuntimeError(
-            "No usable SCBench source texts were selected. Check --dataset-split, "
-            "--dataset-config, and --scbench-samples-per-config."
-        )
+        selected.sort(key=order)
+        del selected[count:]
+    if len(selected) != count:
+        raise RuntimeError(f"{label}: only {len(selected)}/{count} valid sources satisfy the selection policy")
+    if shortest_per_task:
+        for index, source in enumerate(selected):
+            prepared = prepare_ldqa_source(args, tokenizer, source)
+            if prepared is None:
+                raise RuntimeError(
+                    f"{label}: shortest selected source {source.source_id} "
+                    f"has {source.original_text_tokens} body tokens and cannot satisfy "
+                    f"the full-request input ceiling {args.max_input_tokens}; "
+                    "check the SCBench overflow-body budget and preserved questions")
+            selected[index] = prepared
+    print(f"[selection] {label}: scanned={scanned}, ids={[s.source_id for s in selected]}, "
+          f"body_tokens={[s.retained_text_tokens for s in selected]}", flush=True)
+    return selected
+
+
+def load_scbench_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
+    dataset_dir = resolve_dataset_dir(args.dataset_root, resolve_dataset_repo_for_source(args))
+    configs = ([args.dataset_config] if args.dataset_config else
+               list(dict.fromkeys(args.scbench_task_filter or DEFAULT_SCBENCH_TASKS)))
+    cap = args.scbench_samples_per_config
+    if cap and args.sample_limit > cap * len(configs):
+        raise ValueError("sample-limit exceeds SCBench task count x samples-per-config")
+    # Even allocation across explicitly selected tasks, without borrowing a
+    # missing task's quota from a different task.
+    quotas = {name: args.sample_limit // len(configs) + (i < args.sample_limit % len(configs))
+              for i, name in enumerate(configs)}
+    texts = []
+    for config, quota in quotas.items():
+        if not quota:
+            continue
+        dataset = _load_scbench_config_dataset(dataset_dir, config, args.dataset_split)
+
+        def candidates():
+            for index, row in ordered_dataset_rows(args, dataset, config):
+                context = scbench_context_text(config, row)
+                queries = extract_scbench_queries(row)
+                if not context or not queries:
+                    continue
+                yield SourceText(
+                    source_id=f"{config}_{row.get('id', row.get('_id', index))}",
+                    row_index=index, text=context, task_config=config,
+                    domain=str(row.get("category") or config),
+                    sub_domain=str(row.get("sub_domain") or ""),
+                    queries=queries, question=queries[0])
+
+        if args.scbench_source_ids:
+            if len(configs) != 1 or quota != len(args.scbench_source_ids):
+                raise ValueError("Fixed SCBench IDs require one task and sample-limit equal to the ID count")
+            requested = [f"{config}_{identity}" for identity in args.scbench_source_ids]
+            found = {}
+            for source in candidates():
+                if source.source_id not in requested:
+                    continue
+                if source.source_id in found:
+                    raise ValueError(f"Duplicate SCBench source ID: {source.source_id}")
+                prepared = prepare_ldqa_source(args, tokenizer, source)
+                if prepared is None:
+                    raise ValueError(f"Fixed source cannot satisfy the preparation budget: {source.source_id}")
+                found[source.source_id] = prepared
+            if set(found) != set(requested):
+                raise ValueError(f"Missing SCBench IDs: {sorted(set(requested) - set(found))}")
+            texts.extend(found[name] for name in requested)
+        else:
+            texts.extend(select_document_sources(args, tokenizer, candidates(), quota, config))
     return texts
 
 
-def load_sharegpt_source_texts(args: argparse.Namespace) -> list[SourceText]:
-    dataset_path = resolve_optional_dataset_path(
-        args,
-        default_relative_path=DEFAULT_SHAREGPT_RELATIVE_PATH,
-    )
-    if dataset_path is None or not dataset_path.exists():
-        default_path = args.dataset_root / DEFAULT_SHAREGPT_RELATIVE_PATH
-        raise FileNotFoundError(
-            "ShareGPT data source requires --dataset-path or a local "
-            f"{path_for_record(default_path)}. A common file name is "
-            f"{DEFAULT_SHAREGPT_FILENAME}."
-        )
-    payload = json.loads(dataset_path.read_text(encoding="utf-8"))
+def sharegpt_complete_pairs(conversation: Sequence[dict[str, str]]) -> tuple[list[dict[str, str]], list[list[dict[str, str]]]]:
+    messages = [dict(message) for message in conversation]
+    system = messages[:1] if messages and messages[0]["role"] == "system" else []
+    turns = messages[len(system):]
+    if len(turns) % 2:
+        raise ValueError("ShareGPT conversation has an incomplete user/assistant pair")
+    pairs = [turns[i:i + 2] for i in range(0, len(turns), 2)]
+    if any([m["role"] for m in pair] != ["user", "assistant"] for pair in pairs):
+        raise ValueError("ShareGPT conversation is not an alternating user/assistant trace")
+    return system, pairs
+
+
+def load_sharegpt_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
+    path = resolve_optional_dataset_path(args, default_relative_path=DEFAULT_SHAREGPT_RELATIVE_PATH)
+    if path is None or not path.is_file():
+        raise FileNotFoundError(f"Missing ShareGPT JSON: {path}")
+    payload = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(payload, Mapping):
-        for key in ("data", "train", "conversations"):
-            if isinstance(payload.get(key), list):
-                payload = payload[key]
-                break
+        payload = next((payload[key] for key in ("data", "train", "conversations")
+                        if isinstance(payload.get(key), list)), None)
     if not isinstance(payload, list):
-        raise RuntimeError(f"Unsupported ShareGPT JSON shape in {dataset_path}")
-    rows = list(payload)
-    rng = random.Random(args.seed)
-    if not getattr(args, "disable_dataset_shuffle", False):
-        rng.shuffle(rows)
-    texts: list[SourceText] = []
-    for row_idx, row in enumerate(rows):
-        if args.row_offset and row_idx < args.row_offset:
-            continue
-        if not isinstance(row, Mapping):
-            continue
-        conv = normalize_messages(row.get("conversations") or row.get("conversation") or row.get("messages"))
-        if len(conv) < 2 or not any(msg["role"] == "user" for msg in conv):
-            continue
-        transcript = messages_to_text(conv)
-        token_est = len(transcript.split())
-        if getattr(args, "sharegpt_min_turns", 0):
-            if sum(1 for msg in conv if msg["role"] == "user") < args.sharegpt_min_turns:
+        raise ValueError(f"Unsupported ShareGPT JSON shape: {path}")
+    needed = max(args.sharegpt_min_turns, args.mrc_min_history_turns + args.mrc_rounds)
+    count = args.mrc_session_count or args.sample_limit
+    ranked, pending = [], []
+
+    def consume() -> None:
+        if not pending:
+            return
+        # Batch CPU tokenization uses the tokenizer's native parallel encoder.
+        # Rank the final measured input, not an unused final reference answer.
+        encoded = tokenizer.apply_chat_template(
+            [requests[-1] for _, requests in pending], tokenize=True, return_dict=False,
+            add_generation_prompt=True, enable_thinking=False, truncation=True,
+            max_length=args.max_input_tokens + 1, tokenizer_kwargs={"return_attention_mask": False})
+        for (source, requests), ids in zip(pending, encoded):
+            score = len(ids)
+            if not args.min_input_tokens <= score <= args.max_input_tokens:
                 continue
-        texts.append(
-            SourceText(
-                source_id=str(row.get("id") or row.get("conversation_id") or f"sharegpt{row_idx:06d}"),
-                row_index=row_idx,
-                text=transcript,
-                domain="sharegpt",
-                length_label=str(token_est),
-                conversation=conv,
-            )
-        )
-        if len(texts) >= (args.mrc_session_count or args.sample_limit):
-            break
-    if not texts:
-        raise RuntimeError("No usable ShareGPT conversations were selected")
-    return texts
+            if len(ranked) == count and (-score, source.source_id) >= (-ranked[-1][0], ranked[-1][1].source_id):
+                continue
+            if any(existing.source_id == source.source_id for _, existing in ranked):
+                continue
+            sizes = [len(chat_token_ids(tokenizer, messages, args.max_input_tokens + 1)) for messages in requests[:-1]]
+            if any(size < args.min_input_tokens or size > args.max_input_tokens for size in sizes):
+                continue
+            ranked.append((score, source))
+            ranked.sort(key=lambda item: (-item[0], item[1].source_id))
+            del ranked[count:]
+        pending.clear()
 
-def load_longbench_source_texts(args: argparse.Namespace) -> list[SourceText]:
-    dataset_repo = resolve_dataset_repo_for_source(args)
-    dataset_dir = resolve_dataset_dir(args.dataset_root, dataset_repo)
-    dataset = load_local_dataset(dataset_dir, args.dataset_config, args.dataset_split)
+    for scanned, (index, row) in enumerate(ordered_dataset_rows(args, payload, "sharegpt"), 1):
+        if scanned % 5000 == 0:
+            print(f"[selection] ShareGPT: scanned={scanned}, candidates={len(ranked)}", flush=True)
+        conversation = normalize_messages(row.get("conversations") or row.get("conversation") or row.get("messages"))
+        try:
+            _, pairs = sharegpt_complete_pairs(conversation)
+            if len(pairs) < needed:
+                continue
+            requests = sharegpt_tail_requests(args, conversation)
+        except ValueError:
+            continue
+        source = SourceText(
+            source_id=str(row.get("id") or row.get("conversation_id") or f"sharegpt{index:06d}"),
+            row_index=index, text="", domain="sharegpt", conversation=conversation)
+        pending.append((source, requests))
+        if len(pending) == 32:
+            consume()
+    consume()
+    if len(ranked) != count:
+        raise RuntimeError("Not enough complete ShareGPT conversations fit the input ceiling and requested turns")
+    print(f"[selection] ShareGPT longest final inputs: {[(s.source_id, n) for n, s in ranked]}", flush=True)
+    return [source for _, source in ranked]
 
-    fallback_text_keys = args.prompt_fields or [
-        "context",
-        "input",
-        "question",
-        "query",
-        "passage",
-        "article",
-        "document",
-        "content",
-    ]
-    texts: list[SourceText] = []
-    for row_idx, row in enumerate(dataset):
-        if args.row_offset and row_idx < args.row_offset:
-            continue
-        row_dict = dict(row) if isinstance(row, dict) else dict(row)
-        raw_text = str(row_dict.get("context") or "").strip()
-        if not raw_text:
-            raw_text = row_text_value(row_dict, fallback_text_keys).strip()
-        if not raw_text.strip():
-            continue
-        texts.append(
-            SourceText(
-                source_id=str(row_dict.get("_id") or f"row{row_idx:06d}"),
-                row_index=row_idx,
-                text=raw_text.strip(),
-                domain=str(row_dict.get("domain") or ""),
-                sub_domain=str(row_dict.get("sub_domain") or ""),
-                difficulty=str(row_dict.get("difficulty") or ""),
-                length_label=str(row_dict.get("length") or ""),
-                question=str(row_dict.get("question") or ""),
-                choice_a=longbench_choice_value(row_dict, "a"),
-                choice_b=longbench_choice_value(row_dict, "b"),
-                choice_c=longbench_choice_value(row_dict, "c"),
-                choice_d=longbench_choice_value(row_dict, "d"),
-                answer=str(row_dict.get("answer") or ""),
-            )
-        )
-        if len(texts) >= args.sample_limit:
-            break
-    if not texts:
-        raise RuntimeError("No usable LongBench source texts were selected")
-    return texts
+
+def load_longbench_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
+    directory = resolve_dataset_dir(args.dataset_root, resolve_dataset_repo_for_source(args))
+    dataset = load_local_dataset(directory, args.dataset_config, args.dataset_split)
+
+    def candidates():
+        for index, row in ordered_dataset_rows(args, dataset, "longbench"):
+            context, question = str(row.get("context") or "").strip(), str(row.get("question") or "").strip()
+            if not context or not question:
+                continue
+            yield SourceText(
+                source_id=str(row.get("_id") or f"row{index:06d}"), row_index=index, text=context,
+                domain=str(row.get("domain") or ""), sub_domain=str(row.get("sub_domain") or ""),
+                difficulty=str(row.get("difficulty") or ""), length_label=str(row.get("length") or ""),
+                question=question, choice_a=longbench_choice_value(row, "a"),
+                choice_b=longbench_choice_value(row, "b"), choice_c=longbench_choice_value(row, "c"),
+                choice_d=longbench_choice_value(row, "d"), answer=str(row.get("answer") or ""))
+
+    return select_document_sources(args, tokenizer, candidates(), args.sample_limit, "LongBench-v2")
 
 
 def make_synthetic_source_texts(
     args: argparse.Namespace, tokenizer: Any, *, target_tokens: int
 ) -> list[SourceText]:
     texts: list[SourceText] = []
-    count = int(args.sample_limit)
+    count = int((args.mrc_session_count or args.sample_limit)
+                if args.workload == "multi-round-chat" else args.sample_limit)
     for idx in range(count):
         texts.append(
             SourceText(
@@ -1693,20 +1710,83 @@ def make_synthetic_source_texts(
 
 
 def load_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
+    if args.source_manifest:
+        return load_selected_sources(args, tokenizer)
     if args.data_source == "longbench":
-        return load_longbench_source_texts(args)
+        return load_longbench_source_texts(args, tokenizer)
     if args.data_source == "scbench":
-        return load_scbench_source_texts(args)
+        return load_scbench_source_texts(args, tokenizer)
     if args.data_source == "sharegpt":
-        return load_sharegpt_source_texts(args)
+        return load_sharegpt_source_texts(args, tokenizer)
     if args.data_source == "synthetic":
         target_tokens = (
             (args.ldqa_document_length or DEFAULT_LDQA_DOCUMENT_LENGTH)
             if args.workload == "long-doc-qa"
-            else args.mrc_chat_history_length
+            else args.mrc_chat_history_length or args.max_input_tokens
         )
-        return make_synthetic_source_texts(args, tokenizer, target_tokens=target_tokens)
+        sources = make_synthetic_source_texts(args, tokenizer, target_tokens=target_tokens)
+        if args.workload == "long-doc-qa":
+            return select_document_sources(args, tokenizer, sources, args.sample_limit, "synthetic QA")
+        return sources
     raise ValueError(f"Unsupported data source: {args.data_source}")
+
+
+def source_selection_spec(args: argparse.Namespace) -> dict[str, Any]:
+    spec = {"version": 2, "model": args.model_name, "source": args.data_source, "workload": args.workload,
+            "max_input_tokens": args.max_input_tokens, "min_input_tokens": args.min_input_tokens,
+            "sample_limit": args.sample_limit, "seed": args.seed,
+            "dataset_split": args.dataset_split, "dataset_config": args.dataset_config,
+            "row_offset": args.row_offset, "shuffle": not args.disable_dataset_shuffle}
+    if args.workload == "long-doc-qa":
+        spec.update(queries_per_document=args.ldqa_query_per_document,
+                    max_queries_per_document=args.ldqa_max_queries_per_document,
+                    document_cap=args.ldqa_document_length, question_reserve=args.ldqa_question_token_reserve)
+    else:
+        spec.update(minimum_history_turns=args.mrc_min_history_turns, measured_rounds=args.mrc_rounds,
+                    minimum_turns=args.sharegpt_min_turns, session_count=args.mrc_session_count)
+    if args.data_source == "longbench":
+        spec.update(selection="nearest_original_body", target_body_tokens=args.longbench_target_tokens)
+    if args.data_source == "scbench":
+        spec.update(selection="fixed_original_ids" if args.scbench_source_ids else "shortest_original_per_task",
+                    tasks=list(args.scbench_task_filter), samples_per_task=args.scbench_samples_per_config,
+                    source_ids=args.scbench_source_ids,
+                    overflow_body_tokens=args.scbench_overflow_body_tokens)
+    if args.data_source == "sharegpt":
+        spec.update(selection="longest_complete_tail_requests")
+    return spec
+
+
+def load_selected_sources(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
+    path = resolve_workspace_path(args.source_manifest)
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if manifest.get("schema_version") != 2 or manifest.get("selection_spec") != source_selection_spec(args):
+        raise ValueError(f"Fixed source selection differs from current settings: {path}; prepare a new manifest")
+    if manifest.get("tokenizer_class") != type(tokenizer).__name__:
+        raise ValueError("Tokenizer class differs from the fixed source selection")
+    sources = [SourceText(**row) for row in manifest["sources"]]
+    expected = (args.mrc_session_count or args.sample_limit) if args.workload == "multi-round-chat" else args.sample_limit
+    if len(sources) != expected or len({source.source_id for source in sources}) != expected:
+        raise ValueError("Fixed selection has missing or duplicate source IDs")
+    if args.data_source == "scbench" and args.scbench_source_ids:
+        tasks = [args.dataset_config] if args.dataset_config else args.scbench_task_filter
+        if len(tasks) != 1 or [s.source_id for s in sources] != [f"{tasks[0]}_{i}" for i in args.scbench_source_ids]:
+            raise ValueError("Fixed SCBench manifest does not contain the requested IDs in order")
+    for index, source in enumerate(sources):
+        if args.workload == "long-doc-qa":
+            actual = len(tokenizer.encode(source.text, add_special_tokens=False))
+            if (source.retained_text_tokens != actual or type(source.original_text_tokens) is not int
+                    or source.original_text_tokens < actual or ldqa_query_count(args, source) == 0):
+                raise ValueError("Tokenizer differs from the fixed document selection")
+            if source.original_text_tokens != actual and not (
+                    args.data_source == "scbench" and 0 < actual <= args.scbench_overflow_body_tokens):
+                raise ValueError("Cropped document is inconsistent with the source selection policy")
+            document_record(args, tokenizer, source, None)
+            for query in range(ldqa_query_count(args, source)):
+                document_record(args, tokenizer, source, query)
+        else:
+            prepare_mrc_session(args, tokenizer, source, index)
+    print(f"[selection] fixed sources loaded: {path}")
+    return sources
 
 
 def longbench_question_block(source: SourceText, *, query_idx: int | None = None) -> str:
@@ -1783,11 +1863,12 @@ def ldqa_document_token_budget(args: argparse.Namespace) -> int | None:
 
 def ldqa_query_count(args: argparse.Namespace, source: SourceText) -> int:
     floor = args.ldqa_query_per_document
-    available = len(source.queries) if source.queries else 0
-    cap = int(getattr(args, "ldqa_max_queries_per_document", 0) or 0)
-    if available:
-        upper = available if cap <= 0 else min(available, cap)
-        return max(floor, upper)
+    available = len(source.queries)
+    cap = int(args.ldqa_max_queries_per_document or 0)
+    if args.data_source == "scbench":
+        if available < floor:
+            return 0
+        return min(available, cap) if cap else available
     return floor
 
 
@@ -1796,90 +1877,119 @@ def ldqa_dataset_config_label(args: argparse.Namespace, source: SourceText) -> s
     return f"long-doc-qa/{args.data_source}/{task}/{args.ldqa_shuffle_policy}"
 
 
-def source_document_for_ldqa(
-    args: argparse.Namespace, tokenizer: Any, source: SourceText
-) -> tuple[str, int]:
-    return truncate_prompt(tokenizer, source.text, ldqa_document_token_budget(args))
+def fit_text_prefix(tokenizer: Any, text: str, limit: int, fits: Any) -> tuple[str, int, int]:
+    """Crop only the designated body; check the complete templated requests."""
+    tokens = tokenizer.encode(text, add_special_tokens=False)
+    upper = min(len(tokens), max(0, limit))
+
+    def prefix(size: int) -> str:
+        return text if size == len(tokens) else tokenizer.decode(tokens[:size], skip_special_tokens=False)
+
+    candidate = prefix(upper)
+    if fits(candidate):
+        return candidate, len(tokens), len(tokenizer.encode(candidate, add_special_tokens=False))
+    if not fits(""):
+        raise ValueError("Input cap cannot fit the preserved question/template or conversation turns")
+    lo, hi, best = 0, upper - 1, ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = prefix(mid)
+        if fits(candidate):
+            best, lo = candidate, mid + 1
+        else:
+            hi = mid - 1
+    # Tokenizer decode/re-encode is not assumed to preserve token counts exactly.
+    if not fits(best):
+        raise ValueError("Tokenized body exceeds its full-request budget")
+    return best, len(tokens), len(tokenizer.encode(best, add_special_tokens=False))
+
+
+def prepare_ldqa_source(args: argparse.Namespace, tokenizer: Any, source: SourceText) -> SourceText | None:
+    count = ldqa_query_count(args, source)
+    if count == 0 or (args.data_source == "longbench" and not source.question):
+        return None
+    questions = [source_question_block(args, source, i) for i in range(count)]
+
+    def lengths(document: str) -> list[int]:
+        fill = compose_ldqa_document_prefix(source=source, document=document)
+        return [count_messages_tokens(tokenizer, [{"role": "user", "content": text}])
+                for text in [fill, *(fill + question for question in questions)]]
+
+    if args.data_source != "synthetic":
+        # Rank original SCBench bodies first; only an over-budget selected
+        # record may be cropped. LongBench remains original-only.
+        actual_lengths = lengths(source.text)
+        if (max(actual_lengths) > args.max_input_tokens and args.data_source == "scbench"
+                and args.scbench_overflow_body_tokens > 0):
+            limit = min(args.scbench_overflow_body_tokens, args.max_input_tokens)
+            try:
+                document, original, retained = fit_text_prefix(
+                    tokenizer, source.text, limit,
+                    lambda body: len(tokenizer.encode(body, add_special_tokens=False)) <= limit
+                    and max(lengths(body)) <= args.max_input_tokens)
+            except ValueError:
+                return None
+            if retained == 0 or min(lengths(document)) < args.min_input_tokens:
+                return None
+            return replace(source, text=document, original_text_tokens=original, retained_text_tokens=retained)
+        if min(actual_lengths) < args.min_input_tokens or max(actual_lengths) > args.max_input_tokens:
+            return None
+        size = source.original_text_tokens
+        if size is None:
+            size = len(tokenizer.encode(source.text, add_special_tokens=False))
+        return replace(source, original_text_tokens=size, retained_text_tokens=size)
+    limit = min(args.max_input_tokens, ldqa_document_token_budget(args) or args.max_input_tokens)
+    try:
+        document, original, retained = fit_text_prefix(
+            tokenizer, source.text, limit,
+            lambda body: max(lengths(body)) <= args.max_input_tokens)
+    except ValueError:
+        return None
+    if min(lengths(document)) < args.min_input_tokens:
+        return None
+    return replace(source, text=document, original_text_tokens=original, retained_text_tokens=retained)
+
+
+def document_record(args: argparse.Namespace, tokenizer: Any, source: SourceText, query: int | None) -> PromptRecord:
+    if source.retained_text_tokens is None:
+        raise ValueError("Document must be prepared before constructing fill/reuse requests")
+    prompt = compose_ldqa_document_prefix(source=source, document=source.text)
+    if query is not None:
+        prompt += source_question_block(args, source, query)
+    messages = [{"role": "user", "content": prompt}]
+    tokens = count_messages_tokens(tokenizer, messages)
+    if not args.min_input_tokens <= tokens <= args.max_input_tokens:
+        raise ValueError(f"Prepared document request length outside target band: {tokens}")
+    return PromptRecord(
+        prompt_id=f"fill_{source.source_id}" if query is None else f"ldqa_{source.source_id}_q{query:02d}",
+        dataset_row_index=source.row_index,
+        dataset_config=ldqa_dataset_config_label(args, source),
+        dataset_split=args.dataset_split if args.data_source in {"longbench", "scbench"} else "synthetic",
+        prompt=prompt, messages=messages, input_tokens=tokens,
+        input_preparation="document_prefix_crop" if source.original_text_tokens != source.retained_text_tokens else "document_original",
+        source_text_tokens=source.original_text_tokens, retained_text_tokens=source.retained_text_tokens)
 
 
 def make_long_doc_qa_prompt_records(
     args: argparse.Namespace, tokenizer: Any, source_texts: Sequence[SourceText]
 ) -> list[PromptRecord]:
-    per_doc_records: list[list[PromptRecord]] = []
-    for doc_idx, source in enumerate(source_texts):
-        document, _ = source_document_for_ldqa(args, tokenizer, source)
-        max_queries = ldqa_query_count(args, source)
-        doc_records: list[PromptRecord] = []
-        for query_idx in range(max_queries):
-            question = source_question_block(args, source, query_idx)
-            prompt = compose_ldqa_prompt(
-                source=source,
-                document=document,
-                question=question,
-            )
-            prompt, input_tokens = truncate_prompt(tokenizer, prompt, args.max_input_tokens)
-            if args.min_input_tokens and input_tokens < args.min_input_tokens:
-                continue
-            split_name = args.dataset_split if args.data_source in {"longbench", "scbench"} else "synthetic"
-            doc_records.append(
-                make_single_user_prompt_record(
-                    prompt_id=f"ldqa_{source.source_id}_q{query_idx:02d}",
-                    dataset_row_index=source.row_index,
-                    dataset_config=ldqa_dataset_config_label(args, source),
-                    dataset_split=split_name,
-                    prompt=prompt,
-                    input_tokens=input_tokens,
-                )
-            )
-        if doc_records:
-            per_doc_records.append(doc_records)
-    if not per_doc_records:
-        raise RuntimeError("No usable long-doc-qa prompts were generated")
-
+    per_doc = [[document_record(args, tokenizer, source, q)
+                for q in range(ldqa_query_count(args, source))] for source in source_texts]
+    if not per_doc or not all(per_doc):
+        raise RuntimeError("No usable long-doc-qa questions were selected")
     if args.ldqa_shuffle_policy == "tile":
-        records = []
-        max_q = max(len(doc_records) for doc_records in per_doc_records)
-        for q in range(max_q):
-            for doc_records in per_doc_records:
-                if q < len(doc_records):
-                    records.append(doc_records[q])
-    else:
-        records = [record for doc_records in per_doc_records for record in doc_records]
-        if args.ldqa_shuffle_policy == "random":
-            rng = random.Random(args.seed)
-            rng.shuffle(records)
+        return [records[q] for q in range(max(map(len, per_doc))) for records in per_doc if q < len(records)]
+    records = [record for group in per_doc for record in group]
+    if args.ldqa_shuffle_policy == "random":
+        random.Random(args.seed).shuffle(records)
     return records
 
 
 def make_ldqa_fill_prompt_records(
-    args: argparse.Namespace,
-    tokenizer: Any,
-    source_texts: Sequence[SourceText],
+    args: argparse.Namespace, tokenizer: Any, source_texts: Sequence[SourceText]
 ) -> list[PromptRecord]:
-    """Build the measured document-prime round used by LMCache long-doc-qa."""
-    records: list[PromptRecord] = []
-    split_name = (
-        args.dataset_split
-        if args.data_source in {"longbench", "scbench"}
-        else "synthetic"
-    )
-    for source in source_texts:
-        document, _ = source_document_for_ldqa(args, tokenizer, source)
-        prompt = compose_ldqa_document_prefix(source=source, document=document)
-        prompt, input_tokens = truncate_prompt(tokenizer, prompt, args.max_input_tokens)
-        records.append(
-            make_single_user_prompt_record(
-                prompt_id=f"fill_{source.source_id}",
-                dataset_row_index=source.row_index,
-                dataset_config=ldqa_dataset_config_label(args, source),
-                dataset_split=split_name,
-                prompt=prompt,
-                input_tokens=input_tokens,
-            )
-        )
-    if not records:
-        raise RuntimeError("No usable long-doc-qa fill prompts were generated")
-    return records
+    # The exact same prepared body is used by fill and every question.
+    return [document_record(args, tokenizer, source, None) for source in source_texts]
 
 
 def make_engine_warmup_prompt_records(
@@ -1920,6 +2030,7 @@ def make_engine_warmup_prompt_records(
                 prompt=messages_to_text(messages),
                 messages=messages,
                 input_tokens=input_tokens,
+                input_preparation="engine_warmup",
             )
         )
     return records
@@ -2312,6 +2423,12 @@ def chat_completion(
                       tokens, usage.get("prompt_tokens"), tpot, finish_reason)
 
 
+def request_input_metadata(prompt: PromptRecord) -> dict[str, Any]:
+    return {name: getattr(prompt, name) for name in (
+        "input_preparation", "source_text_tokens", "retained_text_tokens",
+        "previous_request_shared_tokens", "chunk_aligned_shared_tokens", "history_turns", "source_round_index")}
+
+
 def run_one_request(
     *,
     args: argparse.Namespace,
@@ -2331,11 +2448,16 @@ def run_one_request(
 ) -> tuple[RequestMetric, str]:
     started_ns = time.time_ns()
     t0 = time.perf_counter()
+    completion: Completion | None = None
     try:
         completion = chat_completion(base_url=base_url, model_name=model_name,
             messages=prompt.messages, max_tokens=max_tokens, temperature=temperature,
             timeout_s=timeout_s, stream=stream, seed=args.seed)
         output_text, ttft_ms = completion.text, completion.ttft_ms
+        if type(completion.prompt_tokens) is not int or completion.prompt_tokens != prompt.input_tokens:
+            raise RuntimeError(
+                f"Client/server prompt token mismatch: client={prompt.input_tokens}, "
+                f"engine={completion.prompt_tokens}; check tokenizer and chat-template settings")
         latency_ms = (time.perf_counter() - t0) * 1000.0
         output_tokens = completion.output_tokens
         return RequestMetric(
@@ -2365,6 +2487,7 @@ def run_one_request(
             input_trace_sha256=hashlib.sha256(json.dumps(prompt.messages, sort_keys=True).encode()).hexdigest(),
             started_at_unix_ns=started_ns,
             finished_at_unix_ns=time.time_ns(),
+            **request_input_metadata(prompt),
         ), output_text
     except Exception as exc:
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -2389,6 +2512,8 @@ def run_one_request(
             error=repr(exc),
             started_at_unix_ns=started_ns,
             finished_at_unix_ns=time.time_ns(),
+            engine_prompt_tokens=None if completion is None else completion.prompt_tokens,
+            **request_input_metadata(prompt),
         ), ""
 
 
@@ -2847,17 +2972,7 @@ def make_bftc_delta_metrics(
 
 
 
-def user_messages_from_conversation(source: SourceText) -> list[str]:
-    return [msg["content"] for msg in source.conversation if msg.get("role") == "user" and msg.get("content")]
 
-
-def sharegpt_prefill_messages(args: argparse.Namespace, source: SourceText) -> list[dict[str, str]]:
-    messages: list[dict[str, str]] = []
-    max_messages = max(0, int(getattr(args, "mrc_prefill_turns", 0))) * 2
-    for msg in source.conversation[:max_messages]:
-        if msg.get("role") in {"user", "assistant", "system"} and msg.get("content"):
-            messages.append({"role": msg["role"], "content": msg["content"]})
-    return messages
 
 
 def build_mrc_order(args: argparse.Namespace, session_count: int) -> list[tuple[int, int]]:
@@ -2884,89 +2999,94 @@ def build_mrc_order(args: argparse.Namespace, session_count: int) -> list[tuple[
         return out
     return pairs
 
-def make_multi_round_session_messages(
-    args: argparse.Namespace,
-    tokenizer: Any,
-    session_idx: int,
-    source_texts: Sequence[SourceText],
-) -> list[dict[str, str]]:
-    source = source_texts[session_idx % len(source_texts)]
-    if args.data_source == "sharegpt" and source.conversation:
-        prefill = sharegpt_prefill_messages(args, source)
-        if prefill:
-            return prefill
-        return [
-            {
-                "role": "system",
-                "content": (
-                    "You are a concise assistant continuing a ShareGPT-style "
-                    f"session {source.source_id}."
-                ),
-            }
-        ]
+def sharegpt_tail_requests(args: argparse.Namespace, conversation: Sequence[dict[str, str]]) -> list[list[dict[str, str]]]:
+    system, pairs = sharegpt_complete_pairs(conversation)
+    initial = len(pairs) - args.mrc_rounds
+    if initial < args.mrc_min_history_turns or len(pairs) < args.sharegpt_min_turns:
+        raise ValueError("ShareGPT trace has too few original turns; cycling is not allowed")
+    history = system + [message for pair in pairs[:initial] for message in pair]
+    requests = []
+    for pair in pairs[initial:]:
+        requests.append(history + [pair[0]])
+        history = history + pair
+    return requests
 
-    shared_source, _ = truncate_prompt(tokenizer, source.text, args.mrc_shared_prompt_length)
-    history_source, _ = truncate_prompt(tokenizer, source.text, args.mrc_chat_history_length)
-    if args.data_source == "synthetic":
-        shared = shared_source
-        history = history_source
+
+def prepare_mrc_session(
+    args: argparse.Namespace, tokenizer: Any, source: SourceText, session_index: int
+) -> list[PromptRecord]:
+    original = retained = None
+    if args.data_source == "sharegpt":
+        _, pairs = sharegpt_complete_pairs(source.conversation)
+        initial_turns = len(pairs) - args.mrc_rounds
+        requests = sharegpt_tail_requests(args, source.conversation)
+        policy = "real_conversation_tail_unpadded"
+    elif args.data_source == "synthetic":
+        initial_turns = 1
+        shared = synthetic_text_for_tokens(
+            tokenizer, args.mrc_shared_prompt_length, "Shared context across synthetic sessions.")
+        users = [
+            f"Round {index} question for session {session_index}:\n" + synthetic_text_for_tokens(
+                tokenizer, args.mrc_user_input_length,
+                f"Follow-up user query for session {session_index}, round {index}.")
+            for index in range(args.mrc_rounds)]
+
+        def requests_for(body: str) -> list[list[dict[str, str]]]:
+            history = [
+                {"role": "system", "content": "Use the following shared context:\n" + shared},
+                {"role": "user", "content": f"Earlier context for session {session_index}:\n" + body},
+                {"role": "assistant", "content": "I have read the context and am ready for questions."},
+            ]
+            requests = []
+            for user in users:
+                messages = history + [{"role": "user", "content": user}]
+                requests.append(messages)
+                history = messages + [{"role": "assistant", "content": "Acknowledged. Continue with the next question."}]
+            return requests
+
+        body, original, retained = fit_text_prefix(
+            tokenizer, source.text, args.max_input_tokens,
+            lambda text: all(count_messages_tokens(tokenizer, m) <= args.max_input_tokens
+                             for m in requests_for(text)))
+        requests = requests_for(body)
+        policy = "synthetic_history_prefit_all_rounds"
     else:
-        shared = f"{args.data_source} source {source.source_id} shared context:\n{shared_source}"
-        history = f"{args.data_source} source {source.source_id} prior chat context:\n{history_source}"
-    return [
-        {
-            "role": "system",
-            "content": (
-                "You are a concise assistant in a multi-round benchmark. "
-                f"{shared}"
-            ),
-        },
-        {
-            "role": "user",
-            "content": f"Earlier user context for session {session_idx}:\n{history}",
-        },
-        {
-            "role": "assistant",
-            "content": (
-                "I have read the previous context and will answer follow-up "
-                "questions consistently."
-            ),
-        },
-    ]
+        raise ValueError("Multi-round chat requires synthetic or ShareGPT source conversations")
 
-
-def make_multi_round_user_message(
-    args: argparse.Namespace,
-    tokenizer: Any,
-    session_idx: int,
-    round_idx: int,
-    source_texts: Sequence[SourceText],
-) -> str:
-    source = source_texts[session_idx % len(source_texts)]
-    if args.data_source == "sharegpt" and source.conversation:
-        user_turns = user_messages_from_conversation(source)
-        offset = max(0, int(getattr(args, "mrc_prefill_turns", 0)))
-        if user_turns:
-            return user_turns[(offset + round_idx) % len(user_turns)]
-    if args.data_source == "synthetic":
-        body = synthetic_text_for_tokens(
-            tokenizer,
-            args.mrc_user_input_length,
-            f"Follow-up user query for session {session_idx}, round {round_idx}.",
-        )
-    elif args.data_source == "longbench":
-        body = longbench_question_block(source, query_idx=round_idx)
-    else:
-        body = source_question_block(args, source, round_idx)
-    return (
-        f"Round {round_idx} follow-up question for session {session_idx}:\n"
-        f"{body}\n\nPlease answer with useful details."
-    )
+    records = []
+    previous_ids = None
+    for index, messages in enumerate(requests):
+        ids = chat_token_ids(tokenizer, messages)
+        if not args.min_input_tokens <= len(ids) <= args.max_input_tokens:
+            raise ValueError(f"Conversation request outside input target band: {len(ids)} tokens")
+        shared = None
+        if previous_ids is not None:
+            shared = 0
+            for left, right in zip(previous_ids, ids):
+                if left != right:
+                    break
+                shared += 1
+        records.append(PromptRecord(
+            prompt_id=f"mrc_session{session_index:04d}_round{index:03d}",
+            dataset_row_index=source.row_index,
+            dataset_config=f"multi-round-chat/{args.data_source}/{args.mrc_schedule_policy}",
+            dataset_split=args.data_source, prompt=messages_to_text(messages),
+            messages=messages, input_tokens=len(ids), input_preparation=policy,
+            source_text_tokens=original, retained_text_tokens=retained,
+            history_turns=initial_turns + index,
+            source_round_index=initial_turns + index + 1 if args.data_source == "sharegpt" else None,
+            previous_request_shared_tokens=shared,
+            chunk_aligned_shared_tokens=None if shared is None else shared // args.lmcache_chunk_size * args.lmcache_chunk_size))
+        previous_ids = ids
+    return records
 
 
 def build_mrc_batches(args: argparse.Namespace, tokenizer: Any, source_texts: Sequence[SourceText]) -> list[list[PromptRecord]]:
     session_count = args.mrc_session_count or args.sample_limit
-    sessions = [make_multi_round_session_messages(args, tokenizer, index, source_texts) for index in range(session_count)]
+    if len(source_texts) != session_count:
+        raise ValueError("Each MRC session requires a distinct selected source; recycling is not allowed")
+    sessions = [prepare_mrc_session(args, tokenizer, source, index)
+                for index, source in enumerate(source_texts)]
     order = build_mrc_order(args, session_count)
     batches = []
     index = 0
@@ -2977,20 +3097,8 @@ def build_mrc_batches(args: argparse.Namespace, tokenizer: Any, source_texts: Se
             if session in used:
                 break
             used.add(session)
-            source = source_texts[session % len(source_texts)]
-            user = make_multi_round_user_message(args, tokenizer, session, round_index, source_texts)
-            messages, tokens = fit_messages_to_max_input(tokenizer,
-                sessions[session] + [{"role": "user", "content": user}], args.max_input_tokens)
-            batch.append(PromptRecord(
-                prompt_id=f"mrc_session{session:04d}_round{round_index:03d}_req{index:05d}",
-                dataset_row_index=source.row_index,
-                dataset_config=f"multi-round-chat/{args.data_source}/{args.mrc_schedule_policy}",
-                dataset_split=args.data_source, prompt=messages_to_text(messages),
-                messages=messages, input_tokens=tokens))
-            references = [turn["content"] for turn in source.conversation if turn["role"] == "assistant"]
-            offset = args.mrc_prefill_turns + round_index
-            reference = references[offset % len(references)] if references else "Acknowledged. Continue with the next question."
-            sessions[session] += [{"role": "user", "content": user}, {"role": "assistant", "content": reference}]
+            record = sessions[session][round_index]
+            batch.append(replace(record, prompt_id=f"{record.prompt_id}_req{index:05d}"))
             index += 1
         batches.append(batch)
     return batches
@@ -3989,8 +4097,6 @@ def build_vllm_command(args: argparse.Namespace, model_dir: Path) -> list[str]:
         cmd.extend(["--max-model-len", str(args.max_model_len)])
     if args.gpu_memory_utilization is not None:
         cmd.extend(["--gpu-memory-utilization", str(args.gpu_memory_utilization)])
-    if args.kv_cache_memory_bytes is not None:
-        cmd.extend(["--kv-cache-memory-bytes", str(args.kv_cache_memory_bytes)])
     if args.tensor_parallel_size is not None:
         cmd.extend(["--tensor-parallel-size", str(args.tensor_parallel_size)])
     cmd.extend(args.server_extra_args)
@@ -4042,6 +4148,37 @@ def build_sglang_command(
     return cmd
 
 
+def read_engine_kv_capacity(args: argparse.Namespace, engine: str) -> dict[str, Any]:
+    result: dict[str, Any] = {"engine": engine, "source": "vllm:cache_config_info",
+                             "gpu_memory_utilization_override": args.gpu_memory_utilization,
+                             "records": [], "allocated_kv_bytes": None,
+                             "note": "Exact KV allocation bytes are not exposed here; do not derive them from token count for hybrid models"}
+    if engine != "vllm":
+        result["source"] = None
+        return result
+    try:
+        from prometheus_client.parser import text_string_to_metric_families
+        with urllib.request.urlopen(f"http://{args.host}:{args.port}/metrics", timeout=10) as response:
+            body = response.read().decode("utf-8")
+        for family in text_string_to_metric_families(body):
+            for sample in family.samples:
+                if sample.name != "vllm:cache_config_info":
+                    continue
+                record: dict[str, Any] = {"engine_index": sample.labels.get("engine"),
+                                          "cache_dtype": sample.labels.get("cache_dtype")}
+                for key, convert in (("num_gpu_blocks", int), ("block_size", int),
+                                     ("kv_cache_size_tokens", int), ("kv_cache_max_concurrency", float),
+                                     ("gpu_memory_utilization", float)):
+                    value = sample.labels.get(key)
+                    record[key] = None if value in (None, "None", "") else convert(value)
+                result["records"].append(record)
+        if not result["records"]:
+            result["unavailable_reason"] = "Engine did not expose cache_config_info"
+    except (OSError, ValueError, ImportError) as error:
+        result["unavailable_reason"] = str(error)
+    return result
+
+
 def load_tokenizer_for_counting(model_dir: Path, trust_remote_code: bool) -> Any:
     try:
         from transformers import AutoTokenizer
@@ -4067,6 +4204,7 @@ def run_engine_scenario(
     source_texts: Sequence[SourceText],
     output_dir: Path,
     tokenizer: Any,
+    prepared_mrc_batches: list[list[PromptRecord]] | None = None,
 ) -> tuple[list[IterationMetric], list[RequestMetric], dict[str, Any]]:
     bftc_enabled = scenario == "bftc"
     scenario_dir = output_dir / args.token_pair_label / scenario
@@ -4146,6 +4284,8 @@ def run_engine_scenario(
         )
         settle_lmcache_storage(args)
         warmup_cleanup = clear_lmcache_l1_after_engine_warmup(args)
+        engine_kv_capacity = read_engine_kv_capacity(args, engine)
+        write_json(scenario_dir / "engine_kv_capacity.json", engine_kv_capacity)
 
         all_iter: list[IterationMetric] = []
         all_req: list[RequestMetric] = []
@@ -4161,7 +4301,9 @@ def run_engine_scenario(
         previous_lmcache_status["benchmark_lookup_counters"] = read_lookup_counters(args, fresh_server=True)
         continuous_started_at: float | None = None
         continuous_ok_request_count = 0
-        mrc_batches = build_mrc_batches(args, tokenizer, source_texts) if args.workload == "multi-round-chat" else None
+        mrc_batches = prepared_mrc_batches
+        if args.workload == "multi-round-chat" and mrc_batches is None:
+            raise ValueError("MRC trace must be prepared before starting serving processes")
 
         def append_measured_pass(
             *,
@@ -4260,15 +4402,6 @@ def run_engine_scenario(
                     handle.write(json.dumps({"scenario": scenario, "phase": phase, "iteration": iteration,
                                              "recorded_at_unix_ns": time.time_ns(),
                                              "status": status}, ensure_ascii=False) + "\n")
-                if phase == "reuse" and args.cache_state in ("l1", "l2"):
-                    delta = lookup_delta(status, previous_lmcache_status)
-                    other = "l2" if args.cache_state == "l1" else "l1"
-                    if delta is None or delta[args.cache_state] <= 0 or delta[other] != 0:
-                        raise RuntimeError(f"Invalid controlled {args.cache_state} probe: token counters={delta}")
-                if args.cache_state == "cold":
-                    delta = lookup_delta(status, previous_lmcache_status)
-                    if delta is None or delta["l1"] + delta["l2"] != 0:
-                        raise RuntimeError(f"Invalid controlled cold probe: token counters={delta}")
                 previous_lmcache_status = status
 
         if args.workload == "long-doc-qa":
@@ -4278,10 +4411,6 @@ def run_engine_scenario(
                 )
             for iteration in range(1, args.iters + 1):
                 is_fill = iteration == 1
-                if not is_fill and args.cache_state == "l2":
-                    # Drain is complete after fill. Clear L1 only; preserve the committed FS tier.
-                    previous_lmcache_status = clear_lmcache_l1_after_engine_warmup(args).status
-                    previous_lmcache_status["benchmark_lookup_counters"] = read_lookup_counters(args)
                 append_measured_pass(
                     phase="fill" if is_fill else "reuse",
                     storage_mode="quiescent",
@@ -4321,6 +4450,7 @@ def run_engine_scenario(
             "quiescent" if args.workload == "long-doc-qa" else "continuous"
         )
         scenario_manifest = {
+            "engine_kv_capacity": engine_kv_capacity,
             "scenario": scenario,
             "engine": engine,
             "workload": args.workload,
@@ -4371,6 +4501,8 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--dataset-repo", type=str, default=None, **hidden)
     parser.add_argument("--dataset-path", type=str, default=None, help="Local dataset file path for ShareGPT/custom JSON/JSONL sources.")
     parser.add_argument("--dataset-config", type=str, default=None, **hidden)
+    parser.add_argument("--source-manifest", type=str, default=None,
+                        help="Fixed prepared source JSON; required by real-data matrix cases")
     parser.add_argument("--dataset-split", type=str, default=DEFAULT_DATASET_SPLIT, **hidden)
     parser.add_argument(
         "--workload",
@@ -4391,7 +4523,8 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "sharegpt uses ShareGPT conversation JSON for multi-round-chat."
         ),
     )
-    parser.add_argument("--sample-limit", type=positive_int, default=8)
+    parser.add_argument("--sample-limit", type=positive_int, default=None,
+                        help="Source count; default one per SCBench task, otherwise eight")
     parser.add_argument("--row-offset", type=nonnegative_int, default=0, **hidden)
     parser.add_argument("--seed", type=int, default=42, **hidden)
     parser.add_argument("--disable-dataset-shuffle", action="store_true", **hidden)
@@ -4422,13 +4555,8 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--request-concurrency", type=positive_int, default=1)
-    parser.add_argument("--kv-cache-memory-bytes", type=positive_int, default=None,
-                        help="Explicit vLLM GPU KV cache budget, held fixed across paired scenarios")
     parser.add_argument("--prefetch-policy", choices=("default", "retain"), default="default",
                         help="Native LMCache L2 policy, identical for raw and BFTC scenarios")
-    parser.add_argument("--cache-state", choices=("natural", "cold", "l1", "l2"), default="natural")
-    parser.add_argument("--synthetic-prefix-fraction", type=float, default=None,
-                        help="Target prefilled prefix fraction; actual token-prefix overlap is recorded, not assumed hit rate")
     parser.add_argument("--request-timeout-s", type=positive_float, default=900.0, **hidden)
     parser.add_argument("--no-stream", dest="stream", action="store_false", default=True, **hidden)
     parser.add_argument("--trust-remote-code", action="store_true", **hidden)
@@ -4439,6 +4567,10 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--served-model-name", type=str, default=None, **hidden)
     parser.add_argument("--cuda-visible-devices", type=str, default=None, **hidden)
     parser.add_argument("--max-model-len", type=positive_int, default=None)
+    parser.add_argument("--context-window-limit", type=positive_int, default=131072,
+                        help="Maximum total prompt+output window; actual server window is sized from prepared inputs")
+    parser.add_argument("--longbench-target-tokens", type=positive_int, default=102400,
+                        help="Rank original LongBench bodies by distance to this token count")
     parser.add_argument(
         "--chat-template-margin-tokens",
         type=nonnegative_int,
@@ -4456,8 +4588,8 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         type=nonnegative_int,
         default=0,
         help=(
-            "Optional document cap for long-doc-qa before token-pair fitting. "
-            "0 means auto: full LongBench context, or 10000 synthetic tokens."
+            "Synthetic document source size before full-request fitting. "
+            "0 uses 10000 synthetic tokens. Real document bodies are always preserved."
         ),
     )
     parser.add_argument(
@@ -4483,27 +4615,35 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         type=nonnegative_int,
         default=DEFAULT_LDQA_QUESTION_TOKEN_RESERVE,
         help=(
-            "Tokens reserved for question headers when --ldqa-document-length is set. "
-            "The document is truncated to document_length minus this reserve."
+            "Synthetic-only body reserve when --ldqa-document-length is set. "
+            "Every complete templated request is also checked against the input cap."
         ),
     )
     parser.add_argument("--ldqa-shuffle-policy", choices=["random", "tile"], default="tile", help="Request ordering: random or tile/round-by-round.")
+    parser.add_argument("--scbench-task-filter", nargs="+", default=list(DEFAULT_SCBENCH_TASKS),
+                        help="Explicit SCBench tasks; sample quotas are balanced across them")
+    parser.add_argument("--scbench-source-ids", nargs="*", default=[],
+                        help="Exact source IDs in one SCBench task; pass no values to use shortest-per-task selection")
+    parser.add_argument("--scbench-overflow-body-tokens", type=nonnegative_int, default=102400,
+                        help="Only over-budget SCBench requests: retain a body prefix up to this many tokens; 0 rejects overflow")
     parser.add_argument(
         "--scbench-samples-per-config",
         type=nonnegative_int,
-        default=0,
+        default=1,
         help=(
-            "When >0, sample up to this many rows from each SCBench HF config before "
-            "applying --sample-limit. Balances task mix across scbench_* configs."
+            "Per-task cap for SCBench sampling; default one shortest record per task. "
+            "0 removes the cap but still balances the selected tasks."
         ),
     )
 
     parser.add_argument("--mrc-session-count", type=positive_int, default=None)
     parser.add_argument("--mrc-rounds", type=positive_int, default=3)
     parser.add_argument("--mrc-schedule-policy", choices=["round_robin", "session_burst", "random", "zipf"], default="round_robin", help="Controls chat reuse distance. round_robin matches multi-session serving; session_burst is a locality upper bound.")
-    parser.add_argument("--mrc-prefill-turns", type=nonnegative_int, default=1, help="For ShareGPT, include this many user/assistant pairs before measured turns to create realistic history.")
+    parser.add_argument("--mrc-min-history-turns", type=nonnegative_int, default=1,
+                        help="Minimum original history pairs before the last measured ShareGPT rounds; all preceding pairs are retained")
     parser.add_argument("--mrc-shared-prompt-length", type=nonnegative_int, default=2000)
-    parser.add_argument("--mrc-chat-history-length", type=nonnegative_int, default=10000)
+    parser.add_argument("--mrc-chat-history-length", type=nonnegative_int, default=0,
+                        help="Synthetic history source size; 0 fills the input budget while reserving all later turns")
     parser.add_argument("--mrc-user-input-length", type=positive_int, default=50)
     parser.add_argument("--sharegpt-min-turns", type=nonnegative_int, default=2, **hidden)
 
@@ -4574,15 +4714,10 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
-    if args.synthetic_prefix_fraction is not None:
-        if not 0 <= args.synthetic_prefix_fraction <= 1:
-            raise ValueError("synthetic-prefix-fraction must be in [0, 1]")
-        if args.data_source != "synthetic" or args.workload != "long-doc-qa" or args.iters != 2:
-            raise ValueError("Controlled prefix experiments require synthetic long-doc-qa and exactly two passes")
-    if args.cache_state != "natural":
-        expected = 1 if args.cache_state == "cold" else 2
-        if args.workload != "long-doc-qa" or args.iters != expected:
-            raise ValueError(f"Controlled {args.cache_state} requires long-doc-qa and iters={expected}")
+    if args.sample_limit is None:
+        tasks = [args.dataset_config] if args.dataset_config else args.scbench_task_filter
+        args.sample_limit = ((len(args.scbench_source_ids) if args.scbench_source_ids else len(tasks))
+                             if args.data_source == "scbench" else 8)
     args.model_dir = resolve_workspace_path(args.model_dir)
     args.dataset_root = resolve_workspace_path(args.dataset_root)
     args.dataset_repo_explicit = args.dataset_repo is not None
@@ -4596,6 +4731,15 @@ def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
     args.run_id = args.run_id or default_run_id()
     args.served_model_name = args.served_model_name or args.model_name
     args.token_pairs = parse_token_pairs(args.token_pair_specs)
+    if any(args.min_input_tokens > pair.max_input_tokens for pair in args.token_pairs):
+        raise ValueError("min-input-tokens exceeds the token-pair input cap")
+    if any(pair.max_input_tokens + pair.max_tokens + args.chat_template_margin_tokens > args.context_window_limit
+           for pair in args.token_pairs):
+        raise ValueError("Input/output token pair plus safety margin exceeds context-window-limit")
+    if args.ldqa_max_queries_per_document and args.ldqa_max_queries_per_document < args.ldqa_query_per_document:
+        raise ValueError("Maximum queries per document is smaller than the requested minimum")
+    if len(set(args.scbench_source_ids)) != len(args.scbench_source_ids):
+        raise ValueError("SCBench source IDs must be unique")
     if args.data_source == "sharegpt" and args.workload != "multi-round-chat":
         raise ValueError("--data-source sharegpt is intended for --workload multi-round-chat")
     if args.data_source == "scbench" and args.dataset_split == DEFAULT_DATASET_SPLIT:
@@ -4605,8 +4749,6 @@ def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
 
 def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequence[Scenario]) -> int:
     args = normalize_args(args)
-    if engine != "vllm" and args.cache_state != "natural":
-        raise ValueError("Controlled cache-tier probes currently require vLLM with local prefix caching disabled")
     model_dir = resolve_model_dir(args.model_dir, args.model_name)
     output_dir = (
         resolve_workspace_path(args.output_dir)
@@ -4626,7 +4768,7 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
     started_at = datetime.now().isoformat(timespec="seconds")
 
     for token_pair in args.token_pairs:
-        runtime_args = make_token_pair_args(args, model_dir, token_pair)
+        runtime_args = make_token_pair_args(args, token_pair)
         source_texts = load_source_texts(runtime_args, tokenizer)
         prompts = load_prompt_records(runtime_args, model_dir, tokenizer, source_texts)
         fill_prompts = (
@@ -4634,38 +4776,19 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
             if runtime_args.workload == "long-doc-qa"
             else []
         )
+        mrc_batches = build_mrc_batches(runtime_args, tokenizer, source_texts) if runtime_args.workload == "multi-round-chat" else None
         for prompt in prompts + fill_prompts:
-            prompt.messages, prompt.input_tokens = fit_messages_to_max_input(
-                tokenizer, prompt.messages, runtime_args.max_input_tokens)
-            prompt.prompt = prompt.messages[0]["content"] if len(prompt.messages) == 1 else messages_to_text(prompt.messages)
-        prefix_overlap = []
-        if runtime_args.synthetic_prefix_fraction is not None:
-            fill_prompts = []
-            for index, probe in enumerate(prompts):
-                tokens = tokenizer.encode(probe.prompt, add_special_tokens=False)
-                keep = int(len(tokens) * runtime_args.synthetic_prefix_fraction)
-                text = tokenizer.decode(tokens[:keep]) if keep else f"Unrelated prime document {index}."
-                prime = make_single_user_prompt_record(prompt_id=f"prefix_prime_{index}", dataset_row_index=index,
-                    dataset_config="synthetic_prefix", dataset_split="synthetic", prompt=text, input_tokens=keep)
-                fill_prompts.append(prime)
-                prime_ids = tokenizer.apply_chat_template(prime.messages, tokenize=True, add_generation_prompt=True,
-                                                         enable_thinking=False)
-                probe_ids = tokenizer.apply_chat_template(probe.messages, tokenize=True, add_generation_prompt=True,
-                                                         enable_thinking=False)
-                shared = 0
-                for left, right in zip(prime_ids, probe_ids):
-                    if left != right:
-                        break
-                    shared += 1
-                prefix_overlap.append({"prompt_id": probe.prompt_id, "offered_fraction": runtime_args.synthetic_prefix_fraction,
-                    "input_tokens": len(probe_ids), "shared_prefix_tokens": shared,
-                    "chunk_aligned_shared_tokens": shared // args.lmcache_chunk_size * args.lmcache_chunk_size})
+            if count_messages_tokens(tokenizer, prompt.messages) != prompt.input_tokens:
+                raise ValueError("Prepared request token count changed before execution")
+        prepared_records = prompts + fill_prompts + [r for batch in (mrc_batches or []) for r in batch]
+        resolve_prepared_length_budget(runtime_args, model_dir, prepared_records)
         prompt_sets.append(
             {
                 "workload": runtime_args.workload,
                 "data_source": runtime_args.data_source,
                 "token_pair_label": runtime_args.token_pair_label,
                 "max_input_tokens": runtime_args.max_input_tokens,
+                "selection_input_cap_tokens": runtime_args.selection_input_cap_tokens,
                 "max_tokens": runtime_args.max_tokens,
                 "max_model_len": runtime_args.max_model_len,
                 "prompt_count": (
@@ -4681,7 +4804,12 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
                     prompt_record_for_manifest(prompt) for prompt in fill_prompts
                 ],
                 "prompts": [prompt_record_for_manifest(prompt) for prompt in prompts],
-                "controlled_prefix_overlap": prefix_overlap,
+                "mrc_prompts": [prompt_record_for_manifest(prompt) for batch in (mrc_batches or []) for prompt in batch],
+                "input_preparation_version": 2,
+                "length_policy": ("longest complete record; last measured turns" if runtime_args.data_source == "sharegpt" else
+                                  "synthetic budget fitting" if runtime_args.data_source == "synthetic" else
+                                  "shortest/fixed original record; prefix-crop only overflow" if runtime_args.data_source == "scbench" else
+                                  "ranked original document; no crop"),
             }
         )
         for scenario in scenarios:
@@ -4696,6 +4824,7 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
                 source_texts=source_texts,
                 output_dir=output_dir,
                 tokenizer=tokenizer,
+                prepared_mrc_batches=mrc_batches,
             )
             all_iterations.extend(iteration_metrics)
             all_requests.extend(request_metrics)

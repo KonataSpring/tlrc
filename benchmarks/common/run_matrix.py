@@ -7,16 +7,18 @@ import hashlib
 from collections import Counter, defaultdict
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
 
-from experiment_utils import ROOT, append_jsonl, case_id, cool_gpu, device_monitor, fatal_gpu_error, runtime_info, snapshot_is_complete, workspace_path, write_json
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from common.experiment_utils import ROOT, append_jsonl, case_id, cool_gpu, device_monitor, fatal_gpu_error, runtime_info, snapshot_is_complete, workspace_path, write_json
 
-GROUPS = ("weight", "kv", "kv-context", "kv-chunk", "e2e", "e2e-context", "e2e-concurrency",
-          "e2e-retention", "e2e-prefix", "e2e-tier")
+GROUPS = ("weight", "kv", "kv-context", "kv-chunk", "e2e",
+          "e2e-retention")
 
 
 def benchmark_source_digest() -> str:
@@ -52,6 +54,12 @@ def input_inventory(cases: list[dict]) -> list[dict]:
                     continue
                 stat = path.stat()
                 files.append({"path": path.relative_to(ROOT).as_posix(), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+    for name in sorted({case["source_manifest"] for case in cases if case.get("source_manifest")}):
+        path = workspace_path(name)
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing fixed source selection: {path}; run benchmarks/helper/prepare_e2e_samples.py first")
+        stat = path.stat()
+        files.append({"path": name, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
     return files
 
 
@@ -91,49 +99,58 @@ def expand(config: dict, groups: list[str], models: list[str] | None) -> list[di
                                         "generate_report": micro["generate_report"], "page_cache_state": "uncontrolled"}
                                 if group != "weight":
                                     case.update(context_tokens=context, chunk_tokens=chunk, sample_limit=micro["sample_limit"],
-                                                selection_context_tokens=max(micro["contexts"]))
+                                                selection_context_tokens=max(micro["contexts"]),
+                                                prefill_chunk_tokens=micro["prefill_chunk_tokens"])
                                 if representation == "bftc":
                                     case.update(compression_mode=micro["compression_mode"], algorithm=micro["algorithm"],
                                                 codec_chunk_size=micro["codec_chunk_size"], backend="low_level",
                                                 execution_mode="single_stream", workspace_reuse=micro["workspace_reuse"])
                                 add(group, case)
                 continue
-            contexts = e2e["contexts"] if group == "e2e-context" else [e2e["context_tokens"]]
-            concurrencies = e2e["concurrencies"] if group == "e2e-concurrency" else [e2e["concurrency"]]
-            budgets = e2e["capacity_gib"] if group == "e2e-retention" else [e2e["l1_size_gib"]]
+            concurrencies = [e2e["concurrency"]]
+            budgets = e2e["capacity_gib"]
             if not budgets:
-                raise ValueError("e2e-retention requires explicit --l1-budgets-gib from workload calibration")
-            workloads = [("scbench", "long-doc-qa"), ("longbench", "long-doc-qa"),
+                raise ValueError("E2E requires a nonempty CPU L1 capacity_gib list")
+            workloads = [("synthetic", "long-doc-qa"), ("synthetic", "multi-round-chat"),
+                         ("scbench", "long-doc-qa"), ("longbench", "long-doc-qa"),
                          ("sharegpt", "multi-round-chat")]
-            if group in ("e2e-prefix", "e2e-tier", "e2e-retention"):
+            if group == "e2e-retention":
                 workloads = [("synthetic", "long-doc-qa")]
-            fractions = e2e["prefix_fractions"] if group == "e2e-prefix" else [None]
-            cache_states = ["cold", "l1", "l2"] if group == "e2e-tier" else ["natural"]
             for repeat in range(e2e["run_repeats"]):
-                for context in contexts:
+                for context_limit in [e2e["context_window_limit"]]:
                     for concurrency in concurrencies:
                         for budget in budgets:
                             for source, workload in workloads:
+                                context = (e2e["synthetic_input_tokens"] if source == "synthetic" else
+                                           context_limit - e2e["output_tokens"] - 16)
                                 schedules = e2e["schedules"] if workload == "multi-round-chat" else [None]
                                 for schedule in schedules:
-                                    for fraction in fractions:
-                                        for state in cache_states:
-                                            for retain in ([False, True] if group == "e2e-retention" else [False]):
-                                                variants = ["baseline", "bftc"]
-                                                if repeat % 2:
-                                                    variants.reverse()
-                                                for variant in variants:
-                                                    add(group, {"kind": "e2e", "model": name, "engine": e2e["engine"],
-                                                        "source": source, "workload": workload, "scenario": variant,
-                                                        "retain": retain, "context_tokens": context, "output_tokens": e2e["output_tokens"],
-                                                        "concurrency": concurrency, "l1_size_gib": budget, "repeat": repeat + 1,
-                                                        "passes": (1 if state == "cold" else 2 if state != "natural" or fraction is not None else e2e["passes"]),
-                                                        "gpu_kv_cache_gib": e2e["gpu_kv_cache_gib"] if e2e["engine"] == "vllm" else None,
-                                                        "sample_limit": e2e["sample_limit"],
-                                                        "queries_per_document": 1 if state != "natural" or fraction is not None else e2e["queries_per_document"],
-                                                        "max_queries_per_document": 1 if state != "natural" or fraction is not None else e2e["max_queries_per_document"],
-                                                        "mrc_rounds": e2e["mrc_rounds"],
-                                                        "schedule": schedule, "prefix_fraction": fraction, "cache_state": state})
+                                    for retain in ([False, True] if group == "e2e-retention" else [False]):
+                                        variants = ["baseline", "bftc"]
+                                        if repeat % 2:
+                                            variants.reverse()
+                                        for variant in variants:
+                                            add(group, {"kind": "e2e", "model": name, "engine": e2e["engine"],
+                                                "source": source, "workload": workload, "scenario": variant,
+                                                "retain": retain, "context_tokens": context, "output_tokens": e2e["output_tokens"],
+                                                "concurrency": concurrency, "l1_size_gib": budget, "repeat": repeat + 1,
+                                                "context_window_limit": context_limit,
+                                                "gpu_kv_budget_policy": "engine_default_auto",
+                                                "passes": e2e["passes"],
+                                                "sample_limit": (len(e2e["scbench_tasks"]) * e2e["scbench_samples_per_config"]
+                                                                 if source == "scbench" else e2e["sample_limit"]),
+                                                "source_manifest": (str(Path(e2e["source_manifest_root"]) / name / f"{source}.json").replace("\\", "/")
+                                                                    if source != "synthetic" else None),
+                                                "min_input_tokens": e2e["synthetic_min_input_tokens"] if source == "synthetic" else 0,
+                                                "document_target_tokens": e2e["longbench_target_tokens"] if source == "longbench" else None,
+                                                "scbench_tasks": e2e["scbench_tasks"] if source == "scbench" else None,
+                                                "scbench_samples_per_config": e2e["scbench_samples_per_config"] if source == "scbench" else None,
+                                                "scbench_source_ids": e2e["scbench_source_ids"] if source == "scbench" else None,
+                                                "scbench_overflow_body_tokens": e2e["scbench_overflow_body_tokens"] if source == "scbench" else None,
+                                                "queries_per_document": e2e["queries_per_document"],
+                                                "max_queries_per_document": e2e["max_queries_per_document"],
+                                                "mrc_rounds": e2e["mrc_rounds"],
+                                                "schedule": schedule})
     return list(cases.values())
 
 
@@ -144,17 +161,23 @@ def e2e_command(case: dict, directory: Path, python: str) -> list[str]:
                "--request-concurrency", str(case["concurrency"]), "--sample-limit", str(case["sample_limit"]),
                "--iters", str(case["passes"]), "--lmcache-l1-size-gb", str(case["l1_size_gib"]),
                "--seed", str(case["seed"]), "--output-dir", str(directory), "--run-id", case["case_id"],
-               "--prefetch-policy", "retain" if case["retain"] else "default",
-               "--cache-state", case["cache_state"]]
+               "--prefetch-policy", "retain" if case["retain"] else "default"]
     command += ["--codec-chunk-size", "65536"]
-    if case["engine"] == "vllm":
-        command += ["--kv-cache-memory-bytes", str(int(case["gpu_kv_cache_gib"] * 2**30))]
-    if case["source"] == "synthetic":
+    command += ["--min-input-tokens", str(case["min_input_tokens"])]
+    command += ["--context-window-limit", str(case["context_window_limit"])]
+    if case["document_target_tokens"] is not None:
+        command += ["--longbench-target-tokens", str(case["document_target_tokens"])]
+    if case["source_manifest"]:
+        command += ["--source-manifest", case["source_manifest"]]
+    if case["source"] == "scbench":
+        command += ["--scbench-task-filter", *case["scbench_tasks"],
+                    "--scbench-samples-per-config", str(case["scbench_samples_per_config"])]
+        command += ["--scbench-source-ids", *map(str, case["scbench_source_ids"])]
+        command += ["--scbench-overflow-body-tokens", str(case["scbench_overflow_body_tokens"])]
+    if case["source"] == "synthetic" and case["workload"] == "long-doc-qa":
         command += ["--ldqa-document-length", str(case["context_tokens"])]
     if case["schedule"]:
         command += ["--mrc-schedule-policy", case["schedule"], "--mrc-rounds", str(case["mrc_rounds"])]
-    if case["prefix_fraction"] is not None:
-        command += ["--synthetic-prefix-fraction", str(case["prefix_fraction"])]
     command += ["--ldqa-query-per-document", str(case["queries_per_document"]),
                 "--ldqa-max-queries-per-document", str(case["max_queries_per_document"])]
     return command
@@ -162,12 +185,11 @@ def e2e_command(case: dict, directory: Path, python: str) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="benchmarks/matrix_config.json")
+    parser.add_argument("--config", default="benchmarks/configs/matrix_config.json")
     parser.add_argument("--groups", nargs="+", choices=GROUPS, required=True)
     parser.add_argument("--models", nargs="+")
     parser.add_argument("--sources", nargs="+", choices=("scbench", "sharegpt", "synthetic", "longbench"))
     parser.add_argument("--run-id", default=None)
-    parser.add_argument("--output-dir", help="Explicit matrix directory inside BM_results (for suite orchestration)")
     parser.add_argument("--export-kv-snapshot", action="store_true", help="Keep one bounded attention-KV sample for ablation")
     parser.add_argument("--snapshot-model", help="Snapshot source model; defaults to the first selected KV model")
     parser.add_argument("--snapshot-max-bytes", type=int, default=64 * 1024 * 1024)
@@ -177,19 +199,15 @@ def main() -> int:
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--iters", type=int)
     parser.add_argument("--run-repeats", type=int)
-    parser.add_argument("--l1-budgets-gib", nargs="+", type=float)
+    parser.add_argument("--l1-budgets-gib", nargs="+", type=float,
+                        help="CPU L1 capacities for every selected E2E group; one value runs one capacity")
     parser.add_argument("--python", default=os.environ.get("PYTHON_BIN", sys.executable))
     parser.add_argument("--engine", choices=("vllm", "sglang"))
-    parser.add_argument("--l1-size-gib", type=float)
     args = parser.parse_args()
     config = json.loads(workspace_path(args.config).read_text(encoding="utf-8"))
     config["gpu"] = args.gpu
     if args.engine:
         config["e2e"]["engine"] = args.engine
-    if args.l1_size_gib is not None:
-        if args.l1_size_gib <= 0:
-            parser.error("l1-size-gib must be positive")
-        config["e2e"]["l1_size_gib"] = args.l1_size_gib
     if args.iters is not None:
         config["micro"]["iters"] = args.iters
     if args.run_repeats is not None:
@@ -198,8 +216,15 @@ def main() -> int:
         config["e2e"]["capacity_gib"] = args.l1_budgets_gib
     if config["micro"]["iters"] < 1 or config["e2e"]["run_repeats"] < 1 or args.gpu < 0:
         parser.error("Iterations, repeats and GPU index are invalid")
-    if any(value <= 0 for value in config["e2e"]["capacity_gib"]):
-        parser.error("L1 budgets must be positive")
+    if not config["e2e"]["capacity_gib"] or any(
+        not math.isfinite(value) or value <= 0 for value in config["e2e"]["capacity_gib"]
+    ):
+        parser.error("L1 budgets must be a nonempty list of finite positive GiB values")
+    e2e = config["e2e"]
+    if not 0 <= e2e["synthetic_min_input_tokens"] <= e2e["synthetic_input_tokens"]:
+        parser.error("synthetic_min_input_tokens must be within the synthetic input cap")
+    if e2e["synthetic_input_tokens"] + e2e["output_tokens"] + 16 > e2e["context_window_limit"]:
+        parser.error("Synthetic input plus output and safety margin exceeds context_window_limit")
     cases = expand(config, list(dict.fromkeys(args.groups)), args.models)
     if args.sources:
         cases = [case for case in cases if case.get("source") in args.sources]
@@ -217,8 +242,6 @@ def main() -> int:
             parser.error("Selected cases do not include the snapshot model's base context and logical chunk")
     elif args.snapshot_model:
         parser.error("snapshot-model requires --export-kv-snapshot")
-    if any(case.get("engine") == "sglang" and case.get("cache_state") != "natural" for case in cases):
-        parser.error("Controlled tier experiments are vLLM-only; SGLang model/connector support is a separate validation")
     preview = {"unique_cases": len(cases), "by_kind": dict(Counter(c["kind"] for c in cases))}
     if args.dry_run:
         preview["cases"] = cases
@@ -230,12 +253,8 @@ def main() -> int:
     if Path(run_id).name != run_id or run_id in (".", "..") or any(c in run_id for c in "\\/:"):
         parser.error("run-id must be a directory name, not a path")
     result_base = (ROOT / "BM_results").resolve()
-    if args.output_dir and args.run_id:
-        parser.error("Use either --output-dir or --run-id")
-    root = workspace_path(args.output_dir) if args.output_dir else (result_base / run_id).resolve()
-    if root == result_base or not root.is_relative_to(result_base):
-        parser.error("Output must be a subdirectory of BM_results")
-    if not args.output_dir and root.parent != result_base:
+    root = (result_base / run_id).resolve()
+    if root == result_base or root.parent != result_base:
         parser.error("run-id must resolve to a direct child of BM_results")
     manifest = {"config": config, "cases": cases, "python": args.python,
                 "benchmark_source_digest": benchmark_source_digest(), "input_file_metadata": input_inventory(cases),
@@ -324,7 +343,7 @@ def main() -> int:
                     text += server_log.read_text(encoding="utf-8", errors="replace")
             if code in (70, -11, 139, -6, 134) or fatal_gpu_error(text) or not args.continue_on_error:
                 break
-    from summarize_results import summarize
+    from common.summarize_results import summarize
     summarize(root)
     if snapshot_spec and not snapshot_is_complete(snapshot_path, snapshot_spec):
         append_jsonl(root / "failures.jsonl", {"error": "Required KV snapshot was not completed"})

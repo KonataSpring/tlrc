@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GPU worker for expanded microbenchmark cases; invoked by run_matrix.py."""
+"""GPU worker for expanded microbenchmark cases; invoked by common/run_matrix.py."""
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
@@ -13,7 +13,7 @@ import time
 import traceback
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from experiment_utils import append_jsonl, cool_gpu, fatal_gpu_error, runtime_info, write_csv, write_json
+from common.experiment_utils import append_jsonl, cool_gpu, fatal_gpu_error, runtime_info, write_csv, write_json
 from benchmark_snapshots import export_kv_snapshot
 import benchmark_common as cm
 import benchmark_weight as weight
@@ -33,7 +33,8 @@ def options(case: dict, temp_root: Path):
     else:
         args = kv.parse_args(base + ["--context-tokens", str(case["context_tokens"]),
                                     "--chunk-tokens", str(case["chunk_tokens"]),
-                                    "--sample-limit", str(case["sample_limit"]), "--min-token-fill-ratio", "1"])
+                                    "--sample-limit", str(case["sample_limit"]),
+                                    "--prefill-chunk-tokens", str(case["prefill_chunk_tokens"])])
         args.selection_context_tokens = case["selection_context_tokens"]
     return args
 

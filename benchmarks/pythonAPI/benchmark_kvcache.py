@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import gc
+import hashlib
 import json
 import math
 import mmap
@@ -832,22 +833,6 @@ def prompt_from_longbench_row(row: Mapping[str, Any], include_question: bool) ->
     return context.rstrip() + "\n\n" + "\n\n".join(suffix_parts)
 
 
-def approximate_text_window(
-    text: str,
-    target_tokens: int,
-    truncate_strategy: str,
-    chars_per_token: int,
-) -> str:
-    max_chars = max(target_tokens * chars_per_token * 2, 4096)
-    if len(text) <= max_chars:
-        return text
-    if truncate_strategy == "head":
-        return text[:max_chars]
-    if truncate_strategy == "tail":
-        return text[-max_chars:]
-    head_chars = max_chars // 2
-    tail_chars = max_chars - head_chars
-    return text[:head_chars] + "\n\n...\n\n" + text[-tail_chars:]
 
 
 def truncate_token_ids(
@@ -872,15 +857,8 @@ def tokenize_to_target(
     target_tokens: int,
     truncate_strategy: str,
     add_special_tokens: bool,
-    chars_per_token: int,
 ) -> list[int]:
-    window = approximate_text_window(
-        text,
-        target_tokens,
-        truncate_strategy,
-        chars_per_token,
-    )
-    token_ids = tokenizer.encode(window, add_special_tokens=add_special_tokens)
+    token_ids = tokenizer.encode(text, add_special_tokens=add_special_tokens)
     return truncate_token_ids(list(token_ids), target_tokens, truncate_strategy)
 
 
@@ -1007,39 +985,47 @@ def materialize_samples(
     device: torch.device,
 ) -> list[GeneratedKvcacheSample]:
     samples: list[GeneratedKvcacheSample] = []
+    selected_bodies: set[str] = set()
+    selection_tokens = int(getattr(args, "selection_context_tokens", args.context_tokens))
+    if selection_tokens < args.context_tokens:
+        raise ValueError("Selection context must cover every requested KV context length")
     for row_index, row in iter_dataset_rows(dataset, int(args.max_dataset_rows)):
         if len(samples) >= int(args.sample_limit):
             break
         row_dict = dict(row)
+        body = str(row_dict.get("context") or "").strip()
+        body_id = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        if not body or body_id in selected_bodies:
+            continue
         text = prompt_from_longbench_row(row_dict, bool(args.include_question))
-        selection_tokens = int(getattr(args, "selection_context_tokens", args.context_tokens))
         token_ids = tokenize_to_target(
             tokenizer,
             text,
             selection_tokens,
             str(args.truncate_strategy),
             bool(args.add_special_tokens),
-            int(args.chars_per_token),
         )
-        min_tokens = max(
-            int(args.min_context_tokens),
-            int(selection_tokens * float(args.min_token_fill_ratio)),
-        )
-        if len(token_ids) < min_tokens:
+        if len(token_ids) != selection_tokens:
             continue
         token_ids = truncate_token_ids(token_ids, int(args.context_tokens), str(args.truncate_strategy))
+        if len(token_ids) != args.context_tokens:
+            raise ValueError("KV sample does not have the exact requested token count")
+        selected_bodies.add(body_id)
 
         input_ids = torch.tensor([token_ids], dtype=torch.long, device=device)
-        attention_mask = torch.ones_like(input_ids, device=device)
         torch.cuda.synchronize(device)
         forward_t0 = time.perf_counter()
-        with torch.inference_mode():
-            outputs = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=True,
-                            logits_to_keep=1)
+        cache = model_adapter.prefill_cache(model, input_ids, int(args.prefill_chunk_tokens))
         torch.cuda.synchronize(device)
         forward_ms = (time.perf_counter() - forward_t0) * 1000.0
 
-        tensors, tensor_meta = model_adapter.materialize(outputs.past_key_values, int(args.chunk_tokens))
+        tensors, tensor_meta = model_adapter.materialize(cache, int(args.chunk_tokens))
+        tensor_meta["prefill_chunk_tokens"] = int(args.prefill_chunk_tokens)
+        step = int(args.prefill_chunk_tokens) or len(token_ids)
+        tensor_meta["prefill_call_count"] = (len(token_ids) + step - 1) // step
+        tensor_meta["selection_context_tokens"] = selection_tokens
+        tensor_meta["source_body_sha256"] = body_id
+        tensor_meta["attention_implementation"] = getattr(model.config.get_text_config(), "_attn_implementation", None)
         tensor_meta["model_layer_types"] = config.get("layer_types")
         tensor_meta["declared_model_layers"] = config.get("num_hidden_layers")
         sample_id = (
@@ -1084,16 +1070,16 @@ def materialize_samples(
             f"prompt_tokens={len(token_ids)} bytes={tensor_meta['original_kv_bytes']} "
             f"path={path_for_record(raw_kv_path)}"
         )
-        del outputs
+        del cache
         del input_ids
-        del attention_mask
         del tensors
         clean_cuda(device)
 
     if len(samples) < int(args.sample_limit):
         raise RuntimeError(
             f"Only materialized {len(samples)} sample(s), requested {args.sample_limit}. "
-            "Try a smaller --min-token-fill-ratio or larger --max-dataset-rows."
+            f"Need distinct document bodies with at least {selection_tokens} input tokens. "
+            "Increase --max-dataset-rows or explicitly choose a shorter context; inputs are never padded."
         )
     return samples
 
@@ -1835,13 +1821,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dataset-root", default=str(DEFAULT_DATASET_ROOT))
     parser.add_argument("--split", default="train")
     parser.add_argument("--context-tokens", type=positive_int, default=DEFAULT_CONTEXT_TOKENS)
+    parser.add_argument("--prefill-chunk-tokens", type=non_negative_int, default=2048,
+                        help="Tokens per native-cache prefill call; 0 uses one-shot. Independent of KV logical/codec chunks.")
     parser.add_argument("--sample-limit", type=positive_int, default=1)
     parser.add_argument("--max-dataset-rows", type=positive_int, default=200)
     parser.add_argument("--chunk-tokens", type=positive_int, default=DEFAULT_CHUNK_TOKENS)
-    parser.add_argument("--min-context-tokens", type=non_negative_int, default=0)
-    parser.add_argument("--min-token-fill-ratio", type=float, default=0.80)
     parser.add_argument("--truncate-strategy", choices=("head", "tail", "middle"), default="middle")
-    parser.add_argument("--chars-per-token", type=positive_int, default=4)
     parser.add_argument("--include-question", type=zero_or_one_int, default=1)
     parser.add_argument("--add-special-tokens", type=zero_or_one_int, default=0)
     parser.add_argument("--dtype", choices=["auto"] + sorted(DTYPE_BY_NAME), default="auto")
@@ -2049,6 +2034,7 @@ def main() -> int:
         "dataset_config": None,
         "dataset_split": str(args.split),
         "context_tokens": int(args.context_tokens),
+        "prefill_chunk_tokens": int(args.prefill_chunk_tokens),
         "chunk_tokens": int(args.chunk_tokens),
         "sample_limit": int(args.sample_limit),
         "cache_layouts": {sample.sample_id: sample.cache_layout for sample in samples},

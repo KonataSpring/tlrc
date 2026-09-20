@@ -12,8 +12,8 @@ safetensors and a supported GPU.
 | dtype | Five floating-point types x five representations; no model/inference | 25 |
 | ablation | One existing real-data snapshot, capped at 64 MiB; no inference | 14 |
 | weight | Four complete checkpoints x raw/BFTC | 8 |
-| kv | Four models x GPU/CPU/SSD x raw/BFTC, 16K context, 256-token blocks | 24 |
-| kv-context | Two representative models x 4K/16K/32K x tiers x raw/BFTC | 36 |
+| kv | Four models x GPU/CPU/SSD x raw/BFTC, 32K context, 256-token blocks | 24 |
+| kv-context | Two representative models x 32K/64K/100K x tiers x raw/BFTC | 36 |
 | kv-chunk | Two representative models x 128/256-token blocks x tiers x raw/BFTC | 24 |
 
 Selecting weight + all three KV groups deduplicates to **68 cases** (8 weight,
@@ -22,6 +22,24 @@ and five measured iterations; each KV case also has three distinct LongBench-v2
 samples. Mainline settings are EXP, ANS 64 KiB, LOW_LEVEL + SINGLE_STREAM,
 workspace_reuse=1, verify=1, generate_report=0. No algorithm/execution-mode
 Cartesian sweep is added to the system experiments.
+
+Recommended manual order: dtype -> weight -> KV with a small snapshot export ->
+ablation on one weight slice and one KV snapshot -> E2E. The complete step-by-step
+commands are in the [benchmark guide](../README.md#manual-experiment-order).
+
+| Experiment category | Independent inputs | Measurements, excluding warmup |
+| --- | --- | --- |
+| Dtype support | Five bit-pattern corpora, one per dtype; no dataset rows | 25 checks, one per dtype/mode |
+| Weight | Four full checkpoints; no prompt samples or inference | 8 cases x 5 iterations = 40 rows |
+| KV (all three groups together) | Three eligible LongBench-v2 rows per model, reused across tiers/representations | 60 cases x 3 samples x 5 iterations = 900 rows |
+| Ablation (weight + KV) | Two fixed real-data slices, each at most 64 MiB; one model is sufficient | 2 corpora x 14 configurations x 5 iterations = 140 rows |
+
+Performance warmup is one flow per case/input: eight weight flows, 180 KV flows,
+and 28 ablation flows. Dtype checks have no warmup. These repeats are not new
+independent samples. The full KV matrix materializes 24 prefills: three documents
+at three contexts for each of two sensitivity models, plus three documents at
+one context for each of the other two models. No extra prefill is needed for
+changing tiers, representation or logical block size, or exporting the snapshot.
 
 Models: Qwen/Qwen3.5-4B, Qwen/Qwen3.5-9B, google/gemma-4-E4B-it,
 google/gemma-4-12B-it. Sensitivity uses Qwen3.5-4B and Gemma E4B.
@@ -32,11 +50,12 @@ google/gemma-4-12B-it. Sensitivity uses Qwen3.5-4B and Gemma E4B.
 cd <workspace>
 export PYTHON_BIN=${PYTHON_BIN:-/opt/venvs/vllm/bin/python}
 
-"$PYTHON_BIN" benchmarks/run_matrix.py \
+"$PYTHON_BIN" benchmarks/common/run_matrix.py \
   --groups weight kv kv-context kv-chunk --dry-run
 
 bash benchmarks/pythonAPI/run_weight_matrix.sh --run-id weight_main
-bash benchmarks/pythonAPI/run_kvcache_matrix.sh --run-id kv_main
+bash benchmarks/pythonAPI/run_kvcache_matrix.sh --run-id kv_main \
+  --export-kv-snapshot --snapshot-model Qwen/Qwen3.5-4B
 
 # Narrow a matrix without changing source, then resume exactly that manifest.
 bash benchmarks/pythonAPI/run_weight_matrix.sh \
@@ -45,8 +64,8 @@ bash benchmarks/pythonAPI/run_weight_matrix.sh \
   --models Qwen/Qwen3.5-4B --iters 5 --run-id weight_qwen4b --resume
 ```
 
-The matrix config is [../matrix_config.json](../matrix_config.json).
-run_matrix.py is standard-library-only: dry-run does not import GPU packages,
+The matrix config is [../configs/matrix_config.json](../configs/matrix_config.json).
+[../common/run_matrix.py](../common/run_matrix.py) is standard-library-only: dry-run does not import GPU packages,
 load models, or create result folders. Shell scripts only delegate to it;
 old MODELS/ALGORITHMS/EXECUTION_MODES environment-variable sweeps are removed.
 
@@ -69,14 +88,15 @@ are not compression-ratio or model-quality evidence.
 ## Codec Ablation
 
 This separate entrypoint only reads existing real-data slices. It never generates
-KV or runs inference. Replace the example paths with actual files:
+KV or runs inference. After the KV export above, run once on checkpoint shards
+and once on the exported KV snapshot:
 
 ```bash
 bash benchmarks/pythonAPI/run_ablation_matrix.sh \
-  --snapshots /path/to/existing_weight_shard.safetensors \
+  --snapshots model/Qwen/Qwen3.5-4B/*.safetensors \
   --max-bytes 67108864 --results-dir BM_results/ablation_weights
 bash benchmarks/pythonAPI/run_ablation_matrix.sh \
-  --snapshots /path/to/existing_kv_snapshot.safetensors \
+  --snapshots BM_results/kv_main/snapshots/kv.safetensors \
   --max-bytes 67108864 --results-dir BM_results/ablation_kv
 ```
 
@@ -133,8 +153,8 @@ Direct diagnostic entrypoint (single config, no matrix warmup):
 
 ## KV Workflow
 
-The [total entrypoint](../run_all.sh) enables one small ablation export. Standalone
-KV runs keep the old no-persistent-KV default; request the export explicitly:
+KV runs do not persist full KV snapshots. To prepare the input for the next
+ablation step, explicitly enable one small export during the KV matrix:
 
 ```bash
 bash benchmarks/pythonAPI/run_kvcache_matrix.sh --run-id kv_with_sample \
@@ -144,7 +164,7 @@ bash benchmarks/pythonAPI/run_kvcache_matrix.sh --run-id kv_with_sample \
 
 This writes `BM_results/kv_with_sample/snapshots/kv.safetensors` and `kv.json`,
 using the first generated sample at the configured base context and logical
-block size (16K and 256 by default). It samples **attention K/V only**, retaining
+block size (32K and 256 by default). It samples **attention K/V only**, retaining
 native dtype; recurrent/conv states remain in the main KV experiments but are
 excluded from this small ablation corpus. Selection is deterministic leading
 rows in tensor-name order, not a claim of statistical coverage of the model.
@@ -167,8 +187,32 @@ and dataset sample it runs text prefill once, temporarily saves the actual
 cache state, then derives 128/256-token attention blocks on CPU for all dependent
 cases. Changing representation, medium, or logical block size does not rerun
 that prefill. Different context lengths are separate prefills. The matrix selects
-documents long enough for the largest configured context (32K by default), so
-length comparisons use the same eligible source rows and exact token lengths.
+three distinct document bodies long enough for the largest configured context
+(100K = 102,400 tokens by default), so length comparisons use the same eligible
+source rows and exact token lengths. Duplicate bodies with different questions
+are not counted as independent samples. Both matrix and standalone entries reject
+short inputs; there is no fill-ratio fallback, text repetition or character-count
+approximation. Source hashes and the selection length are recorded in cache metadata.
+
+Prefill uses 2,048-token forward calls by default, carrying the model's native
+past_key_values, absolute positions and full past-plus-current attention mask
+between calls. The cache is reset for each document. Model-owned sliding-window,
+shared-KV and recurrent/conv state semantics are preserved, not replaced with
+concatenated fake full-length tensors. Logits/temporary outputs are released per
+call; no explicit per-chunk CUDA synchronization is added. This follows the
+[Transformers cache contract](https://huggingface.co/docs/transformers/main/en/cache_explanation).
+Chunked prefill requires Transformers >= 5.12.1, the inspected baseline supporting
+Qwen3.5 multi-token cached continuation; runtime GPU acceptance remains necessary.
+
+Use --prefill-chunk-tokens on the standalone runner (micro.prefill_chunk_tokens
+in the matrix config); 0 requests one-shot prefill for a diagnostic. This is
+independent of the 128/256-token KV logical blocks and the 64-KiB codec chunks.
+Prefill is outside store/fetch timing. The chunk size, call count and selected
+attention implementation are recorded. Chunking reduces transient activations,
+not the final cache footprint; OOM is reported rather than silently reducing
+context length. Floating-point rounding can differ from one-shot prefill, so
+codec verification compares restored bytes against the actual shared snapshot,
+not bitwise equivalence between different inference schedules.
 
 The model adapter selects a Transformers loader by config registration.
 Attention K/V may have different retained lengths and head dimensions across
@@ -199,7 +243,8 @@ raw/compressed package is removed after its individual flow.
 Direct entrypoint:
 ```bash
 "$PYTHON_BIN" benchmarks/pythonAPI/benchmark_kvcache.py \
-  --model-name Qwen/Qwen3.5-4B --context-tokens 16384 --sample-limit 3 \
+  --model-name Qwen/Qwen3.5-4B --context-tokens 32768 --sample-limit 3 \
+  --prefill-chunk-tokens 2048 \
   --chunk-tokens 256 --representations raw bftc --tiers l1_gpu l2_cpu l4_ssd \
   --algorithms ans --chunk-size 65536 --execution-modes single_stream \
   --batched-codec-backends low_level --compression-mode exp --verify 1

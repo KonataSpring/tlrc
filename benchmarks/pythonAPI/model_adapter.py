@@ -23,6 +23,47 @@ def model_class(config: Any) -> Any:
     raise ValueError(f"No supported text-prefill loader for {type(config).__name__}; update transformers")
 
 
+def prefill_cache(model: Any, input_ids: torch.Tensor, chunk_tokens: int) -> Any:
+    """Materialize one native cache through consecutive, unpadded text chunks."""
+    if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] == 0:
+        raise ValueError("Text prefill requires one nonempty, unpadded token sequence")
+    if chunk_tokens < 0:
+        raise ValueError("prefill chunk size must be nonnegative")
+    length = input_ids.shape[1]
+    step = chunk_tokens or length
+    config = text_config(model.config.to_dict())
+    if step < length:
+        from importlib.metadata import version
+        from packaging.version import Version
+
+        # This baseline contains the cached multi-token convolution/recurrent
+        # continuation used by Qwen3.5, not just its single-token decode path.
+        if Version(version("transformers")) < Version("5.12.1"):
+            raise RuntimeError("Chunked KV prefill requires transformers>=5.12.1; use --prefill-chunk-tokens 0 for one-shot")
+        if config.get("use_bidirectional_attention") == "all":
+            raise ValueError("Chunked prefill cannot preserve bidirectional text attention")
+    mask = torch.ones_like(input_ids)
+    positions = torch.arange(length, device=input_ids.device).unsqueeze(0)
+    cache = None
+    with torch.inference_mode():
+        for begin in range(0, length, step):
+            end = min(begin + step, length)
+            outputs = model(
+                input_ids=input_ids[:, begin:end], attention_mask=mask[:, :end],
+                position_ids=positions[:, begin:end], past_key_values=cache,
+                use_cache=True, logits_to_keep=1, return_dict=True,
+            )
+            cache = outputs.past_key_values
+            if cache is None:
+                raise RuntimeError("Model did not return a cache during prefill")
+            # Do not retain logits, hidden states or per-call shared KV views
+            # while allocating the next chunk's activations.
+            del outputs
+            if not hasattr(cache, "get_seq_length") or int(cache.get_seq_length()) != end:
+                raise RuntimeError(f"Native cache did not advance to the expected {end} tokens")
+    return cache
+
+
 def cache_entries(cache: Any) -> list[tuple[int, str, torch.Tensor]]:
     if cache is None:
         raise ValueError("Prefill returned no cache")

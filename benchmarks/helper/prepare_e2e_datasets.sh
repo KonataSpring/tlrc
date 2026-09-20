@@ -32,10 +32,10 @@ download_hf_dataset_file() {
   hf download "$repo" "$filename" --repo-type dataset --local-dir "$local_dir"
 }
 
-# Main real shared-context dataset.
+# Shared-context task collection (real and synthetic task types).
 download_hf_dataset "microsoft/SCBench"
 
-# Supplementary real long-context dataset.
+# Peer long-document workload source.
 download_hf_dataset "THUDM/LongBench-v2"
 
 # Real multi-session chat dataset. This is the same ShareGPT file referenced

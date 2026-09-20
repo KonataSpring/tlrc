@@ -2,8 +2,8 @@
 
 The matrix uses LMCache 0.5.5, vLLM 0.29.0 (primary), and SGLang 0.5.20
 (optional). Models, datasets, and results are resolved relative to the workspace.
-The configuration is [../matrix_config.json](../matrix_config.json); the shared
-standard-library scheduler is [../run_matrix.py](../run_matrix.py).
+The configuration is [../configs/matrix_config.json](../configs/matrix_config.json); the shared
+standard-library scheduler is [../common/run_matrix.py](../common/run_matrix.py).
 
 ## Run and Inspect
 
@@ -11,34 +11,46 @@ standard-library scheduler is [../run_matrix.py](../run_matrix.py).
 cd <workspace>
 export PYTHON_BIN=${PYTHON_BIN:-/opt/venvs/vllm/bin/python}
 
+# CPU-only preparation before real-data runs; existing valid lists are reused.
+"$PYTHON_BIN" benchmarks/helper/prepare_e2e_samples.py
+
 # Preview only: no CUDA, model imports, servers, or result directories.
-"$PYTHON_BIN" benchmarks/run_matrix.py --groups e2e --dry-run
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --dry-run
 
-# First paired SCBench run: one model, raw/BFTC, one clean restart per variant.
-"$PYTHON_BIN" benchmarks/run_matrix.py --groups e2e --sources scbench \
-  --models Qwen/Qwen3.5-4B --run-repeats 1 --run-id scbench_initial
+# First paired SCBench run: one model/capacity, one clean restart per variant.
+"$PYTHON_BIN" benchmarks/common/run_matrix.py --groups e2e --sources scbench \
+  --models Qwen/Qwen3.5-4B --l1-budgets-gib 16 --run-repeats 1 --run-id scbench_initial
 
-# Main matrix. Resume requires the identical manifest.
+# Both synthetic main workloads across five capacities (480 runs).
+bash benchmarks/LMCache_e2e/run_synthetic.sh --run-id synthetic_main
+
+# Default: main + retention, deduplicated (1,140 runs across five capacities).
 bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --run-id serving_main
+
+# Resume repeats the same run-id and configuration.
 bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --run-id serving_main --resume
 
-# Optional sensitivity groups; overlapping cases are deduplicated.
-"$PYTHON_BIN" benchmarks/run_matrix.py \
-  --groups e2e-context e2e-concurrency --run-id serving_sensitivity
-"$PYTHON_BIN" benchmarks/run_matrix.py \
-  --groups e2e-prefix e2e-tier --run-id serving_controlled
-
-# Supply calibrated absolute CPU-L1 budgets, not a workload-size multiplier.
-"$PYTHON_BIN" benchmarks/run_matrix.py --groups e2e-retention \
-  --l1-budgets-gib 8 16 32 --run-id serving_capacity
+# Retention-only diagnostic; already included above, do not rerun by default.
+"$PYTHON_BIN" benchmarks/common/run_matrix.py --groups e2e-retention \
+  --run-id serving_retention
 ```
 
-The last budget list is an example, not a measured working set for these models.
-Calibrate with a baseline fill at a sufficiently large L1 budget first. Use its
-committed L1 bytes only when eviction and admission-rejection counters are zero;
-choose the final absolute budgets around that working set. The same synthetic
-source count, token limit, seed, and trace are then reused at every budget.
-There is no tokens-per-GiB architecture estimate or working-set-ratio argument.
+The SCBench and synthetic-only commands are subsets, not prerequisites that must
+be repeated before a full run. The E2E shell script defaults to e2e + e2e-retention
+when --groups is omitted: 1,140 unique runs. An explicit --groups replaces this
+selection (for example, --groups e2e runs only the 1,080 main cases).
+Use it after dtype, weights, KV and ablation in the
+[manual experiment order](../README.md#manual-experiment-order).
+
+CPU L1 budgets are fixed absolute values: **16/24/32/48/64 GiB** for every E2E
+group. Override the list with --l1-budgets-gib; a single value narrows a diagnostic
+to one capacity. There is no separate scalar matrix budget option. This is the
+LMCache CPU L1 budget, not the container's total RAM limit; leave additional RAM
+for serving processes, model loading and system overhead.
+The same source count, token limit, seed and trace are reused across capacities.
+Budget size alone does not establish cache tier or hit rate: inspect committed
+bytes, lookup counters, eviction and FS I/O. No tokens-per-GiB estimate or
+working-set-ratio argument is used.
 
 ## Matrix
 
@@ -46,29 +58,145 @@ All four configured models participate in the main group:
 Qwen3.5-4B/9B, Gemma-4-E4B-it/12B-it. Sensitivity groups use Qwen3.5-4B and
 Gemma-4-E4B-it. The default engine is vLLM. BFTC uses EXP, ANS, 64 KiB,
 LOW_LEVEL + SINGLE_STREAM, workspace reuse, and no core report collection.
+The E2E total context ceiling is 128K (131,072 tokens), with up to 256 output tokens
+and request concurrency 4. There are no context-length or concurrency sweep
+groups. Multi-round schedules characterize request ordering and history reuse,
+not scaling across concurrency levels. PythonAPI's separate KV context/chunk
+experiments are unchanged.
 
 | Group | Default design | Cases including 3 independent repeats |
 | --- | --- | ---: |
-| e2e | Four models; SCBench + LongBench-v2 + ShareGPT; raw/BFTC | 120 |
-| e2e-context | Two models; input caps 4K/16K/32K; concurrency 4 | 180 |
-| e2e-concurrency | Two models; concurrency 1/2/4; input cap 16K | 180 |
-| e2e-prefix | Synthetic; offered prefix fractions 0/0.5/0.9 | 36 |
-| e2e-tier | Synthetic; cold/L1/L2 probes | 36 |
-| e2e-retention | Three explicit budgets; raw/BFTC x temporary/retain | 72 |
+| e2e | Four models; five peer workloads; five capacities; raw/BFTC | 1,080 |
+| e2e-retention | Synthetic QA; five capacities; raw/BFTC x temporary/retain | 120 |
 
-ShareGPT retains round_robin, session_burst, and zipf schedules. These explain
-why the main group has more than a single two-workload comparison.
-Groups are opt-in, not one giant Cartesian product; selecting all non-capacity
-E2E groups together yields 432 unique cases, not the sum of table rows.
+The default main group includes all five workloads at the same level:
+
+| Main workload | Runs across four models, five capacities, raw/BFTC and three restarts |
+| --- | ---: |
+| Synthetic long-doc QA | 120 |
+| Synthetic multi-round chat | 360 |
+| SCBench long-doc QA | 120 |
+| LongBench-v2 long-doc QA | 120 |
+| ShareGPT multi-round chat | 360 |
+
+Both synthetic chat and ShareGPT use round_robin, session_burst and zipf.
+Synthetic inputs are generated locally; they require a model/tokenizer but no
+downloaded dataset. Synthetic main runs use the ordinary natural-cache protocol,
+with no configured pre-store fraction. The synthetic shell entrypoint selects
+both main workloads. QA fills the complete prepared document before querying it;
+the reusable document prefix is nearly the whole query input, but actual cache
+hits depend on admission, capacity and eviction. MRC reuses growing session
+history and a 2,000-token shared system context, not a fixed hit-rate percentage.
+Synthetic chat keeps a 2,000-token shared prompt and 50-token follow-ups; its
+initial history is automatically fitted against **all** measured turns. The
+matrix targets 100K (102,400) full templated input tokens, with a 98K minimum,
+for synthetic chat and long-doc QA.
+No old turn is dropped during measured replay. Each pass replays the same
+three-round trace; three passes do not mean nine cumulatively growing rounds.
+ShareGPT remains unpadded real interaction data, with actual lengths recorded.
+
+## Fixed Sources and Lengths
+
+Use [prepare_e2e_samples.py](../helper/prepare_e2e_samples.py) with local model
+tokenizers before real-data runs. The matrix reads the resulting source manifests
+from source_manifest_root (default BM_results/e2e_inputs_long); it does not resample
+inside each baseline/BFTC/capacity run. Lists are fixed per model/tokenizer, not
+assumed identical across different tokenizers. Changed selection settings require
+a new manifest directory. Missing manifests fail before server startup.
+
+SCBench covers all 12 task types, selecting the shortest original body
+from each task, for 12 records in total. Tasks have equal quotas; an absent
+task cannot be replaced by another task's extra record. Lengths are
+measured with each model's tokenizer, so selected IDs may differ across models.
+Only when a selected record's full request exceeds the input budget is its body
+prefix shortened to at most 100K (102,400) tokens. Questions/options are preserved,
+and the final full requests are checked again. Fitting records stay unchanged,
+even if their bodies exceed 100K; short records are not padded. Set
+--scbench-overflow-body-tokens to change this target, or 0 to reject overflow.
+LongBench-v2 selects eight complete document bodies nearest 100K (102,400)
+tokens, subject to every full request fitting the context ceiling. LongBench
+documents are neither cropped nor padded to fill quotas.
+SCBench is a task collection containing real and synthetic tasks, not uniformly
+real-world prose. Questions/options come from task fields, never task labels or
+reference answers. SCBench cropping can remove answer evidence; these runs measure
+storage-system behavior, not official full-document task accuracy.
+
+Fill and every question use the identical prepared document body. Questions,
+choices, chat template, output budget and safety margin count toward the window.
+ShareGPT selects the eight longest eligible conversations by final measured input
+length. The last three user turns are measured; all preceding original pairs form
+the initial history. Earlier reference answers, not generated answers, are replayed
+so variants see identical requests. Over-budget conversations are excluded, not
+truncated/repeated. The downloaded split records are complete as provided, not
+reconstructed unsplit conversations. Insufficient eligible counts fail explicitly.
+
+Request rows and manifests record input_preparation, source_text_tokens,
+retained_text_tokens and actual full input_tokens. For documents, text tokens
+refer to the original/retained body; for synthetic chat they refer to its initial
+history. previous_request_shared_tokens and chunk_aligned_shared_tokens measure
+within-session prefix overlap, not cache hits. Server prompt_tokens must match
+the locally tokenized request; missing/mismatched values fail the request.
+Template tokenization explicitly returns token IDs, not a BatchEncoding field
+count. Before startup, max_model_len is derived from the largest actual prepared
+request + 256 output tokens + 16 safety tokens, bounded by 131,072. All paired
+variants/capacities use the same prepared requests and window; 128K is a ceiling,
+not a forced allocation for a short corpus. Chat rows also record history_turns
+and source_round_index.
+
+The default shell entrypoint selects e2e + e2e-retention: 1,140 unique runs and
+3,420 pass-level rows if all runs complete. Main contributes 1,080 retain-off
+runs; retention adds 60 retain-on runs for synthetic QA on Qwen3.5-4B and Gemma
+E4B. Its 60 retain-off cases reuse the main cases through scheduler deduplication.
+Both raw and BFTC receive the same on/off comparison. Real-data workloads remain
+retain-off; this default change does not double the whole matrix.
+Retention alone gives 120 runs; 60 repeat main synthetic QA/retain-off conditions.
+Main + retention in one invocation therefore give 1,140 unique runs, whereas
+separate invocations schedule 1,200 runs because they do not share deduplication state.
+Repeated conditions are not additional independent input samples.
 Use --sources and --models to narrow a group. --run-repeats changes independent
 server restarts; --iters belongs to the direct runner and means measured passes,
 not independent repetitions.
 
-The vLLM GPU KV budget is explicitly 8 GiB per paired case by default; adjust
-gpu_kv_cache_gib in the config for the hardware, keeping raw/BFTC equal.
+The vLLM GPU KV budget uses native automatic profiling after model loading.
+The default command passes neither --kv-cache-memory-bytes nor
+--gpu-memory-utilization, preserving vLLM 0.29's default utilization of 0.92.
+An explicit utilization override is available on the direct runner. Startup
+engine_kv_capacity.json records available cache-config metrics (blocks, token
+capacity and concurrency); unavailable exact allocation bytes remain null.
 No automatic shortening, precision change, or concurrency reduction occurs on OOM.
 Text-only serving uses --language-model-only. Full-checkpoint weight benchmarks
 are a different scope and include all supported checkpoint tensors.
+
+## Sample and Request Counts
+
+The default target is 12 SCBench records (one per task), otherwise eight source
+documents/conversations per run. Three
+independent restarts repeat the same source selection and seed; they do not
+triple the number of independent documents. The table assumes all requested
+sources are usable, no prompt filtering and successful requests, and excludes warmup.
+
+| Workload | Measured protocol per restart and variant | Requests per run |
+| --- | --- | ---: |
+| Synthetic long-doc QA | Eight document fills + two reuse passes, two queries/document/pass | 40 |
+| Synthetic multi-round chat | Eight sessions x three rounds x three passes, for each schedule | 72 |
+| SCBench | Twelve record fills + two reuse passes, four queries/record/pass | 108 |
+| LongBench-v2 | Eight document fills + two reuse passes, two queries/document/pass | 40 |
+| ShareGPT | Eight sessions x three rounds x three passes, for each schedule | 72 |
+| Synthetic retention | Eight document fills + two reuse passes, two queries/document/pass | 40 |
+
+SCBench's query count follows available source questions, with a floor of two
+and cap of four; the selected default records all supply four measured questions.
+LongBench's follow-up re-evaluates the source question; it is
+not a newly sampled independent question. ShareGPT schedules reorder the same
+session workload. Policy variants and restarts reuse the source selection.
+Actual source/request counts live in the runner manifest and requests.jsonl;
+fixed manifests require the requested source count. Repeated passes, variants
+and schedules must not be presented as independent dataset samples.
+
+Eight sources are a lightweight design for paired mechanism/system comparisons,
+not broad model-quality coverage or strong P99 evidence. With defaults, weight
+and KV microbenchmarks use five measurements per input, whereas E2E uses three
+independent restarts and workload-specific passes; these are different units.
 
 ## Protocol and Metrics
 
@@ -89,13 +217,10 @@ are a different scope and include all supported checkpoint tensors.
   subscribers disabled. Core generate_report remains off. Lookup token counters
   distinguish L1 from L2; missing counters or dropped events invalidate token
   deltas. Existing object-hit, eviction, admission, FS I/O, and backlog metrics remain.
-- A prefix experiment has exactly two passes: truncated-prefix prime and probe.
-  The manifest records actual chat-template token overlap and chunk-aligned overlap.
-  Offered reuse is not the measured cache hit rate.
-- Tier probes use vLLM with local prefix caching disabled. Cold has one fresh pass.
-  L1/L2 have prime + probe; L2 clears L1 only after draining, preserving FS data.
-  Counter evidence must show hits in the requested tier and none in the other tier;
-  otherwise the case fails. This confirms hit location, not 100% hit coverage.
+- Cache placement is natural throughout measured passes: no forced L1 clearing
+  between fill and reuse, and no requested-tier pass/fail rule. L1/L2 lookup,
+  eviction and FS I/O counters still report where data was actually retrieved.
+  Fresh-service setup and cleanup after engine warmup remain unchanged.
 - Raw and BFTC use the same native --prefetch-policy default/retain option.
   BFTC's retain_prefetched is derived from that option. No eviction-policy rewrite.
 
@@ -119,8 +244,9 @@ identity and input-file metadata. It does not hash large input payloads.
 Model/connector support still requires server-side verification. The benchmark
 does not claim that mixed recurrent/attention state is fully supported merely
 because the model starts; missing required status/counter data is an error.
-SGLang remains available via --engine sglang and SGLANG_PYTHON, but controlled
-tier probes are vLLM-only. No Llama/Mistral or datacenter-GPU evidence is implied.
+SGLang remains available via --engine sglang and SGLANG_PYTHON; its serving
+workflow still needs separate validation. No Llama/Mistral or datacenter-GPU
+evidence is implied.
 
 The old model-named matrices and environment-variable sweeps were removed.
 Small workload shell scripts now forward to the same scheduler; pass CLI options

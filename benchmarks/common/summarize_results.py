@@ -7,8 +7,10 @@ from collections import defaultdict
 import json
 from pathlib import Path
 import statistics
+import sys
 
-from experiment_utils import workspace_path, write_csv, write_json
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from common.experiment_utils import workspace_path, write_csv, write_json
 
 
 def quantile(values: list[float], q: float) -> float | None:

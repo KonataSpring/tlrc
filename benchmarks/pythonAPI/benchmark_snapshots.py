@@ -10,7 +10,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from experiment_utils import snapshot_is_complete, workspace_path, write_json
+from common.experiment_utils import snapshot_is_complete, workspace_path, write_json
 
 
 def read_snapshot(files: list[str], max_bytes: int, *, attention_only: bool = False) -> tuple[dict, dict]:

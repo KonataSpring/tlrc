@@ -13,7 +13,7 @@ import torch
 import bftc
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from experiment_utils import append_jsonl, cool_gpu, runtime_info, workspace_path, write_csv, write_json
+from common.experiment_utils import append_jsonl, cool_gpu, runtime_info, workspace_path, write_csv, write_json
 
 MODES = ("none", "direct", "exp", "sm", "both")
 Corpus = tuple[str, Mapping[str, torch.Tensor]]

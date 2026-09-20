@@ -2,4 +2,4 @@
 set -Eeuo pipefail
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
 PYTHON_BIN=${PYTHON_BIN:-${VLLM_PYTHON:-/opt/venvs/vllm/bin/python}}
-exec "$PYTHON_BIN" "$SCRIPT_DIR/../run_matrix.py" --groups kv kv-context kv-chunk "$@"
+exec "$PYTHON_BIN" "$SCRIPT_DIR/../common/run_matrix.py" --groups kv kv-context kv-chunk "$@"
