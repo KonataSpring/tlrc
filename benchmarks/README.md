@@ -516,7 +516,7 @@ fills the complete document before its reuse requests; there is no configured
 pre-store fraction, and eligible prefix reuse is not a guaranteed hit rate.
 E2E has a 128K total context ceiling (131,072 tokens), up to
 256 output tokens and fixed concurrency 4; there is no E2E context/concurrency sweep.
-CPU L1 capacities are **16/24/32/48/64 GiB**, shared by all E2E groups. The
+CPU L1 capacities are **16/32/48/64/80 GiB**, shared by all E2E groups. The
 retention comparison uses two representative models and is included in the
 default command below.
 
@@ -530,7 +530,7 @@ including three independent restarts. An explicit --groups replaces the default
 selection; --groups e2e requests the 1,080-run main group alone. Override
 the capacity list with --l1-budgets-gib (one value is allowed for a diagnostic).
 These are LMCache CPU cache budgets, not whole-container RAM limits. Leave room
-for the serving processes and system overhead, especially at 64 GiB. The vLLM
+for the serving processes and system overhead, especially at 80 GiB. The vLLM
 GPU KV capacity uses native automatic profiling, preserving vLLM 0.29's default
 gpu_memory_utilization=0.92. No fixed KV bytes or utilization override are passed.
 Available startup cache-config metrics are saved in engine_kv_capacity.json;

@@ -42,7 +42,7 @@ selection (for example, --groups e2e runs only the 1,080 main cases).
 Use it after dtype, weights, KV and ablation in the
 [manual experiment order](../README.md#manual-experiment-order).
 
-CPU L1 budgets are fixed absolute values: **16/24/32/48/64 GiB** for every E2E
+CPU L1 budgets are fixed absolute values: **16/32/48/64/80 GiB** for every E2E
 group. Override the list with --l1-budgets-gib; a single value narrows a diagnostic
 to one capacity. There is no separate scalar matrix budget option. This is the
 LMCache CPU L1 budget, not the container's total RAM limit; leave additional RAM

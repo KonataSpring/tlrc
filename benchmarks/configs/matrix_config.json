@@ -47,7 +47,7 @@
     "mrc_rounds": 3,
     "output_tokens": 256,
     "concurrency": 4,
-    "capacity_gib": [16, 24, 32, 48, 64],
+    "capacity_gib": [16, 32, 48, 64, 80],
     "schedules": ["round_robin", "session_burst", "zipf"]
   },
   "seed": 42,
