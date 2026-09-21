@@ -1,3 +1,4 @@
+#include "top/planner/representation.h"
 #include "top/package/package.h"
 
 #include "top/planner/codec_options.h"
@@ -5,67 +6,79 @@
 
 #include <utility>
 
-namespace bftc {
-
-namespace top::package {
-
-CompressionPackageMeta build_package_meta_from_plan(
-    const CodecOptions& codec_opts,
-    const top::planner::InternalSplitCompressPlan& plan,
-    std::size_t original_packed_storage_bytes,
-    const top::planner::ExpPayloadLayout& exp_layout,
-    const std::vector<std::size_t>& sm_payload_offsets,
-    std::size_t exp_payload_bytes,
-    std::size_t sm_payload_bytes) {
+namespace bftc::top::package {
+namespace pl = bftc::top::planner;
+CompressionPackageMeta build_representation_meta(
+    const CompressTensorViewsRequest& req, const pl::InternalSplitCompressPlan& plan) {
   CompressionPackageMeta meta;
-  meta.version = kCompressionPackageVersion;
-  meta.codec_opts = top::planner::codec_opts_for_exp_part(codec_opts);
-  meta.original_packed_storage_bytes = original_packed_storage_bytes;
-  meta.tensor_count = plan.tasks.size();
-  meta.exp_payload_bytes = exp_payload_bytes;
-  meta.sm_payload_bytes = sm_payload_bytes;
-  meta.payload_holes = exp_layout.payload_holes;
-  meta.payload_alignment = exp_layout.payload_alignment;
-  meta.tensors.reserve(plan.tasks.size());
-
-  std::size_t source_offset = 0;
-
-  for (std::size_t i = 0; i < plan.tasks.size(); ++i) {
+  meta.compression_mode = req.compression_mode;
+  meta.codec_opts =
+      req.compression_mode == CompressionMode::NONE ? CodecOptions{} : req.codec_opts;
+  meta.codec_opts.data_type = DataType::CHAR;
+  meta.tensor_count = req.tensors.size();
+  const bool split = pl::uses_split(req.compression_mode);
+  for (std::size_t i = 0; i < req.tensors.size(); ++i) {
+    const auto& input = req.tensors[i];
     const auto& task = plan.tasks[i];
-    TensorPartDescriptor desc;
-    desc.tensor_index = task.info.tensor_index;
-    desc.name = task.info.name;
-    desc.layer_name = task.info.layer_name;
-    desc.precision = task.info.precision;
-    desc.layout = task.info.layout;
-
-    desc.source_storage_byte_offset = source_offset;
-    desc.source_storage_byte_size = top::planner::canonical_storage_byte_size(task.info);
-
-    desc.exp_storage_kind = StoredPartKind::COMPRESSED;
-    desc.exp_codec_backend = task.exp_codec_backend;
-    desc.exp_logical_bytes = task.exp_logical_bytes;
-    desc.exp_stored_bytes = task.exp_compressed.compressed_bytes;
-    desc.exp_payload_offset = exp_layout.offsets.at(i);
-    desc.exp_low_level_subchunk_compressed_sizes =
-        task.exp_compressed.low_level_subchunk_compressed_sizes;
-
-    desc.sm_storage_kind = StoredPartKind::RAW;
-    desc.sm_logical_bytes = task.sm_logical_bytes;
-    desc.sm_stored_bytes = task.sm_logical_bytes;
-    desc.sm_payload_offset = sm_payload_offsets.at(i);
-
-    source_offset = common::checked_add(
-        source_offset,
-        desc.source_storage_byte_size,
-        "aggregate virtual source payload bytes");
-
-    meta.tensors.push_back(std::move(desc));
+    TensorPartDescriptor d;
+    d.name = input.name;
+    d.layer_name = input.layer_name;
+    d.tensor_index = input.tensor_index;
+    d.precision = input.precision;
+    d.layout = input.layout;
+    d.source_storage_byte_offset = meta.original_packed_storage_bytes;
+    d.source_storage_byte_size = input.storage_byte_size;
+    meta.original_packed_storage_bytes = common::checked_add(
+        meta.original_packed_storage_bytes, input.storage_byte_size, "original storage bytes");
+    d.exp_logical_bytes =
+        split ? task.exp_logical_bytes
+              : pl::raw_part_bytes(input.precision, input.layout, input.storage_byte_size);
+    d.sm_logical_bytes = split ? task.sm_logical_bytes : 0;
+    d.exp_codec_backend = d.sm_codec_backend = req.scheduler_opts.batched_codec_backend;
+    if (req.compression_mode == CompressionMode::DIRECT) {
+      d.exp_codec_data_type = pl::direct_codec_data_type(req.codec_opts.algorithm, input.precision);
+      d.direct_byte_fallback = pl::direct_byte_fallback(req.codec_opts.algorithm, input.precision);
+    }
+    d.exp_storage_kind = pl::compresses_part(req.compression_mode, PackagePayloadKind::EXP)
+                             ? StoredPartKind::COMPRESSED
+                             : StoredPartKind::RAW;
+    d.sm_storage_kind = pl::compresses_part(req.compression_mode, PackagePayloadKind::SM)
+                            ? StoredPartKind::COMPRESSED
+                            : StoredPartKind::RAW;
+    if (d.exp_storage_kind == StoredPartKind::RAW) {
+      d.exp_stored_bytes = d.exp_logical_bytes;
+      d.exp_payload_offset = meta.exp_payload_bytes;
+      meta.exp_payload_bytes =
+          common::checked_add(meta.exp_payload_bytes, d.exp_stored_bytes, "raw EXP bytes");
+    }
+    if (d.sm_storage_kind == StoredPartKind::RAW) {
+      d.sm_stored_bytes = d.sm_logical_bytes;
+      d.sm_payload_offset = meta.sm_payload_bytes;
+      meta.sm_payload_bytes =
+          common::checked_add(meta.sm_payload_bytes, d.sm_stored_bytes, "raw SM bytes");
+    }
+    meta.tensors.push_back(std::move(d));
   }
 
   return meta;
 }
+std::size_t finalize_representation_part(CompressionPackageMeta& meta, PackagePayloadKind part) {
+    std::size_t cursor = 0;
+    for (auto& d : meta.tensors) {
+      const auto bytes = part == PackagePayloadKind::EXP ? d.exp_stored_bytes : d.sm_stored_bytes;
+      const auto aligned =
+          bytes ? pl::align_up_payload_offset(cursor, 8, "compressed part offset") : cursor;
+      meta.payload_holes |= aligned != cursor;
+      (part == PackagePayloadKind::EXP ? d.exp_payload_offset : d.sm_payload_offset) = aligned;
+      cursor = common::checked_add(aligned, bytes, "final compressed part bytes");
+    }
+    meta.payload_alignment = 8;
+    if (part == PackagePayloadKind::EXP) {
+      meta.exp_payload_bytes = cursor;
+    } else {
+      meta.sm_payload_bytes = cursor;
+    }
 
-} // namespace top::package
-
-} // namespace bftc
+  return cursor;
+}
+}

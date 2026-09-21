@@ -36,7 +36,7 @@ class L1CompressionController:
     def __init__(self, l1_manager: "L1Manager", config: "BftcModeConfig") -> None:
         if config.type != "bftc":
             raise ValueError(f"unsupported bftc mode type: {config.type!r}")
-        module = import_module("bftc.integrations.lmcache")
+        module = import_module("bftc.integrations.lmcache.codec")
         self._codec = module.create_bftc_blob_codec(config.kwargs)
         self._store_batch_chunks = config.store_batch_chunks
         self._l1_manager = l1_manager

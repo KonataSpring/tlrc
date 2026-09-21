@@ -1,12 +1,13 @@
+#include "top/package/buffers.h"
 #include "bftc/bftc.h"
 #include "common/common_internal.h"
 #include "common/cuda_utils.h"
-#include "top/execution/execution_internal.h"
+#include "common/memory.h"
 #include "top/package/container_format.h"
 #include "top/package/loader_options.h"
 #include "top/package/package_container.h"
 #include "top/package/validation.h"
-#include "top/tensor_view_ops.h"
+#include "common/common_internal.h"
 
 #include <algorithm>
 #include <chrono>
@@ -808,7 +809,7 @@ PackageLoadResult load_device_staged_container(
     const auto device_alloc_start = collect_io_metrics
                                         ? std::chrono::steady_clock::now()
                                         : std::chrono::steady_clock::time_point{};
-    package.exp_payload = common::allocate_package_payload_buffer(
+    package.exp_payload = top::package::allocate_package_payload_buffer(
         opts.package_buffer_allocator,
         PackagePayloadKind::EXP,
         result.exp_bytes,
@@ -816,7 +817,7 @@ PackageLoadResult load_device_staged_container(
         stream,
         opts.gpu,
         false);
-    package.sm_payload = common::allocate_package_payload_buffer(
+    package.sm_payload = top::package::allocate_package_payload_buffer(
         opts.package_buffer_allocator,
         PackagePayloadKind::SM,
         result.sm_bytes,

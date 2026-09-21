@@ -31,8 +31,6 @@ struct BatchMemoryPlanner {
   std::vector<std::size_t> compress_output_bound_bytes;
   std::vector<std::uint8_t> compress_output_bound_sources;
   mutable std::unordered_map<std::string, std::size_t> workspace_cache;
-  // Representation execution reserves all retained outputs once globally.
-  bool outputs_budgeted_externally = false;
   std::size_t arena_alignment = alignof(std::max_align_t);
 };
 
@@ -78,13 +76,6 @@ BatchMemoryPlanner make_batch_memory_planner(
     const SchedulerOptions& scheduler_opts,
     cudaStream_t stream);
 
-std::size_t batch_memory_fixed_cost_bytes(const BatchMemoryPlanner& planner);
-std::size_t estimate_compress_retained_output_bound_bytes(
-    const BatchMemoryPlanner& planner);
-std::size_t estimate_compress_final_exp_payload_bound_bytes(
-    const BatchMemoryPlanner& planner);
-std::size_t estimate_compress_final_sm_payload_bytes(
-    const BatchMemoryPlanner& planner);
 
 BatchMemoryEstimateBreakdown estimate_batch_memory_breakdown(
     const BatchMemoryPlanner& planner,
@@ -114,7 +105,5 @@ std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
     const std::vector<std::size_t>& group_ends = {},
     bool one_group_per_batch = false);
 
-std::vector<std::size_t> estimate_task_ordering_costs(
-    const BatchMemoryPlanner& planner);
 
 } // namespace bftc::top::planner

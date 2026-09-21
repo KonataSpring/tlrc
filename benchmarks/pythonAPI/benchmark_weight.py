@@ -9,6 +9,7 @@ import statistics
 import sys
 import tempfile
 import time
+import traceback
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -724,22 +725,10 @@ def compare_selected_tensors(
         name = str(entry.name)
         if name not in expected:
             raise AssertionError(f"Unexpected decompressed tensor: {name}")
+        if name in seen:
+            raise AssertionError(f"Duplicate restored tensor: {name}")
         seen.add(name)
-        tensor = entry.tensor
-        reference = expected[name]
-        if tensor.dtype != reference.dtype:
-            raise AssertionError(f"{name}: dtype mismatch {tensor.dtype} != {reference.dtype}")
-        if tuple(tensor.size()) != tuple(reference.size()):
-            raise AssertionError(f"{name}: shape mismatch {tuple(tensor.size())} != {tuple(reference.size())}")
-        if tuple(tensor.stride()) != tuple(reference.stride()):
-            raise AssertionError(
-                f"{name}: stride mismatch {tuple(tensor.stride())} != {tuple(reference.stride())}"
-            )
-        if not torch.equal(
-            tensor.detach().cpu().contiguous().view(torch.uint8),
-            reference.detach().cpu().contiguous().view(torch.uint8),
-        ):
-            raise AssertionError(f"{name}: tensor values differ")
+        cm.assert_tensor_bitwise_equal(entry.tensor, expected[name], name=name)
     missing = sorted(set(expected) - seen)
     if missing:
         raise AssertionError(f"Missing decompressed tensor(s): {', '.join(missing)}")
@@ -1114,6 +1103,7 @@ def run_one_bftc_flow(
                 output_entries = None
                 clean_cuda()
         except Exception as exc:
+            traceback.print_exc()
             row = failed_run_row(
                 args=args,
                 model_name=model_name,
@@ -1267,6 +1257,7 @@ def run_one_raw_flow(
         )
         result_row = WeightFlowRun(**fields)
     except Exception as exc:
+        traceback.print_exc()
         result_row = failed_run_row(
             args=args,
             model_name=model_name,

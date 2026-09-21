@@ -620,3 +620,29 @@ do not mix old and new manifests.
 Entropy characterization is a separate diagnostic, not a sixth main category.
 See [Python API experiments](pythonAPI/README.md) and
 [E2E experiments](LMCache_e2e/README.md) for detailed measurement boundaries.
+
+## Manifest contract upgrade
+
+New matrix runs write `schema_version=1` without a benchmark source-code
+digest. Resume and summarization reject older manifests and manifests carrying
+the removed digest. Start a new run directory; existing results are not rewritten.
+Resume still compares configuration, cases, interpreter, input size/mtime
+inventory and snapshot settings. Case IDs and request/body SHA records are unchanged.
+Source-selection manifests use schema v3 and no tokenizer/template fingerprint.
+
+## Logical bytes and scalar checkpoints
+
+All arbitrary-tensor byte export and bitwise comparison uses
+`common/tensor_bytes.py`. Flatten before changing element width and ensure a
+unit element stride, including for scalar, empty, broadcast and singleton views.
+Compare dtype, shape, stride and storage offset before comparing logical bytes;
+never cast floating values to implement lossless verification. BF16/FP8 bytes
+must pass through uint8 before NumPy export. Raw container metadata preserves
+scalar `shape=[]`; checkpoint scalars are not filtered out. Bounded snapshot
+sampling includes complete scalars when their dtype width fits the remaining
+byte budget, while retaining leading-row sampling for non-scalar tensors.
+
+`pythonAPI/tests/test_scalar_weight_flow.py` creates only synthetic safetensors
+checkpoints, exercises raw and BFTC weight flows, and checks raw-container byte
+I/O. It requires no model downloads or model services. Weight-flow failure logs
+retain the original traceback; byte-comparison errors identify tensor layout.

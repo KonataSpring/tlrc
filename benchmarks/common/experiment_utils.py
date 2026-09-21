@@ -138,3 +138,14 @@ def device_monitor(gpu: int, path: Path):
         "sampling_interval_ms": 200, "sample_count": len(samples),
         "sampled_device_used_peak_bytes": max(samples) if samples else None,
         "exact_peak": False})
+
+MATRIX_MANIFEST_SCHEMA_VERSION = 1
+
+
+def validate_matrix_manifest(manifest: dict) -> None:
+    """Accept only the current matrix contract; old runs need a new directory."""
+    if (not isinstance(manifest, dict)
+            or type(manifest.get("schema_version")) is not int
+            or manifest["schema_version"] != MATRIX_MANIFEST_SCHEMA_VERSION
+            or "benchmark_source_digest" in manifest):
+        raise ValueError("Matrix manifest requires schema_version=1 without a source digest; start a new run")

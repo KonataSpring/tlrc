@@ -20,15 +20,12 @@ struct PreparedDecompressPlanTemplate {
 
 struct TensorTask {
   TensorInfo info{};
-  const uint8_t* packed_input_base = nullptr;
   uint8_t* packed_output_base = nullptr;
   const TensorPartDescriptor* package_desc = nullptr;
   std::size_t original_storage_byte_offset = 0;
   std::size_t compact_output_byte_offset = 0;
   std::size_t exp_logical_bytes = 0;
   std::size_t sm_logical_bytes = 0;
-  BatchedCodecBackend exp_codec_backend = BatchedCodecBackend::LOW_LEVEL;
-  CompressedBuffer exp_compressed{};
 };
 
 struct InternalSplitCompressPlan {
@@ -42,16 +39,6 @@ struct InternalDecompressMergePlan {
   std::shared_ptr<const PreparedDecompressPlanTemplate> prepared_template;
   double selection_ms = 0.0;
   double plan_ms = 0.0;
-};
-
-struct SerialSplitState {
-  CompressedBuffer exp_comp{};
-  bool exp_comp_owned = true;
-};
-
-struct SelectionMatchSummary {
-  std::vector<const TensorPartDescriptor*> selected_descs;
-  std::size_t compact_output_bytes = 0;
 };
 
 } // namespace bftc::top::planner

@@ -1,7 +1,6 @@
 #include "common.h"
 
-#include "top/package/validation.h"
-#include "top/tensor_view_ops.h"
+#include "top/selection.h"
 
 #include <chrono>
 #include <unordered_map>
@@ -415,7 +414,7 @@ py::list decompress_package_to_entries(
                             ? std::chrono::steady_clock::now()
                             : std::chrono::steady_clock::time_point{};
   const auto selection_summary =
-      bftc::top::package::collect_selected_descriptors(
+      bftc::top::collect_selected_descriptors(
           request.package.meta,
           selection);
 

@@ -10,7 +10,7 @@ import statistics
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from common.experiment_utils import workspace_path, write_csv, write_json
+from common.experiment_utils import validate_matrix_manifest, workspace_path, write_csv, write_json
 
 
 def quantile(values: list[float], q: float) -> float | None:
@@ -31,6 +31,7 @@ def json_lines(path: Path) -> list[dict]:
 
 def summarize(root: Path) -> None:
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    validate_matrix_manifest(manifest)
     summaries = []
     for case in manifest["cases"]:
         directory = root / "cases" / case["case_id"]

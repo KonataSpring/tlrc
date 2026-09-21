@@ -202,7 +202,8 @@ def test_output_reuse_sequence_of_dict_entries_smoke() -> None:
     )
 
 
-def test_byte_budget_batch_planner_report_SINGLE_STREAM_smoke() -> None:
+@pytest.mark.parametrize("compression_mode", ["exp", "sm", "both", "direct"])
+def test_byte_budget_batch_planner_report_SINGLE_STREAM_smoke(compression_mode) -> None:
     inputs = _make_sample_tensors("cuda")
     scheduler = bftc.SchedulerOptions()
     scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
@@ -217,9 +218,12 @@ def test_byte_budget_batch_planner_report_SINGLE_STREAM_smoke() -> None:
         scheduler=scheduler,
         output_location="cuda",
         generate_report=True,
+        compression_mode=compression_mode,
     )
     assert compressed.report is not None
     planner = compressed.report.batch_planner
+    fields = 2 if compression_mode == "both" else 1
+    assert planner.task_count == len(inputs) * fields
     assert planner.enabled == 1
     assert planner.execution_mode == bftc.ExecutionMode.SINGLE_STREAM
     assert planner.resolved_byte_budget >= 1
@@ -231,7 +235,10 @@ def test_byte_budget_batch_planner_report_SINGLE_STREAM_smoke() -> None:
     assert len(planner.executed_batches) == planner.executed_batch_count
     for batch in planner.executed_batches:
         assert 0 <= int(batch.begin) < int(batch.end)
-        assert int(batch.tensor_count) == int(batch.end) - int(batch.begin)
+        fields = 2 if compression_mode == "both" else 1
+        assert int(batch.end) - int(batch.begin) == fields * int(batch.tensor_count)
+        assert len(batch.tensor_indices) == int(batch.tensor_count)
+        assert len(batch.task_indices) == fields * int(batch.tensor_count)
         assert int(batch.byte_budget) == int(planner.resolved_byte_budget)
         assert int(batch.estimated_total_bytes) >= int(batch.estimated_variable_bytes)
         assert int(batch.estimated_variable_bytes) == max(
@@ -247,7 +254,8 @@ def test_byte_budget_batch_planner_report_SINGLE_STREAM_smoke() -> None:
         assert int(batch.actual_scratch_free_count) >= 0
 
 
-def test_byte_budget_auto_resolved_budget_and_report_multistream_smoke() -> None:
+@pytest.mark.parametrize("compression_mode", ["exp", "sm", "both", "direct"])
+def test_byte_budget_auto_resolved_budget_and_report_multistream_smoke(compression_mode) -> None:
     source = _make_sample_tensors("cuda")
     scheduler = bftc.SchedulerOptions()
     scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
@@ -263,9 +271,12 @@ def test_byte_budget_auto_resolved_budget_and_report_multistream_smoke() -> None
         scheduler=scheduler,
         output_location="cuda",
         generate_report=True,
+        compression_mode=compression_mode,
     )
     assert compressed.report is not None
     planner = compressed.report.batch_planner
+    fields = 2 if compression_mode == "both" else 1
+    assert planner.task_count == len(source) * fields
     assert planner.enabled == 1
     assert planner.execution_mode == bftc.ExecutionMode.MULTI_STREAM
     assert planner.resolved_byte_budget >= 1

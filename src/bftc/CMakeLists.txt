@@ -109,6 +109,8 @@ set(BFTC_CORE_SOURCES
   src/common/runtime_info.cpp
   src/common/workspace_pool.cpp
   src/nvcomp_codec/common/alloc_internal.cpp
+  src/nvcomp_codec/common/buffer_cleanup.cpp
+  src/nvcomp_codec/common/codec_validation.cpp
   src/nvcomp_codec/common/backend.cpp
   src/nvcomp_codec/common/batched_api.cpp
   src/nvcomp_codec/common/batched_cleanup.cpp
@@ -124,26 +126,24 @@ set(BFTC_CORE_SOURCES
   src/nvcomp_codec/high_level/scratch_tracker.cpp
   src/nvcomp_codec/high_level/session.cpp
   src/nvcomp_codec/low_level/bounds.cpp
+  src/nvcomp_codec/low_level/capabilities.cpp
   src/nvcomp_codec/low_level/compress.cpp
   src/nvcomp_codec/low_level/decompress.cpp
   src/nvcomp_codec/low_level/pack.cpp
   src/nvcomp_codec/low_level/packed_payload_assembly.cu
   src/nvcomp_codec/low_level/session.cpp
   src/top/tensor_view.cpp
-  src/top/compress.cpp
-  src/top/decompress.cpp
-  src/top/execution/serial_compress.cpp
-  src/top/execution/representation.cpp
-  src/top/execution/serial_decompress.cpp
-  src/top/execution/single_stream_compress.cpp
-  src/top/execution/single_stream_decompress.cpp
-  src/top/execution/multi_stream.cpp
-  src/top/execution/multi_stream_compress.cpp
-  src/top/execution/multi_stream_decompress.cpp
+  src/top/selection.cpp
+  src/top/request_validation.cpp
+  src/top/execution/executor.cpp
+  src/top/execution/copy_only.cpp
+  src/top/planner/execution_plan.cpp
   src/top/planner/split_compress_plan.cpp
+  src/top/planner/decompress_plan.cpp
   src/top/planner/batch_memory_planner.cpp
   src/top/planner/summary_metrics.cpp
   src/top/package/package.cpp
+  src/top/package/buffers.cpp
   src/top/package/meta_binary.cpp
   src/top/package/package_container.cpp
   src/top/package/package_loader.cpp
@@ -225,4 +225,18 @@ if(NOT BFTC_SKIP_INSTALL_RULES)
     NAMESPACE bftc::
     DESTINATION "${BFTC_INSTALL_CMAKEDIR}"
   )
+endif()
+
+option(BFTC_BUILD_CORE_TESTS "Build focused internal execution-plan acceptance checks" OFF)
+if(BFTC_BUILD_CORE_TESTS)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "Controlled CUDA allocation failure test requires Linux linker wrapping")
+  endif()
+  add_executable(bftc_scalar_split_test tests/test_scalar_split_merge.cpp)
+  target_link_libraries(bftc_scalar_split_test PRIVATE bftc::split_merge)
+  add_executable(bftc_execution_plan_test tests/test_execution_plan.cpp)
+  target_include_directories(bftc_execution_plan_test PRIVATE "${BFTC_PRIVATE_INCLUDE_DIR}")
+  target_link_libraries(bftc_execution_plan_test PRIVATE bftc::core)
+  target_link_options(bftc_execution_plan_test PRIVATE "-Wl,--wrap=cudaMallocAsync" "-Wl,--wrap=cudaEventSynchronize"
+    "-Wl,--wrap=cudaStreamSynchronize")
 endif()

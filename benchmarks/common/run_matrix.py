@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 from collections import Counter, defaultdict
 from datetime import datetime
 import json
@@ -15,18 +14,10 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from common.experiment_utils import ROOT, append_jsonl, case_id, cool_gpu, device_monitor, fatal_gpu_error, runtime_info, snapshot_is_complete, workspace_path, write_json
+from common.experiment_utils import MATRIX_MANIFEST_SCHEMA_VERSION, validate_matrix_manifest, ROOT, append_jsonl, case_id, cool_gpu, device_monitor, fatal_gpu_error, runtime_info, snapshot_is_complete, workspace_path, write_json
 
 GROUPS = ("weight", "kv", "kv-context", "kv-chunk", "e2e",
           "e2e-retention")
-
-
-def benchmark_source_digest() -> str:
-    digest = hashlib.sha256()
-    for source in sorted((ROOT / "benchmarks").rglob("*.py")):
-        digest.update(source.relative_to(ROOT).as_posix().encode())
-        digest.update(source.read_bytes().replace(b"\r\n", b"\n"))
-    return digest.hexdigest()
 
 
 def snapshot_source_case(case: dict, spec: dict) -> bool:
@@ -256,13 +247,18 @@ def main() -> int:
     root = (result_base / run_id).resolve()
     if root == result_base or root.parent != result_base:
         parser.error("run-id must resolve to a direct child of BM_results")
-    manifest = {"config": config, "cases": cases, "python": args.python,
-                "benchmark_source_digest": benchmark_source_digest(), "input_file_metadata": input_inventory(cases),
+    manifest = {"schema_version": MATRIX_MANIFEST_SCHEMA_VERSION, "config": config, "cases": cases, "python": args.python,
+                "input_file_metadata": input_inventory(cases),
                 "snapshot_export": snapshot_spec}
     if root.exists():
         if not args.resume or not (root / "manifest.json").exists():
             parser.error("Run directory already exists; choose a new run-id or --resume")
-        if json.loads((root / "manifest.json").read_text(encoding="utf-8")) != manifest:
+        previous_manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        try:
+            validate_matrix_manifest(previous_manifest)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if previous_manifest != manifest:
             parser.error("Resume requires the same complete manifest; use a new run-id after changing settings")
     else:
         write_json(root / "manifest.json", manifest)

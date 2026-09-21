@@ -30,7 +30,9 @@ HighLevelBatchOutputLayout build_high_level_batch_output_layout(
 std::size_t high_level_batch_compaction_device_workspace_bytes(
     std::size_t output_count);
 
-// Compact independent HIGH_LEVEL bitstreams into one exact-size batch slab.
+// Compact byte streams into an exact-size slab, zeroing only layout gaps during
+// the gather. Output ranges must not overlap; input order may be arbitrary.
+// One nonempty input uses a direct asynchronous copy with no descriptor workspace.
 // When reusable_workspace is non-null, descriptor staging remains alive until
 // the owning manager session is destroyed. Without one, this function drains
 // the descriptor copy and kernel before returning so local pinned memory cannot

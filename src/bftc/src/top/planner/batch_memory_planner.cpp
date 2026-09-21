@@ -186,14 +186,11 @@ BatchMemoryEstimateBreakdown make_compress_breakdown(
       (stats.output_bound_source_mask & kBoundSourceLowLevel) != 0;
   const bool uses_single_stream_arena =
       planner.scheduler_opts.execution_mode == ExecutionMode::SINGLE_STREAM;
-  out.exp_tmp_bytes =
-      uses_single_stream_arena ? stats.exp_arena_bytes : stats.exp_bytes;
-  // SERIAL and SINGLE_STREAM write SM directly into their already-accounted
-  // final payload. MULTI_STREAM retains its per-task SM scratch path.
-  out.sm_tmp_bytes =
-      planner.scheduler_opts.execution_mode != ExecutionMode::MULTI_STREAM
-          ? 0
-          : stats.sm_bytes;
+  // All schedulers now use aligned field arenas, including one-group serial batches.
+  out.exp_tmp_bytes = stats.exp_arena_bytes;
+  // Raw fields are written directly into final payloads; encoded fields each
+  // enter this lower-level cost model as an independent byte input.
+  out.sm_tmp_bytes = 0;
   out.compressed_output_bound_bytes =
       uses_single_stream_arena
           ? stats.output_bound_arena_bytes
@@ -379,10 +376,7 @@ BatchMemoryEstimateBreakdown make_decompress_breakdown(
     const BatchMemoryPlanner& planner,
     const BatchStats& stats) {
   BatchMemoryEstimateBreakdown out;
-  out.exp_tmp_bytes =
-      (planner.scheduler_opts.execution_mode == ExecutionMode::SINGLE_STREAM)
-          ? stats.exp_arena_bytes
-          : stats.exp_bytes;
+  out.exp_tmp_bytes = stats.exp_arena_bytes;
   out.exp_stored_bytes = stats.stored_bytes;
   out.nvcomp_workspace_bytes = query_planner_decompress_temp_bytes_cached(
       planner,
@@ -496,69 +490,6 @@ BatchMemoryPlanner make_batch_memory_planner(
   return planner;
 }
 
-std::size_t batch_memory_fixed_cost_bytes(const BatchMemoryPlanner& planner) {
-  static_cast<void>(planner);
-  return 0;
-}
-
-std::size_t estimate_compress_retained_output_bound_bytes(
-    const BatchMemoryPlanner& planner) {
-  if (planner.operation != BatchMemoryOperation::COMPRESS) {
-    return 0;
-  }
-  const bool aggregate_outputs =
-      planner.scheduler_opts.execution_mode == ExecutionMode::SINGLE_STREAM;
-  std::size_t total = 0;
-  for (const std::size_t bytes : planner.compress_output_bound_bytes) {
-    total = aggregate_outputs
-                ? aligned_append(
-                      total,
-                      bytes,
-                      8,
-                      "estimated retained EXP output bytes")
-                : common::checked_add(
-                      total,
-                      bytes,
-                      "estimated retained EXP output bytes");
-  }
-  return total;
-}
-
-std::size_t estimate_compress_final_exp_payload_bound_bytes(
-    const BatchMemoryPlanner& planner) {
-  if (planner.operation != BatchMemoryOperation::COMPRESS) {
-    return 0;
-  }
-  constexpr std::size_t kPayloadAlignment = 8;
-  std::size_t cursor = 0;
-  for (const std::size_t bytes : planner.compress_output_bound_bytes) {
-    if (bytes == 0) {
-      continue;
-    }
-    const std::size_t remainder = cursor % kPayloadAlignment;
-    if (remainder != 0) {
-      cursor = common::checked_add(
-          cursor,
-          kPayloadAlignment - remainder,
-          "estimated final EXP payload alignment");
-    }
-    cursor = common::checked_add(cursor, bytes, "estimated final EXP payload bytes");
-  }
-  return cursor;
-}
-
-std::size_t estimate_compress_final_sm_payload_bytes(
-    const BatchMemoryPlanner& planner) {
-  if (planner.operation != BatchMemoryOperation::COMPRESS) {
-    return 0;
-  }
-  std::size_t total = 0;
-  for (const auto& task : planner.tasks) {
-    total = common::checked_add(total, task.sm_logical_bytes, "estimated final SM payload bytes");
-  }
-  return total;
-}
-
 BatchMemoryEstimateBreakdown estimate_batch_memory_breakdown(
     const BatchMemoryPlanner& planner,
     const std::vector<std::size_t>& task_indices,
@@ -665,10 +596,6 @@ std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
   }
 
   byte_budget = std::max<std::size_t>(1, byte_budget);
-  const std::size_t fixed_cost = batch_memory_fixed_cost_bytes(planner);
-  const std::size_t long_lived_bytes =
-      estimate_compress_final_sm_payload_bytes(planner);
-  std::size_t retained_before = 0;
   BatchMemoryRetainedWorkspace retained_workspace_before;
 
   BatchCostAccumulator current;
@@ -689,21 +616,11 @@ std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
     for (auto i = local; i < group_end; ++i) candidate.add_task(planner, task_indices, i);
     const BatchMemoryEstimateBreakdown candidate_breakdown =
         candidate.breakdown(planner);
-    const std::size_t candidate_context_bytes = common::checked_add(
-        common::checked_add(
-            fixed_cost,
-            long_lived_bytes,
-            "batch memory fixed+long-lived bytes"),
-        retained_before,
-        "batch memory retained output before batch");
     const std::size_t candidate_decision_variable =
         estimate_batch_decision_variable_bytes(
             candidate_breakdown,
             retained_workspace_before);
-    const std::size_t candidate_total = common::checked_add(
-        candidate_context_bytes,
-        candidate_decision_variable,
-        "batch memory candidate total bytes");
+    const std::size_t candidate_total = candidate_decision_variable;
 
     const bool exceeds_byte_budget = candidate_total > byte_budget;
     if (current.task_count != 0 && (exceeds_byte_budget || one_group_per_batch)) {
@@ -711,10 +628,7 @@ std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
           begin,
           local,
           current_breakdown});
-      retained_before = planner.outputs_budgeted_externally ? 0 : common::checked_add(
-          retained_before,
-          current_breakdown.retained_output_bytes,
-          "batch memory retained output after batch");
+      // Retained outputs and cross-worker admission belong to ExecutionPlan.
       retained_workspace_before = merge_retained_workspace(
           retained_workspace_before,
           current_breakdown);
@@ -736,59 +650,6 @@ std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
         begin,
         task_indices.size(),
         current_breakdown});
-  }
-  return out;
-}
-
-std::vector<std::size_t> estimate_task_ordering_costs(
-    const BatchMemoryPlanner& planner) {
-  struct OrderingCostCacheEntry {
-    std::size_t exp_logical_bytes = 0;
-    std::size_t sm_logical_bytes = 0;
-    std::size_t exp_stored_bytes = 0;
-    std::size_t compress_output_bound_bytes = 0;
-    std::uint8_t compress_output_bound_source = kBoundSourceNone;
-    std::size_t cost = 0;
-  };
-
-  std::vector<std::size_t> out;
-  out.reserve(planner.tasks.size());
-  std::vector<OrderingCostCacheEntry> cache;
-  cache.reserve(planner.tasks.size());
-  for (std::size_t i = 0; i < planner.tasks.size(); ++i) {
-    const BatchMemoryTask& task = planner.tasks[i];
-    OrderingCostCacheEntry key;
-    key.exp_logical_bytes = task.exp_logical_bytes;
-    key.sm_logical_bytes = task.sm_logical_bytes;
-    key.exp_stored_bytes =
-        (planner.operation == BatchMemoryOperation::DECOMPRESS) ? 0 : task.exp_stored_bytes;
-    if (i < planner.compress_output_bound_bytes.size()) {
-      key.compress_output_bound_bytes = planner.compress_output_bound_bytes[i];
-    }
-    if (i < planner.compress_output_bound_sources.size()) {
-      key.compress_output_bound_source = planner.compress_output_bound_sources[i];
-    }
-    bool found = false;
-    for (const auto& entry : cache) {
-      if (entry.exp_logical_bytes == key.exp_logical_bytes &&
-          entry.sm_logical_bytes == key.sm_logical_bytes &&
-          entry.exp_stored_bytes == key.exp_stored_bytes &&
-          entry.compress_output_bound_bytes == key.compress_output_bound_bytes &&
-          entry.compress_output_bound_source == key.compress_output_bound_source) {
-        out.push_back(entry.cost);
-        found = true;
-        break;
-      }
-    }
-    if (found) {
-      continue;
-    }
-
-    BatchCostAccumulator acc;
-    acc.add_task_index(planner, i);
-    key.cost = acc.breakdown(planner).variable_bytes;
-    cache.push_back(key);
-    out.push_back(key.cost);
   }
   return out;
 }

@@ -31,11 +31,14 @@ deployment configuration:
 |   |   `-- cmake/                # CMake package configuration
 |   `-- LMCache-v0.5.5/           # LMCache v0.5.5 runtime with BFTC integration
 |-- benchmarks/
+|   |-- common/                   # shared experiment, matrix and summary utilities
+|   |-- configs/                  # shared experiment configuration
 |   |-- pythonAPI/                # direct weight and KV-cache package benchmarks
 |   |-- LMCache_e2e/              # vLLM/SGLang + LMCache online benchmarks
 |   `-- helper/                   # dataset preparation helpers
 |-- docker/
 |   |-- Dockerfile.bftc_e2e
+|   |-- Dockerfile.bftc_gpu_tests  # explicit GPU validation image
 |   `-- README.md                 # image build and deployment guide
 |-- LICENSE
 `-- README.md
@@ -47,6 +50,8 @@ have the following additional directories:
 
 ```text
 <workspace>/
+|-- futurework/                   # local research files (Git/Docker ignored)
+|   `-- prv/                      # private working notes
 |-- model/                        # locally supplied model repositories
 |-- dataset/                      # locally prepared benchmark datasets
 |-- BM_results/                   # generated benchmark results and logs
@@ -55,6 +60,12 @@ have the following additional directories:
 
 Benchmark scripts create `BM_results/` as needed. `model/` and `dataset/` must
 be supplied before the corresponding workloads run.
+
+Private design notes and experiment instructions live in `futurework/prv/`.
+The local `AGENTS.md` independently defines the current technology stack,
+version declarations, coding conventions, and work boundaries. The entire
+`futurework/` directory and `AGENTS.md` are excluded from version control and
+Docker build contexts.
 
 ## Core Library
 

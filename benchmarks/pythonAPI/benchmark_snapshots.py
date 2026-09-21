@@ -29,15 +29,22 @@ def read_snapshot(files: list[str], max_bytes: int, *, attention_only: bool = Fa
                 # Slice before materializing a large embedding/checkpoint tensor.
                 widths = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "F8_E5M2": 1}
                 width = widths.get(view.get_dtype())
-                if width is None or not shape or any(size == 0 for size in shape):
+                if width is None or any(size == 0 for size in shape):
                     continue
-                rowsize = width
-                for size in shape[1:]:
-                    rowsize *= size
-                rows = min(shape[0], remaining // rowsize) if shape else 0
-                if rows <= 0:
-                    continue
-                tensor = view[:rows].contiguous()
+                if not shape:
+                    # Scalars have one element, not zero leading rows. Reading
+                    # the whole scalar is bounded by its dtype width.
+                    if width > remaining:
+                        continue
+                    tensor = handle.get_tensor(name)
+                else:
+                    rowsize = width
+                    for size in shape[1:]:
+                        rowsize *= size
+                    rows = min(shape[0], remaining // rowsize)
+                    if rows <= 0:
+                        continue
+                    tensor = view[:rows].contiguous()
                 key = f"s{len(selection):04d}.{name}"
                 tensors[key] = tensor
                 nbytes = tensor.numel() * tensor.element_size()
@@ -49,7 +56,7 @@ def read_snapshot(files: list[str], max_bytes: int, *, attention_only: bool = Fa
                     break
     if not tensors:
         raise ValueError("No supported floating-point tensors fit the snapshot byte limit")
-    return tensors, {"selection": selection, "sampling": "deterministic leading rows; not whole-model statistics"}
+    return tensors, {"selection": selection, "sampling": "deterministic leading rows and whole scalars; not whole-model statistics"}
 
 
 def export_kv_snapshot(source: Path, target: Path, *, spec: dict, provenance: dict[str, Any]) -> None:

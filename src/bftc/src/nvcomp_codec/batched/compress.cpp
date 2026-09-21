@@ -728,16 +728,6 @@ BatchedCodecResult finalize_compress_device_buffers_batched(
     if (impl->reusable_outputs && compact_slab.ptr != nullptr) {
       common::register_workspace_reuse_buffer(compact_slab, impl->device);
     }
-    if (compact_layout.has_holes && compact_slab.ptr != nullptr) {
-      nvcomp_codec::check_cuda(
-          cudaMemsetAsync(
-              compact_slab.ptr,
-              0,
-              compact_layout.bytes,
-              stream),
-          "cudaMemsetAsync failed for HIGH_LEVEL compact batch output");
-    }
-
     nvcomp_codec::high_level::HighLevelBatchCompactionWorkspace*
         reusable_compaction_workspace = nullptr;
     if (impl->reusable_outputs && impl->high_level_session != nullptr) {

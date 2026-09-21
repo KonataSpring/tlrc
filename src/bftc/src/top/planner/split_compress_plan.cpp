@@ -26,8 +26,6 @@ InternalSplitCompressPlan make_split_compress_plan(
     task.info.layout = view.layout;
     task.info.storage_byte_offset = 0;
     task.info.storage_byte_size = view.storage_byte_size;
-    task.packed_input_base =
-        (view.layout.numel() == 0) ? nullptr : static_cast<const uint8_t*>(view.ptr);
 
     const auto enc = split_encoding_for_precision(view.precision);
     task.exp_logical_bytes = enc.exp_bytes(view.layout.numel());
@@ -44,3 +42,17 @@ InternalSplitCompressPlan make_split_compress_plan(
 }
 
 } // namespace bftc::top::planner
+
+namespace bftc::top::planner {
+std::size_t total_storage_bytes(const std::vector<TensorInputView>& tensors) {
+  std::size_t total = 0;
+  for (const auto& tensor : tensors) {
+    total = common::checked_add(
+        total,
+        tensor.storage_byte_size,
+        "aggregate tensor input storage bytes");
+  }
+  return total;
+}
+
+}

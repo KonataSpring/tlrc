@@ -21,6 +21,7 @@ void pack_low_level_compressed_tensors(
     const std::vector<std::pair<std::size_t, std::size_t>>& tensor_ranges,
     std::size_t subchunk_count,
     const std::size_t* h_output_sizes,
+    const void* single_chunk_source,
     const DeviceBuffer& d_chunk_output_ptrs,
     const DeviceBuffer& d_chunk_output_sizes,
     BatchedCodecResult& out,
@@ -136,15 +137,6 @@ void pack_low_level_compressed_tensors(
     // Ownership has transferred to out.compressed. From this point onward,
     // its cleanup guard is the only object allowed to release the slab.
     packed_slab_cleanup.dismiss();
-    if (packed_slab.ptr != nullptr) {
-      // The final package uses the same payload alignment. Clearing the exact
-      // slab span makes alignment holes deterministic and allows the top-level
-      // assembly path to copy one contiguous span per codec batch.
-      check_cuda(
-          cudaMemsetAsync(packed_slab.ptr, 0, packed_slab_bytes, stream),
-          "cudaMemsetAsync failed for LOW_LEVEL aggregate packed output");
-    }
-
     auto* packed_slab_base = static_cast<std::uint8_t*>(packed_slab.ptr);
     for (std::size_t tensor_index = 0; tensor_index < result_count; ++tensor_index) {
       if (packed_sizes[tensor_index] == 0) {
@@ -159,7 +151,9 @@ void pack_low_level_compressed_tensors(
           static_cast<std::uint8_t*>(packed_view.ptr),
           range.first,
           range.second,
-          header_region_sizes[tensor_index]});
+          header_region_sizes[tensor_index],
+          std::min(align_up(packed_sizes[tensor_index], payload_alignment),
+                   packed_slab_bytes - packed_offsets[tensor_index])});
     }
   } else {
     for (std::size_t tensor_index = 0; tensor_index < result_count; ++tensor_index) {
@@ -190,7 +184,8 @@ void pack_low_level_compressed_tensors(
           static_cast<std::uint8_t*>(packed_buf.ptr),
           range.first,
           range.second,
-          header_region_sizes[tensor_index]});
+          header_region_sizes[tensor_index],
+          packed_sizes[tensor_index]});
 
       if (reusable_outputs && packed_buf.ptr != nullptr) {
         common::register_workspace_reuse_buffer(packed_buf, device);
@@ -201,7 +196,19 @@ void pack_low_level_compressed_tensors(
     }
   }
 
-  if (subchunk_count != 0) {
+  if (subchunk_count == 1) {
+    if (pack_descs.size() != 1 || single_chunk_source == nullptr)
+      throw_runtime("single-subchunk packing requires exactly one source and destination");
+    const auto& desc = pack_descs.front();
+    const auto bytes = h_output_sizes[0];
+    if (desc.header_bytes != 0)
+      check_cuda(cudaMemsetAsync(desc.output, 0, desc.header_bytes, stream), "zero single pack header");
+    check_cuda(cudaMemcpyAsync(desc.output + desc.header_bytes, single_chunk_source, bytes,
+                               cudaMemcpyDeviceToDevice, stream), "pack single subchunk");
+    const auto end = desc.header_bytes + bytes;
+    if (end < desc.span_bytes)
+      check_cuda(cudaMemsetAsync(desc.output + end, 0, desc.span_bytes - end, stream), "zero single pack padding");
+  } else if (subchunk_count != 0) {
     launch_low_level_gpu_pack_async(
         pack_descs,
         d_chunk_output_ptrs,

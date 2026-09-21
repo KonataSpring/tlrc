@@ -470,3 +470,11 @@ was run during the local, static-only implementation of this change.
 - `model/`, `dataset/`, `benchmarks/`, and generated benchmark outputs are
   intentionally not copied into the image. Mount the runtime inputs you need
   explicitly.
+
+## Refactor regression suites
+
+The ordinary image runs both core and focused LMCache CPU tests in each serving
+environment. The optional GPU test image additionally runs both CUDA suites and
+uses a 1 GiB shared-memory mount for real allocator tests. These test targets do
+not start vLLM or SGLang model servers. Test results distinguish CPU, CUDA and
+service-level E2E validation; passing one does not imply passing the others.

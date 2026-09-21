@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
-import hashlib
 import json
 from pathlib import Path
 import sys
@@ -137,7 +136,7 @@ class SourcePreparationTests(unittest.TestCase):
             inputs.prepare_mrc_session(options(data_source="sharegpt", min_input_tokens=0), Tokenizer(), source, 0)
 
 
-class TokenizerFingerprintTests(unittest.TestCase):
+class SourceManifestContractTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -149,8 +148,7 @@ class TokenizerFingerprintTests(unittest.TestCase):
         self.tokenizer = Tokenizer()
         source = inputs.prepare_ldqa_source(options(), self.tokenizer, document("a", 180))
         self.manifest = {
-            "schema_version": 2, "selection_spec": {}, "tokenizer_class": "Tokenizer",
-            "tokenizer_identity": inputs.tokenizer_identity(self.model_dir, self.tokenizer),
+            "schema_version": 3, "selection_spec": {}, "tokenizer_class": "Tokenizer",
             "sources": [asdict(source)],
         }
         self.path = self.root / "sources.json"
@@ -165,37 +163,37 @@ class TokenizerFingerprintTests(unittest.TestCase):
     def test_matching_manifest_is_accepted(self):
         self.assertEqual([source.source_id for source in self.load()], ["a"])
 
-    def test_same_size_template_edit_is_rejected(self):
+    def test_template_edit_does_not_require_content_fingerprint(self):
         self.template.write_bytes(b"template-b")
-        with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
+        self.assertEqual([source.source_id for source in self.load()], ["a"])
+
+    def test_old_schema_is_rejected(self):
+        self.manifest["schema_version"] = 2
+        with self.assertRaisesRegex(ValueError, "schema v3"):
             self.load()
 
-    def test_missing_fingerprint_is_rejected(self):
-        self.manifest.pop("tokenizer_identity")
-        with self.assertRaisesRegex(ValueError, "no tokenizer/template fingerprint"):
+    def test_legacy_fingerprint_fields_are_rejected(self):
+        for name in ("tokenizer_identity", "selection_reused_from_model"):
+            with self.subTest(name=name):
+                self.manifest[name] = "old"
+                with self.assertRaisesRegex(ValueError, "Legacy"):
+                    self.load()
+                del self.manifest[name]
+
+    def test_wrong_class_is_still_rejected(self):
+        self.manifest["tokenizer_class"] = "OtherTokenizer"
+        with self.assertRaisesRegex(ValueError, "Tokenizer class"):
             self.load()
 
-    def test_added_and_removed_assets_are_rejected(self):
-        with self.subTest("removed"):
-            self.template.unlink()
-            with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
-                self.load()
-        self.template.write_bytes(b"template-a")
-        with self.subTest("added"):
-            (self.model_dir / "special_tokens_map.json").write_bytes(b"{}")
-            with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
-                self.load()
-
-    def test_streaming_hash_preserves_existing_manifest_format(self):
-        (self.model_dir / "tokenizer.json").write_bytes(b"x" * (1024 * 1024 + 3))
-        expected = hashlib.sha256(type(self.tokenizer).__name__.encode())
-        for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
-                     "special_tokens_map.json", "tokenizer.model", "vocab.json", "merges.txt"):
-            path = self.model_dir / name
-            expected.update(name.encode())
-            if path.is_file():
-                expected.update(path.read_bytes())
-        self.assertEqual(inputs.tokenizer_identity(self.model_dir, self.tokenizer), expected.hexdigest())
+    def test_assets_are_not_read_for_fingerprinting(self):
+        self.template.unlink()
+        (self.model_dir / "tokenizer.json").write_bytes(b"unread tokenizer asset")
+        with patch.object(Path, "open", side_effect=AssertionError("asset read")):
+            # load() writes/reads the manifest, so mock those operations separately.
+            with patch.object(Path, "write_text"), patch.object(
+                Path, "read_text", return_value=json.dumps(self.manifest)
+            ):
+                self.assertEqual([source.source_id for source in self.load()], ["a"])
 
 
 if __name__ == "__main__":

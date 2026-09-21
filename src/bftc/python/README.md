@@ -26,7 +26,7 @@ another precision. FP8 quantization scales remain the caller's responsibility.
 <!-- ------------------for lmcache+bftc------------------ -->
 ## LMCache Integration
 
-`bftc.integrations.lmcache` provides the compact blob codec used by
+`bftc.integrations.lmcache.codec` provides the compact blob codec used by
 LMCache compressed-at-rest objects. When BFTC mode is enabled, LMCache
 MP mode gathers and restores through GPU staging slots so raw KV stays on the
 GPU side of the integration boundary while LMCache stores compact, lossless CPU
@@ -34,6 +34,49 @@ blobs. Every blob is a canonical `BFTCPK01` package, identical in physical
 layout to the package accepted by the file loader; LMCache merely uses a
 per-cache-key object granularity and an in-memory transport.
 <!-- ------------------for lmcache+bftc------------------ -->
+
+## Integration Development Boundaries
+
+`torch_api.py` normalizes the public Python API, `types.py` owns Python result
+types, `__init__.py` exposes supported names, and `csrc/binding/` converts
+arguments and ownership to native calls. Optional host glue belongs in
+`src/bftc/integrations/<framework>.py` or a package of that name.
+Importing the base package must not import LMCache, vLLM or SGLang.
+
+An adapter owns option translation, tensor grouping, canonical package views,
+public BFTC calls and report conversion. It must define dtype/layout,
+device, stream ordering, copy-versus-view behavior, lifetimes and readiness.
+The host owns cache keys, admission, allocation, pin/refcounts, publication,
+eviction, rollback and shutdown. Its transfer/connector layer owns physical KV
+layout discovery and gather/scatter. Storage and metrics exporters remain in
+their host subsystems. Experiment drivers only configure and measure that
+production path.
+
+Use supported factories/connectors first and keep required host modifications
+as small named hooks. Preserve the raw/disabled path and reject unsupported
+enabled configurations before allocating resources. Do not integrate through
+global monkeypatches, edits to installed packages or benchmark-only behavior.
+Adapters call the public API and canonical format helpers, not `_C` or private
+native headers. An adapter must not add another container parser or encoding.
+
+The LMCache adapter is a package with separate `options`, `package`, `io`,
+`reports` and `codec` modules. Its factory is
+`bftc.integrations.lmcache.codec.create_bftc_blob_codec`; parts are defined in
+`bftc.integrations.lmcache.package`. Old package-root exports are removed.
+Tensor/package helpers do not import LMCache objects; `MemoryObj` is unwrapped
+at the codec boundary.
+
+Adapter regressions live under `tests/integrations/`. CPU tests cover options,
+container metadata and ownership; CUDA tests exercise real group round-trips,
+stream completion and report-off behavior. Host lifecycle tests live in the
+LMCache fork. Test commands require a working installed native extension;
+GPU acceptance uses `--require-cuda` and cannot pass by deselecting every GPU test.
+
+Mode-aware adapters must preserve the package mode, both fields' backend and
+subchunk descriptors, and DIRECT datatype/fallback metadata across per-key
+partitioning and batched restore. LMCache NONE uses its disabled/native raw
+path. Field sizes come from the descriptors; do not assume one exponent byte
+per FP16/FP8 element or reinterpret opaque engine byte pools as typed FP8.
 
 ## What It Exposes
 
@@ -702,3 +745,12 @@ This package is a thin wrapper around the C++ top-level API declared in [`includ
 
 If you want to use the project directly from C++, see the
 [core README](../README.md).
+
+## Rank-0 scalars
+
+Scalar tensors retain `shape=[]`, an empty stride tuple, dtype, storage offset,
+and exact bits through all compression modes and package/file round-trips.
+They contain one element, not zero elements. A scalar does not become a
+one-element vector in metadata or returned tensors. Native layouts accept ranks
+0..8; old BFTC builds that reject rank 0 must be upgraded before reading packages
+containing scalars.

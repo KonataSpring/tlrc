@@ -1,6 +1,6 @@
 #include "top/package/meta_binary.h"
 #include "top/package/validation.h"
-#include "top/tensor_view_ops.h"
+#include "common/common_internal.h"
 
 #include <array>
 #include <cstdint>

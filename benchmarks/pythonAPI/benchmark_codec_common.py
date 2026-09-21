@@ -13,6 +13,7 @@ import torch
 import bftc
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from common.tensor_bytes import assert_tensor_bitwise_equal
 from common.experiment_utils import append_jsonl, cool_gpu, runtime_info, workspace_path, write_csv, write_json
 
 MODES = ("none", "direct", "exp", "sm", "both")
@@ -98,8 +99,8 @@ def _measure(args, output, corpora, configs, device, scheduler, performance_repr
                 torch.cuda.synchronize(device)
                 decode_ms = (time.perf_counter() - start) * 1000
                 # Byte comparison is intentional: NaN payloads and signed zero matter.
-                valid = all(torch.equal(outputs[name].contiguous().view(torch.uint8),
-                                        source.contiguous().view(torch.uint8)) for name, source in gpu.items())
+                for name, source in gpu.items():
+                    assert_tensor_bitwise_equal(outputs[name], source, name=name)
                 prefix = bftc.serialize_compression_package_container_prefix(compressed.package.meta)
                 # The prefix contains header + metadata, not backing payload storage.
                 package_bytes = (len(prefix) + int(compressed.package.meta.exp_payload_bytes)
@@ -113,12 +114,10 @@ def _measure(args, output, corpora, configs, device, scheduler, performance_repr
                                  "torch_peak_increment_bytes": torch.cuda.max_memory_allocated(device) - baseline,
                                  "codec_data_types": ",".join(sorted({str(t.exp_codec_data_type) for t in compressed.package.meta.tensors})),
                                  "direct_byte_fallback_tensors": sum(int(t.direct_byte_fallback) for t in compressed.package.meta.tensors),
-                                 "bitwise_equal": valid, "performance_representative": performance_representative})
+                                 "bitwise_equal": True, "performance_representative": performance_representative})
                     append_jsonl(output / "runs.jsonl", rows[-1])
                     write_csv(output / "runs.csv", rows)
                 del restored, compressed
-                if not valid:
-                    raise RuntimeError(f"Bitwise mismatch: {dtype_name}/{mode}/{algorithm}/{chunk}")
         del gpu, outputs
     write_json(output / "status.json", {"status": "complete", "rows": len(rows)})
     return 0

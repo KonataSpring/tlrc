@@ -45,13 +45,6 @@ double wall_elapsed_ms(
     const std::chrono::steady_clock::time_point& start,
     const std::chrono::steady_clock::time_point& stop);
 
-CompressionPackage move_compression_package_to_location(
-    CompressionPackage&& pkg,
-    MemoryLocation dst_location,
-    cudaStream_t stream,
-    bool pinned_host,
-    bool collect_metrics,
-    double& write_ms_accumulator);
 
 OwnedBuffer allocate_buffer_for_location(
     std::size_t bytes,
@@ -64,25 +57,7 @@ DeviceBufferOwner allocate_split_scratch(
     int gpu,
     bool reuse_workspace);
 
-// Stream-ordered allocation for a library-owned package payload. The owning
-// top-level operation must complete all accesses before returning or freeing
-// the buffer. Release is deliberately stream-independent (cudaFree), so a
-// returned C++ package does not retain the allocation stream. Final package
-// payloads are never inserted into the workspace reuse pool.
-OwnedBuffer allocate_package_device_buffer(
-    std::size_t bytes,
-    cudaStream_t stream,
-    int gpu);
 
-OwnedBuffer allocate_package_payload_buffer(
-    const PackageBufferAllocator& allocator,
-    PackagePayloadKind kind,
-    std::size_t bytes,
-    MemoryLocation location,
-    cudaStream_t stream,
-    int gpu,
-    bool stream_ordered_device_allocation);
 
-void free_compressed_buffer_safe(CompressedBuffer& buf);
 
 } // namespace bftc::common

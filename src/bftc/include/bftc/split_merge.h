@@ -21,6 +21,8 @@ enum class TensorPrecision {
 struct TensorLayout {
   static constexpr int kMaxRank = 8;
 
+  // Rank 0 is a scalar (numel == 1, no axes), distinct from an empty [0] tensor.
+  // Scalar storage extent includes storage_offset and exactly one element.
   int rank = 1;
   std::array<int64_t, kMaxRank> sizes{};
   std::array<int64_t, kMaxRank> strides{};

@@ -363,7 +363,7 @@ def raw_dtype_from_name(name: str) -> torch.dtype:
 
 
 def raw_tensor_byte_view(tensor: torch.Tensor) -> memoryview:
-    byte_tensor = tensor.detach().cpu().contiguous().view(torch.uint8).reshape(-1)
+    byte_tensor = cm.logical_tensor_bytes(tensor)
     return memoryview(byte_tensor.numpy()).cast("B")
 
 
@@ -918,22 +918,16 @@ def verify_entries(
 ) -> int:
     if refs is None:
         return 0
+    seen: set[str] = set()
     for entry in entries:
         name = str(entry.name)
-        expected = refs[name]
-        got = entry.tensor.detach().cpu()
-        if (
-            got.dtype != expected.dtype
-            or tuple(got.shape) != tuple(expected.shape)
-            or tuple(got.stride()) != tuple(expected.stride())
-            or int(got.storage_offset()) != int(expected.storage_offset())
-        ):
-            raise AssertionError(f"metadata mismatch for restored tensor {name}")
-        if not torch.equal(
-            got.contiguous().view(torch.uint8),
-            expected.detach().cpu().contiguous().view(torch.uint8),
-        ):
-            raise AssertionError(f"value mismatch for restored tensor {name}")
+        if name not in refs or name in seen:
+            raise AssertionError(f"Unexpected or duplicate restored tensor: {name}")
+        seen.add(name)
+        cm.assert_tensor_bitwise_equal(entry.tensor, refs[name], name=name)
+    missing = sorted(set(refs) - seen)
+    if missing:
+        raise AssertionError(f"Missing restored tensors: {missing}")
     return 1
 
 

@@ -335,6 +335,7 @@ BatchedCodecResult finalize_compress_device_buffers_batched_low_level(
       impl.low_level_tensor_ranges,
       impl.low_level_subchunk_count,
       impl.low_level_h_output_sizes_ptr,
+      impl.low_level_subchunk_count == 1 ? chunk_outputs.front().ptr : nullptr,
       d_output_ptrs->buf,
       d_output_sizes->buf,
       out,

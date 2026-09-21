@@ -1,5 +1,6 @@
 # Workspace-local paths not owned by the BFTC source repository
 /AGENTS.md
+/futurework/
 /.vs/
 /.vscode/
 /BM_results/

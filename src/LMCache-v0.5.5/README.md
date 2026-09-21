@@ -7,7 +7,7 @@
 This directory is a trimmed runtime source fork of LMCache v0.5.5. It keeps the
 Python package, native extension sources, dependency manifests, and build
 metadata required by the BFTC Docker and E2E workflows. Upstream CI,
-documentation, examples, benchmarks, Kubernetes operator sources, tests, and
+documentation, examples, benchmarks, Kubernetes operator sources, the full upstream test suite, and
 standalone development tools are intentionally omitted; use the links above for
 the complete upstream repository.
 
@@ -18,6 +18,7 @@ LMCache-v0.5.5/
   csrc/                 Native C++ and CUDA extension sources
   lmcache/              LMCache runtime Python package
   requirements/         Build and runtime dependency manifests
+  tests/                Focused upstream and BFTC regression suites
   setup_extensions/     Native extension build profiles
   CMakeLists.txt
   LICENSE
@@ -78,6 +79,40 @@ length, L1 reserves that logical size for the corresponding key, and the load
 writes directly into the final allocation. Physical L1 usage still follows the
 configured allocator alignment, and LMCache continues to account and evict by
 that allocator-reported physical usage.
+
+## Integration Development Boundaries
+
+Integration changes follow the existing subsystem ownership:
+
+- The external `bftc.integrations.lmcache.codec` adapter translates tensor
+  groups/options and canonical blobs through public BFTC APIs.
+- The compression controller coordinates store/restore and rollback. L1 and
+  storage managers own reservations, allocator references, pending visibility,
+  publication, accounting and shutdown through named host interfaces.
+- MP transfer and CUDA cache contexts own staging and stream order. Engine
+  adapters own requests and slot mappings; `gpu_connector/kv_format/` owns
+  layout detection/specifications. Keep model-specific shape branches out of
+  the compression core.
+- Storage adapters own lookup/read/write behavior, config owns opt-in and
+  capability rejection, and observability modules own events/exporters.
+  Benchmark runners must not carry patches or runtime policy.
+
+Prefer existing extension interfaces. Required upstream edits should call
+small named controller/adapter methods, retain licenses and modification
+markers, preserve disabled behavior, and be listed in the tables below. Avoid
+private-field mutation across subsystems, global monkeypatches, `sys.path`
+injection and edits to installed `site-packages`.
+
+Shared heartbeat, ping, default timeouts and chunk-size queries live in
+`v1/multiprocess/client_lifecycle.py`. Both engine adapters import that module;
+the former vLLM helper exports are removed. All project callers and test patch
+targets use the new definition module.
+
+Focused tests now live in `tests/`: six upstream manager/prefetch/engine modules
+and their support utilities, plus BFTC configuration, allocator-wrapper,
+publication/rollback and shared-client tests. The minimal fixtures retain real
+native imports without the upstream global allocator substitutes. Tests use the
+installed fork; the reference checkout is not a runtime dependency.
 
 ## Added Files
 

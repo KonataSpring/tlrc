@@ -23,7 +23,7 @@ inline void check_cuda(cudaError_t err, const char* msg) {
 constexpr int kBlockSize = 256;
 
 inline std::size_t product_sizes(const TensorLayout& layout) {
-  if (layout.rank <= 0 || layout.rank > TensorLayout::kMaxRank) {
+  if (layout.rank < 0 || layout.rank > TensorLayout::kMaxRank) {
     throw std::invalid_argument("TensorLayout has an invalid rank");
   }
   for (int i = 0; i < layout.rank; ++i) {
@@ -502,11 +502,17 @@ std::size_t TensorLayout::numel() const {
 }
 
 std::size_t TensorLayout::required_storage_elems() const {
-  if (rank <= 0 || rank > TensorLayout::kMaxRank) {
+  if (rank < 0 || rank > TensorLayout::kMaxRank) {
     throw std::invalid_argument("TensorLayout has an invalid rank");
   }
   if (storage_offset < 0) {
     throw std::invalid_argument("TensorLayout has a negative storage_offset");
+  }
+  if (rank == 0) {
+    if (!is_contiguous) throw std::invalid_argument("Scalar TensorLayout must be contiguous");
+    if (storage_offset == std::numeric_limits<int64_t>::max())
+      throw std::overflow_error("Scalar storage extent exceeds int64 range");
+    return static_cast<std::size_t>(storage_offset) + 1;
   }
   for (int i = 0; i < rank; ++i) {
     if (sizes[i] < 0 || strides[i] < 0) {
@@ -644,9 +650,6 @@ TensorLayout make_tensor_layout(
     const std::vector<int64_t>& sizes,
     const std::vector<int64_t>& strides,
     int64_t storage_offset) {
-  if (sizes.empty()) {
-    throw std::runtime_error("sizes must not be empty");
-  }
   if (!strides.empty() && sizes.size() != strides.size()) {
     throw std::runtime_error("sizes/strides rank mismatch");
   }
@@ -716,6 +719,8 @@ void split_tensor_cuda(
   }
 
   switch (layout.rank) {
+    // make_indexer<1> maps rank 0 to one element without changing public layout.
+    case 0:
     case 1: split_dispatch<1>(d_input, d_exp, d_sm, precision, layout, stream); break;
     case 2: split_dispatch<2>(d_input, d_exp, d_sm, precision, layout, stream); break;
     case 3: split_dispatch<3>(d_input, d_exp, d_sm, precision, layout, stream); break;
@@ -745,6 +750,7 @@ void merge_tensor_cuda(
   }
 
   switch (layout.rank) {
+    case 0:
     case 1: merge_dispatch<1>(d_exp, d_sm, d_output, precision, layout, stream); break;
     case 2: merge_dispatch<2>(d_exp, d_sm, d_output, precision, layout, stream); break;
     case 3: merge_dispatch<3>(d_exp, d_sm, d_output, precision, layout, stream); break;

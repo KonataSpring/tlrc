@@ -252,7 +252,17 @@ RUN --network=none mkdir -p /opt/bftc/test-results \
         -c /opt/bftc/bftc/python/pyproject.toml \
         --junitxml=/opt/bftc/test-results/cpu-sglang.xml \
         /opt/bftc/bftc/python/tests \
-    && echo "BFTC CPU pytest passed in both environments; CUDA tests were not run."
+    && CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+       "${VLLM_PYTHON}" -m pytest -q -x -ra --strict-markers -m "not cuda" \
+        -c /opt/bftc/LMCache-v0.5.5/tests/pytest.ini \
+        --junitxml=/opt/bftc/test-results/host-cpu-vllm.xml \
+        /opt/bftc/LMCache-v0.5.5/tests \
+    && CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+       "${SGLANG_PYTHON}" -m pytest -q -x -ra --strict-markers -m "not cuda" \
+        -c /opt/bftc/LMCache-v0.5.5/tests/pytest.ini \
+        --junitxml=/opt/bftc/test-results/host-cpu-sglang.xml \
+        /opt/bftc/LMCache-v0.5.5/tests \
+    && echo "BFTC and LMCache CPU pytest passed in both environments; CUDA tests were not run."
 
 RUN <<'EOF'
 cat >/usr/local/bin/bftc-vllm <<'SCRIPT'

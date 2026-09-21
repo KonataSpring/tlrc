@@ -40,7 +40,8 @@ def test_generate_report_false_keeps_compute_report_disabled(mode) -> None:
     assert restored.report is None
 
 
-def test_generate_report_true_populates_planner_and_scratch_fields() -> None:
+@pytest.mark.parametrize("mode", ["exp", "sm", "both", "direct"])
+def test_generate_report_true_populates_planner_and_scratch_fields(mode) -> None:
     source = make_sample_tensors("cuda")
     scheduler = bftc.SchedulerOptions()
     scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
@@ -52,6 +53,7 @@ def test_generate_report_true_populates_planner_and_scratch_fields() -> None:
         layer_names=layer_names_for(source),
         codec=make_codec(bftc.CodecAlgorithm.ANS),
         scheduler=scheduler,
+        compression_mode=mode,
         output_location="cuda",
         generate_report=True,
     )

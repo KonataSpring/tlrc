@@ -143,8 +143,8 @@ std::vector<int64_t> strides_from_layout(const TensorLayout& layout) {
 
 TensorLayout layout_for_tensor(const torch::Tensor& tensor) {
   const auto rank = tensor.dim();
-  if (rank <= 0 || rank > TensorLayout::kMaxRank) {
-    throw std::runtime_error("Only tensors with rank 1..8 are supported.");
+  if (rank < 0 || rank > TensorLayout::kMaxRank) {
+    throw std::runtime_error("Only tensors with rank 0..8 are supported.");
   }
 
   TensorLayout layout;

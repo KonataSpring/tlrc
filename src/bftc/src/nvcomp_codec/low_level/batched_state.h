@@ -44,6 +44,7 @@ struct LowLevelPackTensorDescriptor {
   std::size_t begin = 0;
   std::size_t end = 0;
   std::size_t header_bytes = 0;
+  std::size_t span_bytes = 0; // includes inter-tensor padding in aggregate slabs
 };
 
 struct LowLevelPackWorkspace {
@@ -168,6 +169,7 @@ void pack_low_level_compressed_tensors(
     const std::vector<std::pair<std::size_t, std::size_t>>& tensor_ranges,
     std::size_t subchunk_count,
     const std::size_t* h_output_sizes,
+    const void* single_chunk_source,
     const DeviceBuffer& d_chunk_output_ptrs,
     const DeviceBuffer& d_chunk_output_sizes,
     BatchedCodecResult& out,

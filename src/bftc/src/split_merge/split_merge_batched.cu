@@ -1,4 +1,5 @@
 #include "bftc/split_merge.h"
+#include "split_merge/capabilities.h"
 #include "common/common_internal.h"
 #include "split_merge/cluster_packing.cuh"
 
@@ -649,13 +650,18 @@ void split_tensors_cuda_batched(
     d.input = t.d_input;
     d.exp = t.d_exp;
     d.sm = t.d_sm;
-    d.rank = t.layout.rank;
+    d.rank = t.layout.rank == 0 ? 1 : t.layout.rank;
     d.storage_offset = t.layout.storage_offset;
     d.is_contiguous = t.layout.is_contiguous ? 1 : 0;
     d.numel = numel;
     for (int i = 0; i < TensorLayout::kMaxRank; ++i) {
       d.sizes[i] = t.layout.sizes[i];
       d.strides[i] = t.layout.strides[i];
+    }
+    // Execution-only scalar mapping; persisted rank, shape and storage offset stay unchanged.
+    if (t.layout.rank == 0) {
+      d.sizes[0] = 1;
+      d.strides[0] = 1;
     }
     switch (t.precision) {
       case TensorPrecision::FP32:
@@ -784,13 +790,18 @@ void merge_tensors_cuda_batched(
     d.exp = t.d_exp;
     d.sm = t.d_sm;
     d.output = t.d_output;
-    d.rank = t.layout.rank;
+    d.rank = t.layout.rank == 0 ? 1 : t.layout.rank;
     d.storage_offset = t.layout.storage_offset;
     d.is_contiguous = t.layout.is_contiguous ? 1 : 0;
     d.numel = numel;
     for (int i = 0; i < TensorLayout::kMaxRank; ++i) {
       d.sizes[i] = t.layout.sizes[i];
       d.strides[i] = t.layout.strides[i];
+    }
+    // Execution-only scalar mapping; persisted rank, shape and storage offset stay unchanged.
+    if (t.layout.rank == 0) {
+      d.sizes[0] = 1;
+      d.strides[0] = 1;
     }
     switch (t.precision) {
       case TensorPrecision::FP32:
@@ -949,3 +960,19 @@ void merge_tensors_cuda_batched_with_oom_retry(
 }
 
 } // namespace bftc
+
+namespace bftc::split_merge {
+std::size_t batched_transform_workspace_bound(std::size_t numel) {
+  if (numel == 0) return 0;
+  const auto min_tile = static_cast<std::size_t>(std::min({
+      kScalarTileElements, kBf16VectorTileElements, kFp32VectorTileElements,
+      int64_t{kBlockSize * Fp16Cluster::kWidth},
+      int64_t{kBlockSize * Fp8E5M2Cluster::kWidth},
+      int64_t{kBlockSize * Fp8E4M3FNCluster::kWidth}}));
+  const auto tiles = numel / min_tile + (numel % min_tile != 0);
+  return common::checked_add(
+      std::max(sizeof(DeviceSplitTensorDescriptor), sizeof(DeviceMergeTensorDescriptor)),
+      common::checked_mul(tiles, sizeof(DeviceTileDescriptor), "transform tile bound"),
+      "transform descriptor bound");
+}
+}

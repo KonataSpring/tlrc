@@ -19,6 +19,9 @@ except Exception as exc:  # pragma: no cover
         "Missing Python dependencies. Install at least: pip install torch safetensors"
     ) from exc
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from common.tensor_bytes import assert_tensor_bitwise_equal, logical_tensor_bytes
+
 try:
     import bftc
 except Exception as exc:  # pragma: no cover
@@ -715,8 +718,8 @@ def library_run_report_to_dict(report: Any | None) -> dict[str, Any] | None:
 
 
 def save_tensor_bytes(tensor: torch.Tensor, out_path: Path) -> None:
-    cpu_tensor = tensor.detach().contiguous().cpu()
-    out_path.write_bytes(cpu_tensor.numpy().tobytes(order="C"))
+    raw = logical_tensor_bytes(tensor, name=str(out_path))
+    out_path.write_bytes(raw.numpy().tobytes(order="C"))
 
 
 def resolve_model_dir(model_root: Path, model_name: str) -> Path:

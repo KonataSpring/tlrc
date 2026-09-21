@@ -11,7 +11,7 @@ official archive/package version is `5.3.0.16`.
 
 <!-- ------------------for lmcache+bftc------------------ -->
 The Python package also provides an optional
-`bftc.integrations.lmcache` plugin. It exposes a compact, versioned
+`bftc.integrations.lmcache.codec` plugin. It exposes a compact, versioned
 blob codec for LMCache compressed-at-rest objects without changing the core
 in-memory `CompressionPackage` representation. LMCache MP mode uses contiguous
 GPU staging slots whenever BFTC mode is enabled, avoiding raw CPU KV
@@ -37,6 +37,7 @@ bftc/
 |   |-- split_merge/             Tensor split/merge CUDA primitives
 |   |-- nvcomp_codec/
 |   |   |-- common/              Shared codec options and buffer helpers
+|   |   |-- batched/             Backend dispatch and pending/finalization facade
 |   |   |-- high_level/          nvCOMP high-level manager implementation
 |   |   `-- low_level/           Low-level batched codec and packed sidecars
 |   `-- top/
@@ -44,8 +45,9 @@ bftc/
 |       |-- planner/             Compression/decompression memory planners
 |       `-- package/             Container, metadata, loading, and validation
 |-- python/
-|   |-- csrc/                    Pybind and ATen bridge
-|   |-- src/bftc/                 Python API and integrations
+|   |-- csrc/binding/            Pybind registration and ATen ownership bridge
+|   |-- src/bftc/                Public Python API, result types, and exports
+|   |   `-- integrations/       Optional framework-specific adapters
 |   `-- tests/                   Python and CUDA-facing tests
 |-- cmake/                       CMake package configuration
 |-- CMakeLists.txt               C++ build and install entry
@@ -55,6 +57,87 @@ bftc/
 The `top/` layer owns orchestration. Codec backends and split/merge primitives
 do not depend on it, while `common/` contains only infrastructure shared across
 those layers.
+
+### Development ownership
+
+Choose a location by the behavior it owns. A feature spanning several layers
+should extend each owner rather than put the whole workflow into one file.
+
+| Location | Responsibility | Excluded responsibilities |
+| --- | --- | --- |
+| `include/bftc/` | Supported public native types, options, results, primitive and tensor APIs; optional ATen adapter | Private plans/sessions, framework cache objects or implementation helpers |
+| `src/top/` | Tensor-view normalization, request validation, staging coordination and operation dispatch | Kernel bodies, vendor API implementation, serving policy |
+| `src/top/planner/` | Batch grouping, budgets, bounds/capability queries, selection mapping, plan caches and reports | Running the data path, stream completion or package serialization |
+| `src/top/execution/` | Plan execution, stream/event ordering, arenas, retries and cleanup | Binary format definitions or independent copies of planning policy |
+| `src/top/package/` | Metadata/container encoding and validation, assembly, package ownership, file/mmap I/O | Serving keys, eviction/quota or scheduler policy |
+| `src/nvcomp_codec/batched/` | Backend-neutral batch dispatch and pending/finalization lifecycle | Tensor-view scheduling or serving publication |
+| `src/nvcomp_codec/high_level/`, `low_level/` | Backend-specific operations, state, workspace and packing | The other backend's private implementation or top-level requests |
+| `src/nvcomp_codec/common/` | Shared codec options, validation, errors and internal contracts; existing API forwarding | General project policy or framework lifecycle |
+| `src/split_merge/` | Bit layout, indexing, vectorized I/O, kernels and primitive launches | Compression, container interpretation or model detection |
+| `src/common/` | Shared CUDA, allocation, workspace, checked arithmetic and runtime mechanisms | Package assembly, planner or cache policy |
+| `python/csrc/binding/` | Argument/ATen conversion, lifetime handling, registration and core calls | A second implementation of codec, planner or format logic |
+| `python/src/bftc/` | Python API normalization, types, exports and optional integration boundary | Native algorithms or host cache ownership |
+| `python/tests/` | Focused correctness and compatibility tests | Experiment runners or production implementation |
+
+The native dependency direction is `top -> codec / split_merge / common`.
+Codec and split/merge do not call one another or include private `top/` headers.
+Lower layers may consume shared public value types without calling upper-layer
+operations. Package assembly may consume plan/layout data; serialization must
+not run planner policy or execution strategies. Serving adapters use public
+BFTC APIs; framework-specific layout, allocation and lifecycle stay
+outside the native core. The optional ATen header is the explicit Torch boundary.
+
+Private declarations stay with their owner under `src/`; only supported caller
+contracts go into installed `include/bftc/`. Prefer direct, narrow includes over
+umbrella headers. Helpers remain local until independent production consumers
+justify sharing; a `common` or `utils` name does not justify moving policy there.
+
+For additions, changes, moves and removals, update the owning implementation,
+declarations, callers, CMake registration, Python exports, affected docs and
+regression coverage together. `BFTC_SPLIT_MERGE_SOURCES` owns primitives;
+`BFTC_CORE_SOURCES` owns the remaining native implementation. The Python
+CMake embeds that core inventory and separately lists binding sources. Preserve
+one implementation and update all callers in a breaking migration; do not add
+legacy import aliases or forwarding shims. Check references before removing a symbol;
+public or persisted contracts require an explicit compatibility decision.
+
+Request validation lives in `top/request_validation.*`, package validation in
+`top/package/validation.*`, and pure selection in `top/selection.*`.
+Bindings depend only on this narrow selection contract. Prepared-plan/cache
+logic belongs to `top/planner/decompress_plan.*`; its fingerprint and LRU
+behavior are unchanged. Package allocation/movement/free belongs to
+`top/package/buffers.*`, while generic memory mechanisms remain in common.
+Obsolete umbrella headers and duplicate internal forwarding entry points have
+been removed.
+
+Representation changes have explicit owners: `split_merge/cluster_packing.cuh`
+owns field packing and bounded tails; `top/planner/representation.h` owns mode,
+raw-span and DIRECT input-type decisions; `top/planner/execution_plan.*`
+owns complete tensor groups, worker assignment, batches and global rounds.
+`top/execution/executor.cpp` executes EXP/SM/BOTH/DIRECT through one framework;
+`top/execution/copy_only.cpp` handles NONE before codec resources are created. Mode policy must not be independently reimplemented per scheduler
+or framework. Use `SplitEncoding.exp_bytes(N)` and `sm_bytes(N)`; packed fields
+are not necessarily an integer number of bytes per element.
+
+### Scalar tensor layouts
+
+The core, Python binding and optional ATen adapter support ranks **0 through 8**.
+A rank-0 tensor has `shape=[]`, `strides=[]`, `numel=1`, and is contiguous.
+It is distinct from a rank-1 singleton `[1]` and an empty `[0]` tensor.
+A scalar view at storage offset `k` requires `k + 1` storage elements;
+negative offsets, inconsistent scalar contiguity and overflowing extents are rejected.
+
+All five compression modes retain scalar rank and storage-offset semantics,
+including metadata/file round-trips, selection and reused outputs. Only the
+split/merge launch descriptor maps a scalar to a one-element execution layout;
+the tensor API and persisted metadata never change it to `[1]`.
+There is no change to cluster packing, codec chunk size, the container layout,
+or metadata version 6. Older builds that reject rank 0 cannot read scalar packages.
+
+Scalar acceptance is covered by `python/tests/test_scalar_tensors.py` and
+`tests/test_scalar_split_merge.cpp`; the latter links only `bftc::split_merge`
+and CUDA runtime. The optional `tests/aten/` CMake project checks an installed
+`bftc::core` against the selected Torch environment using `test_scalar_aten.cpp`.
 
 ## C++ API
 
@@ -160,15 +243,57 @@ arenas use `DeviceBufferOwner` and the stream-ordered workspace pool when enable
 LOW_LEVEL sessions, including pinned staging, follow `workspace_reuse` and end
 with their owning operation. Final payloads are allocated at measured size via
 `PackageBufferAllocator`, never from the workspace pool; CUDA Python packages
-remain PyTorch-owned. Batched assembly reuses the existing byte compaction kernel;
-SEQUENTIAL retains serial copies. No deferred finalization across batches is added.
+remain PyTorch-owned. Final assembly uses one byte gather per section (or a
+direct asynchronous copy for a single part), initializing only padding rather
+than clearing bytes that will be overwritten. LOW_LEVEL packing also initializes
+padding in its existing copy kernel; a single subchunk needs only a direct copy.
+No deferred codec status/size finalization across batches is added.
 
-For the additional representations, planner tasks are encoded fields and BOTH's
-field pair is an indivisible split/merge group. Each dtype gets compatible codec
-queries and sessions. Planning conservatively reserves retained output bounds
-globally and divides scratch capacity among concurrent streams; these estimates
-are not preallocations or hard OOM guarantees. The default EXP execution path is
-unchanged. Runtime correctness/performance of new modes requires GPU validation.
+All encoded modes schedule complete tensor groups. BOTH's fields remain paired
+on one worker, with one normal split and one merge per tensor. Storage clusters
+are a field layout, not scheduling units. Codec calls group compatible effective
+backend/configuration/input types; DIRECT may therefore have several codec runs.
+
+SEQUENTIAL uses one group per batch. SINGLE_STREAM batches whole groups by byte
+budget. MULTI_STREAM assigns groups by descending estimated byte cost, breaking
+ties by original index, then admits at most one batch per worker into each global
+round. Completion order never changes metadata or per-tensor report order.
+The budget is sampled after input staging. Peak estimates include raw final
+payloads, previously retained compressed results, session workspaces and active
+scratch, and separately the overlap with the newly allocated final payload and
+assembly scratch. Pre-existing inputs/outputs are already reflected in free GPU
+memory and are not deducted twice. The fraction is a scheduling target, not a
+hard allocation cap: an oversized indivisible group runs alone.
+
+Arena allocation failure drains submitted work and bisects only at complete
+group boundaries; single-group failures propagate. Final payload allocation
+failure propagates without re-encoding or spilling. NONE allocates independent
+output and performs only copies and readiness waits, with no codec runs, sessions,
+worker pool or transform arenas. Reports count encoded fields as `task_count`
+and distinct tensors as batch `tensor_count`; they do not change completion checks.
+CUDA timing events are read after normal completion, without per-batch host waits.
+Single-group transforms use the existing single-tensor kernels; larger groups
+use the batched kernels without changing cluster packing. DIRECT only stages
+misaligned parts, leaving already aligned inputs/outputs in place.
+Cross-round dependencies connect only different streams that participate in the
+next round; same-stream and terminal-round barriers are omitted. Worker results
+join the main stream with events before the final public completion wait.
+
+Focused acceptance (one Linux/CUDA environment, no serving workloads):
+
+```bash
+cmake -S src/bftc -B build/core -DBFTC_CUDA_ARCHITECTURES=86 -DBFTC_BUILD_CORE_TESTS=ON
+cmake --build build/core -j2
+build/core/bftc_execution_plan_test --planner-only
+build/core/bftc_execution_plan_test
+python -m pytest src/bftc/python/tests/test_unified_execution.py --require-cuda -q
+# Full core/binding and optional BFTC adapter contract suite (no serving services):
+python -m pytest src/bftc/python/tests --require-cuda -q
+```
+
+The native test uses test-executable-only CUDA allocation wrapping; production
+contains no allocation-failure switch. These correctness checks are not performance
+evidence and do not replace separate integration acceptance.
 
 The main public entry points are:
 

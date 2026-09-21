@@ -29,7 +29,7 @@ def main() -> int:
     command_parser = argparse.ArgumentParser()
     serving.add_common_args(command_parser)
     command_parser.add_argument("--scenarios", nargs="+")
-    seen, tokenizers, identities, selections = set(), {}, {}, {}
+    seen, tokenizers = set(), {}
     for case in expand(config, ["e2e"], args.models):
         key = (case["model"], case["source"])
         if case["source"] not in args.sources or key in seen:
@@ -42,31 +42,21 @@ def main() -> int:
         options = serving.make_token_pair_args(options, options.token_pairs[0])
         if case["model"] not in tokenizers:
             tokenizers[case["model"]] = serving.load_tokenizer_for_counting(model_dir, options.trust_remote_code)
-            identities[case["model"]] = serving.tokenizer_identity(model_dir, tokenizers[case["model"]])
         tokenizer = tokenizers[case["model"]]
-        spec = serving.source_selection_spec(options)
-        scan_key = (identities[case["model"]], json.dumps({k: v for k, v in spec.items() if k != "model"}, sort_keys=True))
         if output.exists():
             sources = serving.load_selected_sources(options, tokenizer)
-            selections[scan_key] = (case["model"], sources)
             print(f"[skip] Valid fixed sample manifest exists: {output}", flush=True)
             continue
         options.source_manifest = None
         print(f"[prepare] model={case['model']} source={case['source']}", flush=True)
-        reused_from = None
-        if scan_key in selections:
-            reused_from, sources = selections[scan_key]
-            print(f"[reuse] Identical tokenizer and selection settings: {reused_from}", flush=True)
-        else:
-            sources = serving.load_source_texts(options, tokenizer)
-            selections[scan_key] = (case["model"], sources)
+        sources = serving.load_source_texts(options, tokenizer)
         records = (serving.make_ldqa_fill_prompt_records(options, tokenizer, sources)
                    + serving.make_long_doc_qa_prompt_records(options, tokenizer, sources)
                    if options.workload == "long-doc-qa" else
                    [r for batch in serving.build_mrc_batches(options, tokenizer, sources) for r in batch])
         window = argparse.Namespace(**vars(options))
         serving.resolve_prepared_length_budget(window, model_dir, records)
-        report = {"schema_version": 2, "selection_spec": serving.source_selection_spec(options),
+        report = {"schema_version": 3, "selection_spec": serving.source_selection_spec(options),
                   "selection_policy": "shortest original per SCBench task, prefix-crop only overflow; nearest original LongBench body; longest complete ShareGPT tail trace",
                   "resolved_input_tokens": window.max_input_tokens,
                   "resolved_max_model_len": window.max_model_len,
@@ -74,8 +64,6 @@ def main() -> int:
                   "request_lengths": [record.input_tokens for record in records],
                   "requests": [serving.prompt_record_for_manifest(record) for record in records],
                   "tokenizer_class": type(tokenizer).__name__,
-                  "tokenizer_identity": identities[case["model"]],
-                  "selection_reused_from_model": reused_from,
                   "tokenizer_versions": {name: version(name) for name in ("transformers", "tokenizers")},
                   "source_ids": [source.source_id for source in sources]}
         write_json(output, report)
