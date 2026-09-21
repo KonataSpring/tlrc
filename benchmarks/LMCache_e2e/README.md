@@ -103,6 +103,12 @@ from source_manifest_root (default BM_results/e2e_inputs_long); it does not resa
 inside each baseline/BFTC/capacity run. Lists are fixed per model/tokenizer, not
 assumed identical across different tokenizers. Changed selection settings require
 a new manifest directory. Missing manifests fail before server startup.
+Loading also checks the recorded tokenizer/template fingerprint against the
+current local assets, using the same digest as the preparation helper. A missing
+or different fingerprint fails before server startup, even if token counts match.
+Synchronize the model's tokenizer files or regenerate the manifests in a new
+source_manifest_root; never simply replace the old fingerprint. This check does
+not change the raw-text input policy of the PythonAPI KV microbenchmark.
 
 SCBench covers all 12 task types, selecting the shortest original body
 from each task, for 12 records in total. Tasks have equal quotas; an absent

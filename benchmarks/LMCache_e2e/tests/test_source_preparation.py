@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
+import hashlib
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import benchmark_lmcache_bftc_common as inputs
@@ -130,6 +135,67 @@ class SourcePreparationTests(unittest.TestCase):
         source = inputs.SourceText("chat", 0, "", conversation=conversation)
         with self.assertRaisesRegex(ValueError, "too few original turns"):
             inputs.prepare_mrc_session(options(data_source="sharegpt", min_input_tokens=0), Tokenizer(), source, 0)
+
+
+class TokenizerFingerprintTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.model_dir = self.root / "toy"
+        self.model_dir.mkdir()
+        self.template = self.model_dir / "chat_template.jinja"
+        self.template.write_bytes(b"template-a")
+        self.tokenizer = Tokenizer()
+        source = inputs.prepare_ldqa_source(options(), self.tokenizer, document("a", 180))
+        self.manifest = {
+            "schema_version": 2, "selection_spec": {}, "tokenizer_class": "Tokenizer",
+            "tokenizer_identity": inputs.tokenizer_identity(self.model_dir, self.tokenizer),
+            "sources": [asdict(source)],
+        }
+        self.path = self.root / "sources.json"
+        self.args = options(source_manifest=str(self.path), model_dir=self.root, model_name="toy",
+                            workload="long-doc-qa", sample_limit=1, scbench_source_ids=[])
+
+    def load(self):
+        self.path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        with patch.object(inputs, "source_selection_spec", return_value={}):
+            return inputs.load_selected_sources(self.args, self.tokenizer)
+
+    def test_matching_manifest_is_accepted(self):
+        self.assertEqual([source.source_id for source in self.load()], ["a"])
+
+    def test_same_size_template_edit_is_rejected(self):
+        self.template.write_bytes(b"template-b")
+        with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
+            self.load()
+
+    def test_missing_fingerprint_is_rejected(self):
+        self.manifest.pop("tokenizer_identity")
+        with self.assertRaisesRegex(ValueError, "no tokenizer/template fingerprint"):
+            self.load()
+
+    def test_added_and_removed_assets_are_rejected(self):
+        with self.subTest("removed"):
+            self.template.unlink()
+            with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
+                self.load()
+        self.template.write_bytes(b"template-a")
+        with self.subTest("added"):
+            (self.model_dir / "special_tokens_map.json").write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
+                self.load()
+
+    def test_streaming_hash_preserves_existing_manifest_format(self):
+        (self.model_dir / "tokenizer.json").write_bytes(b"x" * (1024 * 1024 + 3))
+        expected = hashlib.sha256(type(self.tokenizer).__name__.encode())
+        for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+                     "special_tokens_map.json", "tokenizer.model", "vocab.json", "merges.txt"):
+            path = self.model_dir / name
+            expected.update(name.encode())
+            if path.is_file():
+                expected.update(path.read_bytes())
+        self.assertEqual(inputs.tokenizer_identity(self.model_dir, self.tokenizer), expected.hexdigest())
 
 
 if __name__ == "__main__":

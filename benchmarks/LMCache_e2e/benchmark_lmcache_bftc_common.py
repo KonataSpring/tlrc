@@ -1756,6 +1756,22 @@ def source_selection_spec(args: argparse.Namespace) -> dict[str, Any]:
     return spec
 
 
+def tokenizer_identity(model_dir: Path, tokenizer: object) -> str:
+    """Hash the same local tokenizer assets at preparation and manifest load."""
+    # Preserve the existing manifest digest format. Stream large vocabularies
+    # without reading model weights; this runs before serving/timed requests.
+    digest = hashlib.sha256(type(tokenizer).__name__.encode())
+    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+                 "special_tokens_map.json", "tokenizer.model", "vocab.json", "merges.txt"):
+        path = model_dir / name
+        digest.update(name.encode())
+        if path.is_file():
+            with path.open("rb") as handle:
+                for block in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(block)
+    return digest.hexdigest()
+
+
 def load_selected_sources(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
     path = resolve_workspace_path(args.source_manifest)
     manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -1763,6 +1779,18 @@ def load_selected_sources(args: argparse.Namespace, tokenizer: Any) -> list[Sour
         raise ValueError(f"Fixed source selection differs from current settings: {path}; prepare a new manifest")
     if manifest.get("tokenizer_class") != type(tokenizer).__name__:
         raise ValueError("Tokenizer class differs from the fixed source selection")
+    recorded_identity = manifest.get("tokenizer_identity")
+    if not isinstance(recorded_identity, str) or not recorded_identity:
+        raise ValueError(f"Fixed source manifest has no tokenizer/template fingerprint: {path}; regenerate it")
+    model_dir = resolve_model_dir(args.model_dir, args.model_name)
+    current_identity = tokenizer_identity(model_dir, tokenizer)
+    if recorded_identity != current_identity:
+        raise ValueError(
+            f"Tokenizer/template fingerprint mismatch for {path}: "
+            f"recorded={recorded_identity}, current={current_identity}. "
+            "Synchronize the tokenizer assets or regenerate source manifests in a new "
+            "source_manifest_root; do not relabel the old fingerprint."
+        )
     sources = [SourceText(**row) for row in manifest["sources"]]
     expected = (args.mrc_session_count or args.sample_limit) if args.workload == "multi-round-chat" else args.sample_limit
     if len(sources) != expected or len({source.source_id for source in sources}) != expected:

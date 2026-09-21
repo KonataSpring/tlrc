@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
-import hashlib
 from importlib.metadata import version
 from pathlib import Path
 import sys
@@ -16,19 +15,6 @@ sys.path.insert(0, str(BENCHMARKS / "LMCache_e2e"))
 from common.experiment_utils import workspace_path, write_json
 from common.run_matrix import expand, e2e_command
 import benchmark_lmcache_bftc_common as serving
-
-
-def tokenizer_identity(model_dir: Path, tokenizer: object) -> str:
-    # Once per tokenizer at the preparation boundary, never model weights or
-    # timed requests. Identical tokenizer assets can reuse an expensive scan.
-    digest = hashlib.sha256(type(tokenizer).__name__.encode())
-    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
-                 "special_tokens_map.json", "tokenizer.model", "vocab.json", "merges.txt"):
-        path = model_dir / name
-        digest.update(name.encode())
-        if path.is_file():
-            digest.update(path.read_bytes())
-    return digest.hexdigest()
 
 
 def main() -> int:
@@ -56,7 +42,7 @@ def main() -> int:
         options = serving.make_token_pair_args(options, options.token_pairs[0])
         if case["model"] not in tokenizers:
             tokenizers[case["model"]] = serving.load_tokenizer_for_counting(model_dir, options.trust_remote_code)
-            identities[case["model"]] = tokenizer_identity(model_dir, tokenizers[case["model"]])
+            identities[case["model"]] = serving.tokenizer_identity(model_dir, tokenizers[case["model"]])
         tokenizer = tokenizers[case["model"]]
         spec = serving.source_selection_spec(options)
         scan_key = (identities[case["model"]], json.dumps({k: v for k, v in spec.items() if k != "model"}, sort_keys=True))

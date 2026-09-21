@@ -68,6 +68,16 @@ selection. Copy this folder to the server along with the datasets. The default
 matrix requires these files before launching real-data experiments; direct
 runners may omit --source-manifest for an isolated diagnostic.
 
+Both preparation and E2E manifest loading require an exact tokenizer/template
+fingerprint match, in addition to tokenizer class and selection settings. The
+fingerprint covers the class name and bytes of tokenizer.json,
+tokenizer_config.json, chat_template.jinja, special_tokens_map.json,
+tokenizer.model, vocab.json and merges.txt when present. Missing or mismatched
+fingerprints fail before serving, even if request token counts happen to match.
+Synchronize these assets across machines, or regenerate into a new configured
+source_manifest_root. Do not overwrite a stored fingerprint to bypass the check.
+Existing matching fingerprints remain valid; the digest format is unchanged.
+
 SCBench selects one shortest original body from each of its 12 task
 types, for 12 records. Model-specific token lengths determine the ranking;
 quotas cannot be borrowed from another task. LongBench-v2 selects eight original bodies nearest 100K (102,400)
