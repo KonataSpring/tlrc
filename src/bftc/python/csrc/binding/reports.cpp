@@ -84,6 +84,8 @@ void bind_reports(py::module_& m) {
       .def_readwrite("bitstream_mode", &CodecRuntimeInfo::bitstream_mode)
       .def_readwrite("decompress_backend", &CodecRuntimeInfo::decompress_backend)
       .def_readwrite("used_batched_codec", &CodecRuntimeInfo::used_batched_codec)
+      .def_readwrite("nvcomp_version", &CodecRuntimeInfo::nvcomp_version)
+      .def_readwrite("nvcomp_cudart_version", &CodecRuntimeInfo::nvcomp_cudart_version)
       .def_readwrite("note", &CodecRuntimeInfo::note);
 
   py::class_<BatchPlannerBatchReport>(m, "BatchPlannerBatchReport")

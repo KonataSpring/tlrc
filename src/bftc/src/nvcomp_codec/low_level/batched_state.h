@@ -23,7 +23,6 @@ struct PendingBatchedDecompressionImpl;
 
 namespace bftc::nvcomp_codec::low_level {
 
-std::size_t low_level_max_chunk_bytes(CodecAlgorithm algorithm);
 std::size_t low_level_chunk_count_for_bytes(std::size_t bytes, std::size_t chunk_size);
 std::size_t low_level_packed_tensor_bound_bytes(
     const CodecOptions& opts,
@@ -208,7 +207,6 @@ using low_level::launch_decompress_device_buffers_batched_low_level;
 using low_level::launch_low_level_gpu_pack_async;
 using low_level::low_level_chunk_count_for_bytes;
 using low_level::low_level_intermediate_chunk_slab_bound_bytes;
-using low_level::low_level_max_chunk_bytes;
 using low_level::low_level_pack_workspace_bound_bytes;
 using low_level::low_level_pack_tensor_workspace_bound_bytes;
 using low_level::low_level_pack_subchunk_workspace_bound_bytes;

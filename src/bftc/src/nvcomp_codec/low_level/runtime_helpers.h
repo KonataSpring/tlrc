@@ -1,4 +1,5 @@
 #pragma once
+#include "nvcomp_codec/common/option_domains.h"
 
 #include "nvcomp_codec/batched/pending_internal.h"
 #include "nvcomp_codec/low_level/batched_state.h"
@@ -28,35 +29,24 @@ inline void check_low_level_statuses(
   for (std::size_t i = 0; i < count; ++i) {
     if (statuses[i] != nvcompSuccess) {
       throw_runtime(
-          "LOW_LEVEL reported nvCOMP status " +
-          std::to_string(static_cast<int>(statuses[i])) + " on element " + std::to_string(i));
+          "LOW_LEVEL " + nvcomp_status_message(statuses[i]) + " on element " + std::to_string(i));
     }
   }
 }
 
 inline void validate_low_level_batched_codec_options(const BatchedCodecOptions& opts) {
-  if (opts.codec_opts.checksum_mode != ChecksumPolicy::NO_CHECKSUM)
-    throw_invalid("LOW_LEVEL does not support checksum computation/verification");
-  if (opts.codec_opts.bitstream_mode != BitstreamKind::NVCOMP_NATIVE) {
-    throw_invalid("LOW_LEVEL requires bitstream_mode=NVCOMP_NATIVE");
-  }
-  const std::size_t max_chunk = low_level_max_chunk_bytes(opts.codec_opts.algorithm);
-  if (opts.codec_opts.chunk_size == 0) {
-    throw_invalid("LOW_LEVEL requires codec_opts.chunk_size > 0");
-  }
-  if (opts.codec_opts.chunk_size > max_chunk) {
-    throw_runtime(
-        "LOW_LEVEL codec_opts.chunk_size exceeds per-chunk limit of " +
-        std::to_string(max_chunk) + " bytes");
-  }
+  validate_low_level_features(opts.codec_opts);
+  if (!opts.codec_opts.chunk_size) throw_invalid("codec_opts.chunk_size must be > 0");
 }
 
 inline void validate_low_level_subchunk_inputs(
     const std::vector<LowLevelSubchunkDesc>& subchunks,
-    const CodecOptions& opts) {
-  const std::size_t max_chunk = low_level_max_chunk_bytes(opts.algorithm);
-  const std::size_t type_size = data_type_size(opts.data_type);
+    const CodecOptions& opts, const CodecAlignments& alignment) {
+  const auto max_chunk = codec_chunk_limits(opts.algorithm).compression_input;
+  const std::size_t type_size = codec_element_bytes(opts.data_type);
   for (std::size_t i = 0; i < subchunks.size(); ++i) {
+    validate_codec_buffer_alignment(subchunks[i].input_ptr, subchunks[i].input_bytes,
+                                    alignment.input, "codec compression input");
     if (subchunks[i].input_bytes > max_chunk) {
       throw_runtime(
           "LOW_LEVEL sub-chunk " + std::to_string(i) +

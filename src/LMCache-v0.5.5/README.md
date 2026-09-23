@@ -4,14 +4,12 @@
 - **Upstream README:** [LMCache v0.5.5 README](https://github.com/LMCache/LMCache/blob/v0.5.5/README.md)
 - **Integration project:** [BFTC](https://github.com/KonataSpring/bitfaith-tensor-compress)
 
-This directory is a trimmed runtime source fork of LMCache v0.5.5. It keeps the
-Python package, native extension sources, dependency manifests, and build
-metadata required by the BFTC Docker and E2E workflows. Upstream CI,
-documentation, examples, benchmarks, Kubernetes operator sources, the full upstream test suite, and
-standalone development tools are intentionally omitted; use the links above for
-the complete upstream repository.
+This directory contains the LMCache v0.5.5 runtime used by the BFTC Docker and
+E2E workflows: its Python package, native extensions, dependency/build manifests,
+and focused regression tests. The links above identify the upstream source and
+documentation; local integration modules and host hooks are described below.
 
-## Retained Layout
+## Source Layout
 
 ```text
 LMCache-v0.5.5/
@@ -44,9 +42,8 @@ validator. LMCache retains its per-key object granularity and writes payloads
 directly into pinned CPU `MemoryObj` storage; it does not invoke package file
 I/O or materialize an additional whole-blob copy.
 
-The current core writes package metadata version 6, with tightly packed FP16,
-FP8 E5M2, and FP8 E4M3FN fields. Rebuild BFTC and regenerate older
-persisted compressed cache objects when upgrading; there is no legacy decoder.
+The core writes and reads package metadata version 6, with tightly packed FP16,
+FP8 E5M2, and FP8 E4M3FN fields.
 The integration copies descriptor sizes and reserves the actual container byte
 length, so it does not assume an integer EXP/SM byte count per tensor element.
 Core FP8 support requires correctly typed FP8 tensors at the staging boundary;
@@ -56,10 +53,8 @@ The BFTC JSON option `compression_mode` selects `exp` (default), `sm`, `both`,
 or `direct`. The mode and both fields' backend/subchunk descriptors survive
 per-key slicing and batched restore. DIRECT uses the core's algorithm-specific
 datatype dispatch. NONE is intentionally the native LMCache raw path: disable
-`bftc_mode`; configuring a NONE container is rejected explicitly. The existing
-expanded-container admission rule is unchanged for all encoded modes.
-Rebuild BFTC and clear persistent older-version cache objects after this format
-upgrade; package metadata v5 is no longer accepted.
+`bftc_mode`; configuring a NONE container is rejected explicitly. Encoded modes
+use an admission check that skips containers larger than their raw representation.
 
 ```text
 vLLM or SGLang
@@ -104,19 +99,33 @@ private-field mutation across subsystems, global monkeypatches, `sys.path`
 injection and edits to installed `site-packages`.
 
 Shared heartbeat, ping, default timeouts and chunk-size queries live in
-`v1/multiprocess/client_lifecycle.py`. Both engine adapters import that module;
-the former vLLM helper exports are removed. All project callers and test patch
-targets use the new definition module.
+`lmcache/v1/multiprocess/client_lifecycle.py`. The vLLM and SGLang MP adapters
+depend on this engine-neutral module for client lifecycle behavior.
 
-Focused tests now live in `tests/`: six upstream manager/prefetch/engine modules
+Focused tests live in `tests/`: six upstream-derived manager/prefetch/engine modules
 and their support utilities, plus BFTC configuration, allocator-wrapper,
 publication/rollback and shared-client tests. The minimal fixtures retain real
 native imports without the upstream global allocator substitutes. Tests use the
 installed fork; the reference checkout is not a runtime dependency.
 
-## Added Files
+## BFTC Adapter Modules
 
-These files do not exist in the upstream v0.5.5 source tree.
+The adapter lives in the BFTC package, outside the LMCache host tree:
+[`bftc.integrations.lmcache`](../bftc/python/src/bftc/integrations/lmcache/).
+These modules translate public BFTC operations into the per-key blob contract.
+
+| Adapter module | Capability |
+|---|---|
+| `options.py` | Configuration validation, codec/scheduler options and external-stream handoff. |
+| `package.py` | Blob parts, per-key grouping, descriptor rebasing and combined restore layout. |
+| `io.py` | Byte views, canonical container checks, destination capacity, copies and completion. |
+| `reports.py` | Conversion and aggregation of core measurements for host counters. |
+| `codec.py` | `BftcBlobCodec` and `create_bftc_blob_codec`; translates tensor-backed host objects and coordinates store/restore. |
+
+## LMCache Compression Modules
+
+The following host modules implement compressed-object ownership and coordination.
+They keep LMCache allocation, publication and failure handling in the host runtime.
 
 | File | Purpose |
 |---|---|
@@ -126,44 +135,47 @@ These files do not exist in the upstream v0.5.5 source tree.
 | `lmcache/v1/distributed/l1_compression_metrics.py` | Low-overhead in-process counters and status snapshots for the compressed path. |
 | `lmcache/v1/mp_observability/subscribers/metrics/bftc.py` | OpenTelemetry subscriber for BFTC MP events. |
 
-## Modified Upstream Files
+## Host Integration Hooks and Dependencies
 
 `requirements/build.txt` and `pyproject.toml` pin `grpcio`/`grpcio-tools` to
 1.81.1, matching SGLang 0.5.20's minimum. `requirements/common.txt` requires
 `grpcio>=1.81.1` and `protobuf>=6.33.5,<7` so installed runtimes can import
-stubs produced by that generator. This replaces upstream's incompatible 1.78.0
-build pin without changing the wire schemas.
+stubs produced by that generator. These dependency constraints support the
+runtime's generated gRPC interfaces.
 
 ### Required Data-Path Extensions
 
-| File | Integration change |
+| Host code location | Capability provided |
 |---|---|
+| `lmcache/v1/multiprocess/client_lifecycle.py` | Shared heartbeat, ping, timeout and chunk-size queries for both serving engines. |
+| `lmcache/integration/vllm/vllm_multi_process_adapter.py` | vLLM MP request/transfer adaptation and client lifecycle handoff. |
+| `lmcache/integration/sglang/multi_process_adapter.py` | SGLang MP request/transfer adaptation and client lifecycle handoff. |
 | `lmcache/v1/distributed/config.py` | Parses and validates `bftc_mode`; restricts compressed objects to L2 adapters that report exact sizes during lookup. |
 | `lmcache/v1/distributed/storage_manager.py` | Owns the compression controller and exposes compressed store, restore, publication, rollback, status, and shutdown hooks; also reports capacity-driven L1 store admission rejections. |
 | `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py` | Selects compressed GPU-staging store/retrieve while preserving the original raw transfer branch. |
 | `lmcache/v1/platform/cuda/cache_context.py` | Provides a dedicated, stream-owned GPU staging buffer for batched compressed stores. |
-| `lmcache/v1/distributed/l1_manager.py` | Adds untracked allocation, exact per-key write reservation, unpublished writes, atomic prefix publication, wrapper replacement, and failure rollback. |
-| `lmcache/v1/memory_management.py` | Adds allocator-owner resolution so logical compressed wrappers return their concrete blocks to the original allocator. |
+| `lmcache/v1/distributed/l1_manager.py` | Provides untracked allocation, exact per-key write reservation, unpublished writes, atomic prefix publication, wrapper replacement, and failure rollback. |
+| `lmcache/v1/memory_management.py` | Provides allocator-owner resolution so logical compressed wrappers return their concrete blocks to the original allocator. |
 | `lmcache/v1/distributed/memory_manager/l1_memory_manager.py` | Returns the concrete allocator-owned object rather than a logical compressed wrapper. |
-| `lmcache/v1/distributed/l2_adapters/base.py` | Adds an optional enriched lookup result carrying each key's exact stored byte length while retaining the original bitmap-only adapter contract. |
+| `lmcache/v1/distributed/l2_adapters/base.py` | Provides an optional enriched lookup result carrying each key's exact stored byte length while retaining the original bitmap-only adapter contract. |
 | `lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py` | Captures existence and exact stored length in one asynchronous lookup stat, then reads into the fixed exact-size destination. |
 | `lmcache/v1/distributed/storage_controllers/prefetch_controller.py` | Filters compressed hits without valid sizes, reserves exact per-key buffers, loads directly into them, and installs validated wrappers without a compact-copy stage; reports pending and in-flight high-watermarks. |
 
 ### Observability Extensions
 
-These changes are not required for compression correctness; they expose the
+These observability hooks are independent of compression correctness; they expose the
 store, retrieve, and gather paths through LMCache's existing
 event and OpenTelemetry infrastructure.
 
-| File | Integration change |
+| Host code location | Capability provided |
 |---|---|
 | `lmcache/v1/mp_observability/event.py` | Declares BFTC MP event types. |
 | `lmcache/v1/mp_observability/config.py` | Registers the BFTC metrics subscriber. |
 | `lmcache/v1/mp_observability/subscribers/metrics/__init__.py` | Exports the subscriber through the standard metrics package. |
-| `lmcache/v1/distributed/storage_controllers/eviction_controller.py` | Adds cumulative trigger, successful-eviction, and failed-eviction outcomes to the existing L1 controller status without changing its policy. |
-| `lmcache/v1/distributed/storage_controllers/store_controller.py` | Adds pending-key and in-flight-task high-watermarks to preserve asynchronous backlog pressure after a drain. |
+| `lmcache/v1/distributed/storage_controllers/eviction_controller.py` | Reports cumulative trigger, successful-eviction, and failed-eviction outcomes to the existing L1 controller status without changing its policy. |
+| `lmcache/v1/distributed/storage_controllers/store_controller.py` | Reports pending-key and in-flight-task high-watermarks to preserve asynchronous backlog pressure after a drain. |
 
-The added values are exposed under `GET /status -> storage_manager`:
+The counters are exposed under `GET /status -> storage_manager`:
 
 - `store_controller`: `pending_keys_high_watermark` and
   `in_flight_task_high_watermark`.
@@ -190,7 +202,8 @@ an ambiguous or partially supported path.
 The project Dockerfile installs this tree in both serving environments. First
 resolve the serving framework together with this tree's requirements, following
 the [benchmark setup guide](../../benchmarks/README.md). Then build against that
-environment's existing Torch 2.13.0; do not replace this fork with a stock wheel:
+environment's resolved Torch installation. Use this source tree for the
+BFTC-enabled host hooks:
 
 ```bash
 export PYTHON=/path/to/serving-environment/bin/python
@@ -214,10 +227,8 @@ BFTC must be installed in the same Python environment before enabling
 `bftc_mode`. Replace `TORCH_CUDA_ARCH_LIST=8.6` with the compute
 capability of the target GPU.
 
-`TCCLMC01` blobs produced by older BFTC integration builds are not
-accepted. Clear persistent LMCache L2 storage once when upgrading to this
-version; CPU L1 objects disappear with the old process and require no separate
-migration.
+Persisted compressed objects must be canonical `BFTCPK01` containers with
+metadata v6 and valid descriptors. CPU L1 objects have process-local lifetimes.
 
 ## Runtime 0.5.5 Integration
 
@@ -230,14 +241,14 @@ migration.
   event IPC backend. Raw transfers retain the native object-group fast path.
   Compressed transfers restore into typed staging views before paged scatter.
 - Prefetch retains upstream's L1/L2 union, attention-window trimming, WARM
-  behavior and read-lock lifetime. Exact lengths and validation are added at
-  reservation/publication boundaries, with one raw layout per object group.
+  behavior and read-lock lifetime. Reservation and publication validate exact
+  lengths, with one raw layout per object group.
 - Store skips upstream all-null chunks and publishes only completed compressed
   objects. Context teardown reuses upstream's stream drain before freeing our
   staging area; it does not add another synchronization.
-- New L1 publication events include upstream `L1ObjectMeta`. Existing benchmark
-  key counters remain under `/status`; upstream token-level hit attribution
-  remains separate, with its own units.
+- L1 publication events carry `L1ObjectMeta`. Benchmark key counters are exposed
+  under `/status`; token-level hit attribution uses separate metrics and units.
 
-See [Runtime Compatibility](../../docker/runtime-compatibility.md) for static
-audit results and the remaining server-side validation boundary.
+Serving validation covers model/connector compatibility, raw and compressed
+store/retrieve, filesystem L2 hits and orderly shutdown. Unit tests and successful
+installation do not establish those service-level properties.

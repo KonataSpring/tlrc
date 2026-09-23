@@ -409,11 +409,12 @@ BatchMemoryPlanner make_batch_memory_planner(
     const SchedulerOptions& scheduler_opts,
     cudaStream_t stream) {
   BatchMemoryPlanner planner;
+  const bool compress = is_compression_operation(operation);
   planner.operation = operation;
   planner.codec_opts = codec_opts;
   planner.scheduler_opts = scheduler_opts;
   planner.tasks = tasks;
-  if (operation == BatchMemoryOperation::COMPRESS) {
+  if (compress) {
     const CompressOutputBoundEstimate output_bounds =
         estimate_compress_output_bound_details(
             tasks,

@@ -186,11 +186,11 @@ void gpu_checks() {
     auto three = req;
     three.scheduler_opts.batch_memory_fraction = 0.9;
     auto meta = top::package::build_representation_meta(three, pl::make_tensor_plan(three, false));
-    auto plan = pl::make_execution_plan(meta, three.scheduler_opts, nullptr, true, false, {256,256,256});
+    auto plan = pl::make_execution_plan(meta, three.scheduler_opts, nullptr, pl::BatchMemoryOperation::COMPRESS, false, {256,256,256});
     auto two = three;
     two.tensors.resize(2);
     auto meta2 = top::package::build_representation_meta(two, pl::make_tensor_plan(two, false));
-    auto plan2 = pl::make_execution_plan(meta2, two.scheduler_opts, nullptr, true, false, {256,256});
+    auto plan2 = pl::make_execution_plan(meta2, two.scheduler_opts, nullptr, pl::BatchMemoryOperation::COMPRESS, false, {256,256});
     auto cost = pl::batch_allocation_reservation(plan2.batches.front(), {});
     plan.prefetch = false;
     plan.rounds.clear();

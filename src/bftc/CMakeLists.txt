@@ -110,6 +110,7 @@ set(BFTC_CORE_SOURCES
   src/common/workspace_pool.cpp
   src/nvcomp_codec/common/alloc_internal.cpp
   src/nvcomp_codec/common/codec_validation.cpp
+  src/nvcomp_codec/common/diagnostics.cpp
   src/nvcomp_codec/common/backend.cpp
   src/nvcomp_codec/common/batched_api.cpp
   src/nvcomp_codec/common/batched_cleanup.cpp
@@ -228,6 +229,9 @@ endif()
 
 option(BFTC_BUILD_CORE_TESTS "Build focused internal execution-plan acceptance checks" OFF)
 if(BFTC_BUILD_CORE_TESTS)
+  add_executable(bftc_option_domains_test tests/test_option_domains.cpp)
+  target_include_directories(bftc_option_domains_test PRIVATE "${BFTC_PRIVATE_INCLUDE_DIR}")
+  target_link_libraries(bftc_option_domains_test PRIVATE bftc::core)
   add_executable(bftc_input_prefetch_test tests/test_input_prefetch.cpp)
   target_include_directories(bftc_input_prefetch_test PRIVATE "${BFTC_PRIVATE_INCLUDE_DIR}")
   target_link_libraries(bftc_input_prefetch_test PRIVATE bftc::core)

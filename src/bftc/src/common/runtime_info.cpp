@@ -1,4 +1,5 @@
 #include "bftc/runtime_info.h"
+#include "nvcomp_codec/common/diagnostics.h"
 
 #include <sstream>
 #include <string>
@@ -50,6 +51,8 @@ std::string codec_runtime_info_to_json(const CodecRuntimeInfo& info) {
   oss << "\"decompress_backend\":\""
       << escape_json(info.decompress_backend) << "\",";
   oss << "\"used_batched_codec\":" << info.used_batched_codec << ",";
+  oss << "\"nvcomp_version\":" << info.nvcomp_version << ",";
+  oss << "\"nvcomp_cudart_version\":" << info.nvcomp_cudart_version << ",";
   oss << "\"note\":\"" << escape_json(info.note) << "\"";
   oss << "}";
   return oss.str();
@@ -59,6 +62,7 @@ CodecRuntimeInfo make_codec_runtime_info_for_serial(const CodecOptions& opts, Ba
   auto info = make_default_codec_runtime_info(opts, CodecExecutionKind::BATCHED, backend);
   info.effective_batched_backend = backend;
   info.used_batched_codec = 1;
+  nvcomp_codec::populate_runtime_properties(info);
   info.note = "sequential scheduling uses one complete tensor group per codec batch";
   return info;
 }
@@ -71,6 +75,7 @@ CodecRuntimeInfo make_codec_runtime_info_for_batched(
       opts, CodecExecutionKind::BATCHED, requested_backend);
   info.effective_batched_backend = effective_backend;
   info.used_batched_codec = 1;
+  nvcomp_codec::populate_runtime_properties(info);
 
   switch (effective_backend) {
     case BatchedCodecBackend::LOW_LEVEL:

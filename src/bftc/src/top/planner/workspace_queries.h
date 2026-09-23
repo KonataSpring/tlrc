@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/common_internal.h"
+#include "nvcomp_codec/common/batched_error.h"
 #include "nvcomp_codec/low_level/nvcomp_options.h"
 #include "top/planner/batch_memory_planner.h"
 #include "top/planner/planner_cache.h"
@@ -38,12 +39,7 @@ inline nvcompStatus_t query_planner_compress_temp_status(
           max_total_uncompressed_bytes);
     case CodecAlgorithm::CASCADED:
     {
-      auto c = nvcompBatchedCascadedCompressDefaultOpts;
-      c.internal_chunk_bytes = static_cast<std::size_t>(opts.cascaded_internal_chunk_bytes);
-      c.type = nvcomp_codec::to_nvcomp_type(opts.data_type);
-      c.num_RLEs = opts.cascaded_rles;
-      c.num_deltas = opts.cascaded_deltas;
-      c.use_bp = opts.cascaded_use_bp;
+      auto c = ll::make_low_level_cascaded_compress_opts(opts);
       return nvcompBatchedCascadedCompressGetTempSizeAsync(
           num_chunks,
           max_chunk_bytes,
@@ -128,13 +124,7 @@ inline nvcompStatus_t query_planner_decompress_temp_status(
           max_total_uncompressed_bytes);
     case CodecAlgorithm::DEFLATE:
     {
-      auto d = nvcompBatchedDeflateDecompressDefaultOpts;
-#ifdef NVCOMP_DECOMPRESS_BACKEND_DEFAULT
-      d.backend = nvcomp_codec::to_nvcomp_decompress_backend(opts.decompress_backend);
-#endif
-#ifdef NVCOMP_DECOMPRESS_BACKEND_HARDWARE
-      d.sort_before_hw_decompress = opts.sort_before_hw_decompress;
-#endif
+      auto d = ll::make_low_level_deflate_decompress_opts(opts);
       return nvcompBatchedDeflateDecompressGetTempSizeAsync(
           num_chunks,
           max_chunk_bytes,
@@ -144,13 +134,7 @@ inline nvcompStatus_t query_planner_decompress_temp_status(
     }
     case CodecAlgorithm::LZ4:
     {
-      auto d = nvcompBatchedLZ4DecompressDefaultOpts;
-#ifdef NVCOMP_DECOMPRESS_BACKEND_DEFAULT
-      d.backend = nvcomp_codec::to_nvcomp_decompress_backend(opts.decompress_backend);
-#endif
-#ifdef NVCOMP_DECOMPRESS_BACKEND_HARDWARE
-      d.sort_before_hw_decompress = opts.sort_before_hw_decompress;
-#endif
+      auto d = ll::make_low_level_lz4_decompress_opts(opts);
       return nvcompBatchedLZ4DecompressGetTempSizeAsync(
           num_chunks,
           max_chunk_bytes,
@@ -160,13 +144,7 @@ inline nvcompStatus_t query_planner_decompress_temp_status(
     }
     case CodecAlgorithm::SNAPPY:
     {
-      auto d = nvcompBatchedSnappyDecompressDefaultOpts;
-#ifdef NVCOMP_DECOMPRESS_BACKEND_DEFAULT
-      d.backend = nvcomp_codec::to_nvcomp_decompress_backend(opts.decompress_backend);
-#endif
-#ifdef NVCOMP_DECOMPRESS_BACKEND_HARDWARE
-      d.sort_before_hw_decompress = opts.sort_before_hw_decompress;
-#endif
+      auto d = ll::make_low_level_snappy_decompress_opts(opts);
       return nvcompBatchedSnappyDecompressGetTempSizeAsync(
           num_chunks,
           max_chunk_bytes,
@@ -178,7 +156,7 @@ inline nvcompStatus_t query_planner_decompress_temp_status(
       return nvcompBatchedZstdDecompressGetTempSizeAsync(
           num_chunks,
           max_chunk_bytes,
-          nvcompBatchedZstdDecompressDefaultOpts,
+          ll::make_low_level_zstd_decompress_opts(opts),
           temp_bytes,
           max_total_uncompressed_bytes);
   }
@@ -198,11 +176,7 @@ inline std::size_t query_planner_compress_temp_bytes(
       std::max<std::size_t>(1, max_chunk_bytes),
       max_total_uncompressed_bytes,
       &temp_bytes);
-  if (status != nvcompSuccess) {
-    common::throw_runtime(
-        "failed to query nvCOMP compress workspace bytes for batch planner: nvcomp status " +
-        std::to_string(static_cast<int>(status)));
-  }
+  nvcomp_codec::check_nvcomp(status, "query compress workspace bytes for batch planner");
   return temp_bytes;
 }
 
@@ -219,11 +193,7 @@ inline std::size_t query_planner_decompress_temp_bytes(
       std::max<std::size_t>(1, max_chunk_bytes),
       max_total_uncompressed_bytes,
       &temp_bytes);
-  if (status != nvcompSuccess) {
-    common::throw_runtime(
-        "failed to query nvCOMP decompress workspace bytes for batch planner: nvcomp status " +
-        std::to_string(static_cast<int>(status)));
-  }
+  nvcomp_codec::check_nvcomp(status, "query decompress workspace bytes for batch planner");
   return temp_bytes;
 }
 

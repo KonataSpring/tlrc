@@ -63,8 +63,12 @@ def _ranges_tight(ranges: list[tuple[int, int]], total: int) -> bool:
 
 
 def _codec_opts_signature(codec_opts: Any) -> tuple[str, ...]:
+    # These fields were integer IDs before their public strong-type migration.
+    # Keep grouping signatures independent of the enum's Python display name.
     return tuple(
-        str(getattr(codec_opts, field)) for field in _CODEC_OPT_SIGNATURE_FIELDS
+        str(int(value)) if isinstance(value, (_bftc.BitcompAlgorithm, _bftc.DeflateAlgorithm))
+        else str(value)
+        for value in (getattr(codec_opts, field) for field in _CODEC_OPT_SIGNATURE_FIELDS)
     )
 
 

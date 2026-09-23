@@ -92,14 +92,14 @@ struct ExecutionPlan {
 
 InternalSplitCompressPlan make_tensor_plan(const CompressTensorViewsRequest&, bool metrics);
 ExecutionPlan make_execution_plan(const CompressionPackageMeta&, const SchedulerOptions&,
-                                  cudaStream_t, bool compress, bool metrics,
+                                  cudaStream_t, BatchMemoryOperation operation, bool metrics,
                                   const std::vector<std::size_t>& staging_bytes = {},
                                   const std::vector<std::uintptr_t>& direct_addresses = {},
                                   const std::vector<std::size_t>& output_staging_bytes = {},
                                   bool host_compressed_output = false);
 
 // One compute batch per reported step; no concurrent compute workers.
-void schedule_execution_rounds(ExecutionPlan&, bool compress);
+void schedule_execution_rounds(ExecutionPlan&, BatchMemoryOperation operation);
 struct RuntimeMemorySnapshot {
   std::size_t free_bytes = 0;
   std::size_t live_owned_bytes = 0;

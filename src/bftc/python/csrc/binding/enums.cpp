@@ -1,39 +1,26 @@
 #include "bindings.h"
+#include "nvcomp_codec/common/option_domains.h"
+#include "top/option_domains.h"
 
 #include <pybind11/stl.h>
 
 namespace bftc::python {
 
-void bind_enums(py::module_& m) {
-  bind_basic_enum<CompressionMode>(m, "CompressionMode",
-      {{"NONE", CompressionMode::NONE}, {"EXP", CompressionMode::EXP},
-       {"SM", CompressionMode::SM}, {"BOTH", CompressionMode::BOTH},
-       {"DIRECT", CompressionMode::DIRECT}});
-  bind_basic_enum<CodecAlgorithm>(
-      m,
-      "CodecAlgorithm",
-      {{"ANS", CodecAlgorithm::ANS},
-       {"BITCOMP", CodecAlgorithm::BITCOMP},
-       {"CASCADED", CodecAlgorithm::CASCADED},
-       {"GDEFLATE", CodecAlgorithm::GDEFLATE},
-       {"DEFLATE", CodecAlgorithm::DEFLATE},
-       {"LZ4", CodecAlgorithm::LZ4},
-       {"SNAPPY", CodecAlgorithm::SNAPPY},
-       {"ZSTD", CodecAlgorithm::ZSTD}});
+template <typename Enum, std::size_t N>
+void bind_domain(py::module_& m, const char* name,
+                 const std::pair<const char*, Enum> (&domain)[N]) {
+  auto e = py::enum_<Enum>(m, name);
+  for (const auto& entry : domain) e.value(entry.first, entry.second);
+  e.export_values();
+}
 
-  bind_basic_enum<DataType>(
-      m,
-      "DataType",
-      {{"CHAR", DataType::CHAR},
-       {"UCHAR", DataType::UCHAR},
-       {"SHORT", DataType::SHORT},
-       {"USHORT", DataType::USHORT},
-       {"INT", DataType::INT},
-       {"UINT", DataType::UINT},
-       {"LONGLONG", DataType::LONGLONG},
-       {"ULONGLONG", DataType::ULONGLONG},
-       {"FLOAT16", DataType::FLOAT16},
-       {"FLOAT8_E4M3", DataType::FLOAT8_E4M3}});
+void bind_enums(py::module_& m) {
+  bind_domain(m, "BitcompAlgorithm", nvcomp_codec::kBitcompAlgorithms);
+  bind_domain(m, "DeflateAlgorithm", nvcomp_codec::kDeflateAlgorithms);
+  bind_domain(m, "CompressionMode", top::kCompressionModes);
+  bind_domain(m, "CodecAlgorithm", nvcomp_codec::kCodecAlgorithms);
+
+  bind_domain(m, "DataType", nvcomp_codec::kDataTypes);
 
   bind_basic_enum<ChecksumPolicy>(
       m,
@@ -47,17 +34,9 @@ void bind_enums(py::module_& m) {
       {{"NVCOMP_NATIVE", BitstreamKind::NVCOMP_NATIVE},
        {"RAW", BitstreamKind::RAW}});
 
-  bind_basic_enum<ANSCompressionType>(
-      m,
-      "ANSCompressionType",
-      {{"AUTO", ANSCompressionType::AUTO},
-       {"RANS", ANSCompressionType::RANS}});
+  bind_domain(m, "ANSCompressionType", nvcomp_codec::kAnsSchemes);
 
-  bind_basic_enum<BatchedCodecBackend>(
-      m,
-      "BatchedCodecBackend",
-      {
-       {"LOW_LEVEL", BatchedCodecBackend::LOW_LEVEL}});
+  bind_domain(m, "BatchedCodecBackend", nvcomp_codec::kCodecBackends);
 
   bind_basic_enum<VerifyStatus>(
       m,
@@ -66,11 +45,7 @@ void bind_enums(py::module_& m) {
        {"PASSED", VerifyStatus::PASSED},
        {"FAILED", VerifyStatus::FAILED}});
 
-  bind_basic_enum<ExecutionMode>(
-      m,
-      "ExecutionMode",
-      {{"SEQUENTIAL", ExecutionMode::SEQUENTIAL},
-       {"MULTI_STREAM", ExecutionMode::MULTI_STREAM}});
+  bind_domain(m, "ExecutionMode", top::kExecutionModes);
 
   bind_basic_enum<PackageLoadTarget>(
       m,

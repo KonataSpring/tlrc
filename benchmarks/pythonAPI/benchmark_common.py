@@ -80,8 +80,6 @@ DECOMPRESS_BACKEND_CHOICES = [
     "hardware",
     "hw",
     "de",
-    "cpu",
-    "hybrid",
 ]
 
 EXECUTION_MODE_BY_NAME = {
@@ -183,12 +181,20 @@ def int_in_closed_range(value: str, minimum: int, maximum: int) -> int:
     return out
 
 
+def _enum_id(value: str, enum_type: Any) -> int:
+    out = int(value)
+    allowed = {int(member) for member in enum_type.__members__.values()}
+    if out not in allowed:
+        raise argparse.ArgumentTypeError(f"value must be one of {sorted(allowed)}")
+    return out
+
+
 def bitcomp_algorithm_int(value: str) -> int:
-    return int_in_closed_range(value, 0, 1)
+    return _enum_id(value, bftc.BitcompAlgorithm)
 
 
 def deflate_algorithm_int(value: str) -> int:
-    return int_in_closed_range(value, 0, 5)
+    return _enum_id(value, bftc.DeflateAlgorithm)
 
 
 def gdeflate_algorithm_int(value: str) -> int:
@@ -196,7 +202,11 @@ def gdeflate_algorithm_int(value: str) -> int:
 
 
 def cascaded_internal_chunk_bytes_int(value: str) -> int:
-    return int_in_closed_range(value, 512, 16384)
+    out = int(value)
+    fixed = bftc.CodecOptions().cascaded_internal_chunk_bytes
+    if out != fixed:
+        raise argparse.ArgumentTypeError(f"nvCOMP 5.3 fixes cascaded internal chunk bytes at {fixed}")
+    return out
 
 
 def provided_algorithm_specific_argument_map(args: argparse.Namespace) -> dict[str, list[str]]:
@@ -287,7 +297,7 @@ def file_stem_for_codec(codec: Any, scheduler: Any) -> str:
     if algorithm_name == "ANS":
         parts.append(f"ans-{layout.sanitize_token(enum_name(codec.ans_scheme).lower())}")
     elif algorithm_name == "BITCOMP":
-        parts.append(f"bitcomp-{codec.bitcomp_algorithm}")
+        parts.append(f"bitcomp-{int(codec.bitcomp_algorithm)}")
     elif algorithm_name == "CASCADED":
         parts.extend(
             [
@@ -298,9 +308,9 @@ def file_stem_for_codec(codec: Any, scheduler: Any) -> str:
             ]
         )
     elif algorithm_name == "GDEFLATE":
-        parts.append(f"gdeflate-{codec.gdeflate_algorithm}")
+        parts.append(f"gdeflate-{int(codec.gdeflate_algorithm)}")
     elif algorithm_name == "DEFLATE":
-        parts.append(f"deflate-{codec.deflate_algorithm}")
+        parts.append(f"deflate-{int(codec.deflate_algorithm)}")
 
     backend = str(codec.decompress_backend).strip().lower()
     if backend:
@@ -505,7 +515,8 @@ def codec_runtime_info_to_dict(info: Any) -> dict[str, Any]:
         "bitstream_mode": enum_name(info.bitstream_mode),
         "decompress_backend": str(info.decompress_backend),
         "used_batched_codec": bool(info.used_batched_codec),
-        "used_fallback": bool(info.used_fallback),
+        "nvcomp_version": int(info.nvcomp_version),
+        "nvcomp_cudart_version": int(info.nvcomp_cudart_version),
         "note": str(info.note),
     }
 
@@ -807,11 +818,11 @@ def codec_for_algorithm(
     if args.ans_scheme is not None:
         codec.ans_scheme = ANS_SCHEME_BY_NAME[args.ans_scheme]
     if args.bitcomp_algorithm is not None:
-        codec.bitcomp_algorithm = int(args.bitcomp_algorithm)
+        codec.bitcomp_algorithm = bftc.BitcompAlgorithm(args.bitcomp_algorithm)
     if args.deflate_algorithm is not None:
-        codec.deflate_algorithm = int(args.deflate_algorithm)
+        codec.deflate_algorithm = bftc.DeflateAlgorithm(args.deflate_algorithm)
     if args.gdeflate_algorithm is not None:
-        codec.gdeflate_algorithm = int(args.gdeflate_algorithm)
+        codec.gdeflate_algorithm = bftc.DeflateAlgorithm(args.gdeflate_algorithm)
     if args.cascaded_internal_chunk_bytes is not None:
         codec.cascaded_internal_chunk_bytes = int(args.cascaded_internal_chunk_bytes)
     if args.cascaded_rles is not None:

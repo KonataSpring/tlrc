@@ -48,6 +48,22 @@ enum class ANSCompressionType {
   RANS
 };
 
+enum class BitcompAlgorithm {
+  DEFAULT = 0,
+  SPARSE = 1
+};
+
+// Shared by nvCOMP Deflate and Gdeflate. Values are metadata v6 wire IDs.
+enum class DeflateAlgorithm {
+  ENTROPY_ONLY = 0,
+  LOW_COMPRESSION = 1,
+  MEDIUM_COMPRESSION = 2,
+  // nvCOMP 5.3 reserves ID 3 and currently executes its medium algorithm.
+  RESERVED_MEDIUM = 3,
+  HIGH_COMPRESSION = 4,
+  MAX_COMPRESSION = 5
+};
+
 enum class BatchedCodecBackend {
   // Value 0 is retired; keep persisted LOW_LEVEL descriptors stable.
   LOW_LEVEL = 1
@@ -65,21 +81,24 @@ struct CodecOptions {
 
   std::size_t chunk_size = 64 * 1024;
 
+  // nvCOMP 5.3 fixes its internal Cascaded chunk at 4096. Other values are
+  // rejected for CASCADED; retain the field and its metadata v6 representation.
   int cascaded_internal_chunk_bytes = 4096;
   int cascaded_rles = 4;
   int cascaded_deltas = 2;
   int cascaded_use_bp = 1;
 
-  int bitcomp_algorithm = 0;
-  int deflate_algorithm = 1;
-  int gdeflate_algorithm = 1;
+  BitcompAlgorithm bitcomp_algorithm = BitcompAlgorithm::DEFAULT;
+  DeflateAlgorithm deflate_algorithm = DeflateAlgorithm::LOW_COMPRESSION;
+  DeflateAlgorithm gdeflate_algorithm = DeflateAlgorithm::LOW_COMPRESSION;
 
   ANSCompressionType ans_scheme = ANSCompressionType::RANS;
 
   ChecksumPolicy checksum_mode = ChecksumPolicy::NO_CHECKSUM;
   BitstreamKind bitstream_mode = BitstreamKind::NVCOMP_NATIVE;
 
-  // "default" / "cuda" / "hardware" / "cpu" / "hybrid"
+  // Parsed by the codec-owned whitelist. Preserve original spelling in metadata.
+  // "default" / "cuda" / "hardware" (plus documented aliases).
   std::string decompress_backend = "cuda";
 
   int sort_before_hw_decompress = 0;

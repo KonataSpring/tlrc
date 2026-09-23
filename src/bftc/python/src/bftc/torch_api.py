@@ -4,42 +4,13 @@ from collections.abc import Sequence
 from typing import Any
 
 from . import _C
+from ._options import (
+    enum_value,
+    normalize_output_location,
+    normalize_package_load_target,
+    normalize_package_load_staging_memory,
+)
 from .types import CompressionResult, DecompressionResult, TensorEntry
-
-
-def _normalize_output_location(output_location: str) -> str:
-    value = output_location.strip().lower()
-    if value in {"cpu", "host"}:
-        return "cpu"
-    if value in {"cuda", "device", "gpu"}:
-        return "cuda"
-    raise ValueError("output_location must be one of: cpu/host/cuda/device/gpu")
-
-
-def _normalize_package_load_target(target: str | Any) -> Any:
-    if isinstance(target, _C.PackageLoadTarget):
-        return target
-    value = str(target).strip().lower()
-    if value in {"device_staged", "device", "cuda", "gpu"}:
-        return _C.PackageLoadTarget.DEVICE_STAGED
-    if value in {"host_mmap", "mmap", "host", "cpu"}:
-        return _C.PackageLoadTarget.HOST_MMAP
-    raise ValueError(
-        "target must be one of: device_staged/device/cuda/gpu/host_mmap/mmap/host/cpu"
-    )
-
-
-def _normalize_package_load_staging_memory(staging_memory: str | Any) -> Any:
-    if isinstance(staging_memory, _C.PackageLoadStagingMemory):
-        return staging_memory
-    value = str(staging_memory).strip().lower()
-    if value in {"pinned", "pin", "cuda_host", "cuda-host", "page_locked", "page-locked"}:
-        return _C.PackageLoadStagingMemory.PINNED
-    if value in {"pageable", "malloc", "host", "cpu"}:
-        return _C.PackageLoadStagingMemory.PAGEABLE
-    raise ValueError(
-        "staging_memory must be one of: pinned/pageable"
-    )
 
 
 def _ensure_codec_options(codec: Any | None) -> Any:
@@ -146,10 +117,10 @@ def load_compression_package_from_file(
     return_result: bool = False,
 ) -> Any:
     opts = _C.PackageLoadOptions()
-    opts.target = _normalize_package_load_target(target)
+    opts.target = normalize_package_load_target(target)
     opts.gpu = int(gpu)
     opts.staging_chunk_bytes = int(staging_chunk_bytes)
-    opts.staging_memory = _normalize_package_load_staging_memory(staging_memory)
+    opts.staging_memory = normalize_package_load_staging_memory(staging_memory)
     opts.use_default_stream = int(bool(use_default_stream))
     opts.collect_io_metrics = int(bool(collect_io_metrics))
 
@@ -192,16 +163,13 @@ def tensors_split_compress(
     if not isinstance(compression_mode, _C.CompressionMode):
         if not isinstance(compression_mode, str):
             raise TypeError("compression_mode must be a string or bftc.CompressionMode")
-        name = str(compression_mode).strip().upper()
-        if name not in {"NONE", "EXP", "SM", "BOTH", "DIRECT"}:
-            raise ValueError("compression_mode must be none/exp/sm/both/direct")
-        compression_mode = getattr(_C.CompressionMode, name)
+    compression_mode = enum_value(_C.CompressionMode, compression_mode, field="compression_mode")
     package, report = _C._tensors_split_compress(
         entries,
         _ensure_layer_names(layer_names),
         _ensure_codec_options(codec),
         _ensure_scheduler_options(scheduler),
-        _normalize_output_location(output_location),
+        normalize_output_location(output_location),
         bool(generate_report),
         compression_mode,
     )

@@ -20,6 +20,8 @@ def test_factory_only_in_new_module():
 
 @pytest.mark.parametrize("kwargs", [
     {"compression_mode": "none"}, {"unknown": 1}, {"chunk_size": 0},
+    {"batched_codec_backend": "high_level"}, {"execution_mode": "single_stream"},
+    {"max_concurrent_streams": 4},
     {"batch_memory_fraction": 0}, {"workspace_reuse": 2}, {"gpu": -1},
     {"input_staging_window_bytes": 0}, {"input_staging_window_bytes": 32 * 1024**2},
     {"input_staging_window_bytes": "67108864"},

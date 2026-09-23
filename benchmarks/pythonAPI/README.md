@@ -69,8 +69,8 @@ Selecting weight + all three KV groups deduplicates to **68 cases** (8 weight,
 60 KV). Cases are not iterations: each performance case has one discarded warmup
 and five measured iterations; each KV case also has three distinct LongBench-v2
 samples. Mainline settings are EXP, ANS 64 KiB, LOW_LEVEL + MULTI_STREAM,
-workspace_reuse=1, verify=1, generate_report=0. No algorithm/execution-mode
-Cartesian sweep is added to the system experiments.
+workspace_reuse=1, verify=1, generate_report=0. System experiments hold codec
+algorithm and execution mode fixed; the ablation group varies codec parameters.
 
 Recommended manual order: dtype -> weight -> KV with a small snapshot export ->
 ablation on one weight slice and one KV snapshot -> E2E. The complete step-by-step
@@ -115,8 +115,8 @@ bash benchmarks/pythonAPI/run_weight_matrix.sh \
 
 The matrix config is [../configs/matrix_config.json](../configs/matrix_config.json).
 [../common/run_matrix.py](../common/run_matrix.py) is standard-library-only: dry-run does not import GPU packages,
-load models, or create result folders. Shell scripts only delegate to it;
-old MODELS/ALGORITHMS/EXECUTION_MODES environment-variable sweeps are removed.
+load models, or create result folders. Shell scripts delegate to this scheduler;
+CLI arguments select groups, models and the shared matrix configuration.
 
 ## Dtype Support
 
@@ -155,7 +155,7 @@ benchmark_ablation.py. Both require an explicit output directory.
 
 Ablation keeps native snapshot dtype and reads deterministic leading rows before
 GPU timing. It runs NONE/DIRECT/EXP/SM/BOTH at ANS 64 KiB, eight codecs for EXP
-at 64 KiB, and EXP/ANS at 16/32/64 KiB. Overlapping configurations are removed:
+at 64 KiB, and EXP/ANS at 16/32/64 KiB. Configurations are deduplicated:
 14 unique configurations, one warmup and five measurements. Inputs are reused;
 no persistent compressed packages are written.
 
@@ -280,9 +280,10 @@ the copy. Do not interpret its near-zero store time as a codec throughput.
 BFTC store time sums the compression API and optional file-publication wall time,
 excluding harness GC and result bookkeeping. File write wall time is always
 measured externally; disabled internal I/O timers remain null, not zero-cost I/O.
-Standalone result schemas are now weight v3 and KV v6 (independent of the core
-package version). Old raw store timings omit D2H and are not directly comparable
-to the new boundary. Canonical package bytes now include metadata and padding.
+Standalone result schemas are weight v3 and KV v6, independently versioned from
+the core package format. Raw CPU/SSD store timing includes D2H; canonical package
+byte counts include metadata and padding. Compare results only when their timing
+boundaries and byte definitions match.
 
 Physical tiers are gpu/cpu/ssd; compatibility fields map raw GPU to L0,
 compressed GPU to L1, local CPU to L2 and SSD to L4. No remote L3 is simulated.
@@ -309,8 +310,9 @@ It includes native allocations but is device-wide, may miss short peaks, and is
 not a per-flow ownership measurement. Iteration timestamps locate each case's
 window within that shared trace; startup is recorded separately in the timeline.
 Identical manifests may resume completed cases; changed settings need a new run.
-Resume also checks benchmark source identity and input file names/sizes/mtimes;
-it does not hash large model/dataset payloads. Generated Arrow shuffle caches are excluded.
+Resume checks configuration, cases, interpreter, snapshot settings and input
+file names/sizes/mtimes. It does not hash benchmark source or large input payloads.
+Generated Arrow shuffle caches are excluded.
 A process/native/GPU crash stops execution rather than silently continuing.
 
 Measured case order is shuffled reproducibly per iteration. GPU idle/temperature
@@ -321,8 +323,8 @@ I/O collection follows generate_report in higher-level measurement wrappers.
 
 Standalone weight/KV entrypoints retain their BM_results/pythonAPI defaults;
 pass --results-dir/--run-id for an isolated diagnostic. Matrix case identities
-and configs distinguish compression modes even though legacy raw/BFTC row labels
-are retained.
+and configs record compression modes explicitly; row labels identify the
+raw/BFTC representation family.
 
 - benchmark_suite.py: shares model/snapshots and calls existing weight/KV flows.
 - benchmark_weight.py / benchmark_kvcache.py: individual measured workflows.
@@ -336,9 +338,9 @@ are retained.
   real attention KV and is not part of either lightweight group. It reuses the
   model/cache adapter but excludes recurrent/conv state from attention entropy.
 
-Static validation is not CUDA acceptance. These new models must be validated
-on the server before publishing measurements; no new performance or accuracy
-claim follows merely from matrix expansion or syntax checks.
+Model/connector support requires server-side validation before publishing
+measurements. Matrix configuration and syntax checks alone do not establish
+CUDA correctness, throughput or model accuracy.
 
 ## Local checkpoint planner ablation
 

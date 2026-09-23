@@ -613,22 +613,25 @@ regenerate a completed run's summary without rerunning measurements:
 "$PYTHON_BIN" benchmarks/common/summarize_results.py "BM_results/${RUN}_weight"
 ```
 
-File moves change the benchmark source identity used by resume. Finish an old
-run with its original checkout, or choose a new run-id after this layout update;
-do not mix old and new manifests.
+Resume requires the same configuration, case list, interpreter, input-file
+inventory and snapshot settings recorded in the run manifest.
 
 Entropy characterization is a separate diagnostic, not a sixth main category.
 See [Python API experiments](pythonAPI/README.md) and
 [E2E experiments](LMCache_e2e/README.md) for detailed measurement boundaries.
 
-## Manifest contract upgrade
+## Manifest contracts
 
-New matrix runs write `schema_version=1` without a benchmark source-code
-digest. Resume and summarization reject older manifests and manifests carrying
-the removed digest. Start a new run directory; existing results are not rewritten.
-Resume still compares configuration, cases, interpreter, input size/mtime
-inventory and snapshot settings. Case IDs and request/body SHA records are unchanged.
-Source-selection manifests use schema v3 and no tokenizer/template fingerprint.
+Matrix manifests use `schema_version=1`. Resume and summarization validate the
+schema; `benchmark_source_digest` is not an accepted field. Resume compares
+configuration, cases, interpreter, input-file size/mtime inventory and snapshot
+settings. Source code is not content-hashed. Configuration changes require a
+separate run directory. Case IDs and request/body SHA records identify measured
+cases and inputs.
+
+Source-selection manifests use schema v3. Each model has an independently
+prepared selection with tokenizer class/version, source IDs and token lengths;
+tokenizer and chat-template contents are not hashed.
 
 ## Logical bytes and scalar checkpoints
 

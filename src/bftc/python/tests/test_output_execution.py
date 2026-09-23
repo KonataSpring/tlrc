@@ -3,7 +3,7 @@ import pytest
 import torch
 
 import bftc
-from test_utils import assert_selected_equal, make_scheduler
+from test_utils import assert_selected_equal, make_scheduler, make_tail_bit_tensors
 
 pytestmark = pytest.mark.cuda
 
@@ -65,3 +65,36 @@ def test_host_restore_preserves_unwritten_storage(mode, layout):
     package = bftc.tensors_split_compress({"x": source}, compression_mode=mode).package
     bftc.tensors_decompress_merge(package, outputs={"x": target}, generate_report=False)
     assert torch.equal(target_backing.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_payload_padding_is_zero_after_gather():
+    source = make_tail_bit_tensors()
+    scheduler = make_scheduler(execution=bftc.ExecutionMode.MULTI_STREAM)
+    codec = bftc.CodecOptions()
+    codec.algorithm = bftc.CodecAlgorithm.SNAPPY
+    codec.chunk_size = 32  # Exercise internal subchunk padding as well as section gaps.
+    package = bftc.tensors_split_compress(
+        source, codec=codec, compression_mode="both", scheduler=scheduler).package
+    internal_padding_bytes = 0
+    for field in ("exp", "sm"):
+        payload = getattr(package, f"{field}_payload").cpu()
+        end = 0
+        for desc in package.meta.tensors:
+            begin = getattr(desc, f"{field}_payload_offset")
+            size = getattr(desc, f"{field}_stored_bytes")
+            if not size:
+                continue
+            assert torch.count_nonzero(payload[end:begin]).item() == 0
+            end = begin + size
+            chunks = list(getattr(desc, f"{field}_low_level_subchunk_compressed_sizes"))
+            assert chunks
+            cursor = (4 + 4 * len(chunks) + 7) // 8 * 8
+            assert torch.count_nonzero(payload[begin:begin + cursor]).item() == 0
+            for chunk in chunks:
+                aligned = (cursor + 7) // 8 * 8
+                assert torch.count_nonzero(payload[begin + cursor:begin + aligned]).item() == 0
+                internal_padding_bytes += aligned - cursor
+                cursor = aligned + chunk
+            assert cursor == size
+    assert internal_padding_bytes > 0  # Ensure the padding checks actually execute.
+    assert_selected_equal(source, bftc.tensors_decompress_merge(package, scheduler=scheduler).entries)

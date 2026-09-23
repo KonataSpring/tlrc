@@ -2,6 +2,7 @@
 
 #include "bftc/bftc.h"
 #include "common/common_internal.h"
+#include "top/option_domains.h"
 
 namespace bftc::top::planner {
 
@@ -42,15 +43,7 @@ inline bool compresses_part(CompressionMode mode, PackagePayloadKind part) {
 }
 
 inline void validate_compression_mode(CompressionMode mode) {
-  switch (mode) {
-    case CompressionMode::NONE:
-    case CompressionMode::EXP:
-    case CompressionMode::SM:
-    case CompressionMode::BOTH:
-    case CompressionMode::DIRECT:
-      return;
-  }
-  common::throw_invalid("invalid compression_mode");
+  common::require_enum(kCompressionModes, mode, "compression_mode");
 }
 
 // nvCOMP 5.3 ans.h: FLOAT16 covers all 16-bit floating formats; E4M3

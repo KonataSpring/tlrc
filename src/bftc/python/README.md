@@ -4,22 +4,22 @@ This package provides PyTorch bindings for the C++ `bftc` core library. It keeps
 
 The distribution is `bitfaith-tensor-compress` (version 0.2.0); import it as
 `bftc`. The extension is installed as `bftc._C` and requires nvCOMP 5.3.0
-(`5.3.0.16`). Existing environments must remove the previous distribution and
-rebuild against the new source; no legacy import alias is installed.
+(`5.3.0.16`). Build the extension against the Torch installation in the
+Python environment where it will run.
 
 The Python package is built from the [`python/`](./) subdirectory only. The
 BFTC core directory is not a Python packaging entry point.
 
 Supported tensor dtypes are `torch.float32`, `torch.float16`, `torch.bfloat16`,
-`torch.float8_e5m2`, and `torch.float8_e4m3fn`. The corresponding new precision
+`torch.float8_e5m2`, and `torch.float8_e4m3fn`. The corresponding FP8 precision
 enum members are `TensorPrecision.FP8_E5M2` and `TensorPrecision.FP8_E4M3FN`.
 FP16 automatically packs eight elements into 5 EXP + 11 SM bytes; E5M2 packs
 eight into 5 + 3 bytes, and E4M3FN packs two into 1 + 1 bytes. Partial clusters
 occupy only the bytes needed for their valid bits. The split modes use this
-representation on either codec backend. BF16 and FP32 field layouts are unchanged.
+representation with the LOW_LEVEL codec backend. BF16 stores 1 EXP + 1 SM byte
+per element; FP32 stores 1 EXP + 3 SM bytes per element.
 
-This is a breaking package-format upgrade to metadata version 6. Rebuild the
-extension and regenerate old packages/blobs; the reader rejects older metadata.
+Packages use metadata version 6; readers validate that version before restoration.
 The API preserves the input bit patterns and dtype, without converting FP8 to
 another precision. FP8 quantization scales remain the caller's responsibility.
 
@@ -62,7 +62,7 @@ native headers. An adapter must not add another container parser or encoding.
 The LMCache adapter is a package with separate `options`, `package`, `io`,
 `reports` and `codec` modules. Its factory is
 `bftc.integrations.lmcache.codec.create_bftc_blob_codec`; parts are defined in
-`bftc.integrations.lmcache.package`. Old package-root exports are removed.
+`bftc.integrations.lmcache.package`. Import factories and types from these owning modules.
 Tensor/package helpers do not import LMCache objects; `MemoryObj` is unwrapped
 at the codec boundary.
 
@@ -278,21 +278,61 @@ Options:
 | --- | --- | --- | --- |
 | `algorithm` | `ANS`, `BITCOMP`, `CASCADED`, `GDEFLATE`, `DEFLATE`, `LZ4`, `SNAPPY`, `ZSTD` | `ANS` | Selects the nvCOMP codec family used for the `EXP` stream. |
 | `data_type` | `CHAR`, `UCHAR`, `SHORT`, `USHORT`, `INT`, `UINT`, `LONGLONG`, `ULONGLONG`, `FLOAT16` | `CHAR` | Selects the low-level codec data type for the compressed `EXP` stream. |
-| `chunk_size` | Positive integer byte count (`> 0`) | `65536` | Internal chunk size passed to the nvCOMP manager. |
-| `cascaded_internal_chunk_bytes` | Integer byte count in `[512, 16384]` | `4096` | Cascaded internal chunk size; official nvCOMP docs recommend this range and `4096` as the default. |
+| `chunk_size` | Positive integer byte count (`> 0`) | `65536` | Uncompressed byte limit for each nvCOMP codec chunk. |
+| `cascaded_internal_chunk_bytes` | Fixed `4096` for CASCADED | `4096` | nvCOMP 5.3 ignores this vendor field; other values are rejected rather than advertised as tuning. |
 | `cascaded_rles` | Non-negative integer count (`>= 0`) | `4` | Number of RLE stages in the cascaded pipeline. |
 | `cascaded_deltas` | Non-negative integer count (`>= 0`) | `2` | Number of delta stages in the cascaded pipeline. |
 | `cascaded_use_bp` | `0`, `1` | `1` | Enables or disables final bitpacking in cascaded compression. |
-| `bitcomp_algorithm` | `0`, `1` | `0` | Bitcomp mode: `0` is the default algorithm, `1` is the sparse-data algorithm. |
-| `deflate_algorithm` | `0`, `1`, `2`, `3`, `4`, `5` | `1` | Deflate compression level from highest-throughput / entropy-only (`0`) to lowest-throughput / highest-compression (`5`). |
-| `gdeflate_algorithm` | `0`, `1`, `2`, `3`, `4`, `5` | `1` | GDeflate compression level from highest-throughput / entropy-only (`0`) to lowest-throughput / highest-compression (`5`). |
+| `bitcomp_algorithm` | `BitcompAlgorithm.DEFAULT`, `.SPARSE` | `DEFAULT` | Strongly typed mode; wire IDs are 0 and 1. |
+| `deflate_algorithm` | `DeflateAlgorithm` members | `LOW_COMPRESSION` | `ENTROPY_ONLY=0`, `LOW_COMPRESSION=1`, `MEDIUM_COMPRESSION=2`, `RESERVED_MEDIUM=3`, `HIGH_COMPRESSION=4`, `MAX_COMPRESSION=5`. |
+| `gdeflate_algorithm` | `DeflateAlgorithm` members | `LOW_COMPRESSION` | Same enum as Deflate; nvCOMP 5.3 maps reserved ID 3 to its medium algorithm. |
 | `ans_scheme` | `AUTO`, `RANS` | `RANS` | Selects the ANS scheme when `algorithm=ANS`. |
 | `checksum_mode` | `NO_CHECKSUM`, `COMPUTE_AND_VERIFY` | `NO_CHECKSUM` | Reserved codec contract; current LOW_LEVEL accepts only NO_CHECKSUM. |
-| `bitstream_mode` | `NVCOMP_NATIVE`, `RAW` | `NVCOMP_NATIVE` | Current LOW_LEVEL accepts only NVCOMP_NATIVE; payloads use explicit sidecars, not HLIF self-description. |
+| `bitstream_mode` | `NVCOMP_NATIVE`, `RAW` | `NVCOMP_NATIVE` | LOW_LEVEL accepts only NVCOMP_NATIVE; payloads use explicit subchunk sidecars. |
 | `decompress_backend` | `default`, `cuda`, `gpu`, `hardware`, `hw`, `de` | `"cuda"` | `cuda`/`gpu` explicitly select CUDA SM execution; `default` allows nvCOMP to choose; `hardware`/`hw`/`de` require a supported algorithm and decompression engine. |
 | `sort_before_hw_decompress` | `0`, `1` | `0` | Enables pre-sort optimization for hardware decompression paths where supported. |
 
+The three algorithm fields require enum values, not raw integer assignments in C++
+or Python. For example, Python uses `codec.bitcomp_algorithm =
+bftc.BitcompAlgorithm.SPARSE`; C++ uses `BitcompAlgorithm::SPARSE`.
+The benchmark CLI accepts numeric IDs and converts them at its boundary.
+Metadata v6 encodes the algorithm IDs as integer fields. Backend strings retain
+their configured spelling in metadata and cache fingerprints: parsing is shared by
+validation and vendor conversion; `cpu` and `hybrid` are rejected. A recognized
+hardware backend name does not guarantee support on the current GPU/algorithm.
+
+### nvCOMP 5.3 capability contracts
+
+The default codec chunk remains 65,536 bytes. Vendor compression-input and
+decompression-input/output limits are separate from that default and from BFTC's
+format limits. Deflate/GDeflate compression can accept up to 2 GiB chunks and Zstd
+up to 2 GiB minus one byte, subject to workspace and the metadata v6 uint32
+compressed-subchunk-size representation. Larger defaults are not selected
+implicitly. Admission uses the requested chunk size and available memory; the
+vendor maximum is not an allocation target.
+
+Input, output and scratch alignments are queried and checked independently.
+The persisted packed layout uses 8-byte alignment; incompatible codec
+requirements are rejected, not silently repacked. No extra data copies or stream
+waits are required by these host-side checks. The planner uses asynchronous
+scratch queries. Hardware-DE allocation is outside the current memory policy.
+
+When reports are enabled for an encoded mode, `codec_runtime_info.nvcomp_version`
+and `nvcomp_cudart_version` describe the loaded vendor library (queried once per
+process). The latter is the CUDA runtime version used to build nvCOMP, not the
+project's nvcc version. Both are zero for NONE, which does not query a codec.
+Errors include the stage, numeric nvCOMP status and the vendor's description.
+
+CASCADED requests and metadata with a non-4096 `cascaded_internal_chunk_bytes`
+are rejected. The metadata field records the configured value. ANS uses
+`max_sub_chunk_count=0` for vendor-selected internal partitioning; LZ4 bitshuffle
+is disabled.
+
 ### `SchedulerOptions`
+
+`SchedulerOptions.supported_input_staging_window_bytes` is a read-only tuple
+of the core-supported requested windows. Adapters should consume it rather than
+maintaining a second whitelist; the default remains 128 MiB.
 
 | Field | Values | Default | Purpose |
 | --- | --- | --- | --- |
@@ -301,7 +341,7 @@ Options:
 | `pinned_memory_fraction` | Floating-point value in `(0, 1]` | `0.90` | CPU available-memory fraction reserved for the two pinned staging windows; not a final CPU output size limit. |
 | `input_staging_window_bytes` | 64/128/256/512 MiB in bytes | `134217728` | Per CPU pinned window; manual selection, independent of GPU input-slot capacity. |
 | `batch_memory_fraction` | Floating-point value in `(0, 1]` | `0.90` | Fraction of current free GPU memory considered usable for automatic byte-aware batching. |
-| `batched_codec_backend` | `LOW_LEVEL` | `LOW_LEVEL` | Retained backend selection boundary. LOW_LEVEL uses nvCOMP C batched APIs with explicit subchunk sidecars; retired backend values are rejected. |
+| `batched_codec_backend` | `LOW_LEVEL` | `LOW_LEVEL` | LOW_LEVEL uses nvCOMP C batched APIs with explicit subchunk sidecars; it is the supported backend value. |
 | `workspace_reuse` | `0`, `1` | `0` | Reuses internal stream-ordered workspaces across batches. Final package payloads never enter the workspace pool. |
 | `pinned_host_outputs` | `0`, `1` | `0` | Uses pinned host memory for library-owned HOST compression package payloads where applicable. |
 | `use_default_stream` | `0`, `1` | `0` | Forces use of the CUDA default stream instead of a caller-provided external stream. |
@@ -315,19 +355,19 @@ per-batch timing, estimated memory breakdown (`estimated_split_phase_bytes`,
 `estimated_codec_phase_bytes`, `estimated_variable_bytes`,
 `estimated_total_bytes`, and `estimated_bound_source`), Actual scratch
 allocator observability (`actual_scratch_*`) for report-enabled batched
-nvCOMP manager work, compression global-peak estimates
+nvCOMP codec work, compression global-peak estimates
 (`estimated_retained_exp_output_bytes`, `estimated_final_exp_payload_bytes`,
 `estimated_final_sm_payload_bytes`, `estimated_package_assembly_peak_bytes`,
 `max_estimated_round_global_bytes`, `max_estimated_global_memory_bytes`, and
 `estimated_global_peak_exceeds_budget`), real EXP/SM/stored byte totals, task indices, public tensor
 indices, names, layer names, and compute-step planned-load
 summaries. Internal nvCOMP workspace estimates still participate in byte-aware
-batch planning, while public reports now prioritize Actual scratch
+batch planning, while public reports describe Actual scratch
 observability when reports are enabled.
 For decompression, `estimated_exp_stored_bytes` is the referenced compressed
-input size; it is reported for context but not counted as temporary variable
-memory because package payloads have already been staged or are long-lived
-inputs by the time the decompression planner runs.
+input size, not an unconditional scratch allocation. HOST input staging is
+budgeted for admitted batches; DEVICE input payloads are borrowed from the package.
+Staging and workspace capacities are accounted separately.
 Retry observability includes
 `oom_retry_count`, `oom_retry_split_count`, and `oom_retry_max_depth` for codec
 retries, plus `split_merge_oom_retry_count`,
@@ -458,19 +498,19 @@ Coverage includes:
 
 - default options and bytewise assertion checks (NaN payloads, signed zero,
   missing/duplicate outputs);
-- NONE/DIRECT/EXP/SM/BOTH across all three execution modes and the LOW_LEVEL backend,
+- NONE/DIRECT/EXP/SM/BOTH across SEQUENTIAL and MULTI_STREAM and the LOW_LEVEL backend,
   CPU/CUDA packages, mixed precision, and algorithm-specific DIRECT datatypes;
 - FP16/FP8 cluster tails, unaligned views and noncontiguous layouts, including
   independent CPU bit-packing references and exhaustive 8/16-bit encodings;
-- v6 metadata fields, EXP/SM sidecars, file/mmap round trips, old-version and
+- v6 metadata fields, EXP/SM sidecars, file/mmap round trips, unsupported-version and
   malformed-descriptor rejection before codec launch;
 - input/package/result destruction, external-stream ordering, workspace reuse
   on/off, allocator churn, and mapped-storage ownership;
 - canonical container size arithmetic, and rejection of prefix-only buffers by
   the full backing-storage inspection API.
 
-The dtype benchmark is not a substitute for these regression tests. Tests added
-in this upgrade were statically checked locally, not executed on CUDA hardware.
+The dtype benchmark is not a substitute for these regression tests.
+Use `--require-cuda` for GPU acceptance and report each run's environment and results separately.
 
 To keep the tree clean after ad hoc syntax checks, you can also remove generated `__pycache__` directories if needed:
 
@@ -561,7 +601,7 @@ The safe Python layer prioritizes correctness and clear ownership semantics:
 
 ## Fine-Grained Report Metrics
 
-When `generate_report=True`, `report.summary` now exposes both the codec-side
+When `generate_report=True`, `report.summary` exposes both the codec-side
 timings and the safe-path management overheads. In addition to the existing
 `split_ms`, `compress_ms`, `decompress_ms`, `merge_ms`, `read_ms`, `write_ms`,
 and `total_ms`, the report may include:
@@ -754,21 +794,17 @@ Scalar tensors retain `shape=[]`, an empty stride tuple, dtype, storage offset,
 and exact bits through all compression modes and package/file round-trips.
 They contain one element, not zero elements. A scalar does not become a
 one-element vector in metadata or returned tensors. Native layouts accept ranks
-0..8; old BFTC builds that reject rank 0 must be upgraded before reading packages
-containing scalars.
+0 through 8, including scalar descriptors in metadata version 6.
 
-## Backend retirement and memory admission
+## Codec buffer APIs and memory admission
 
-The nvCOMP HLIF implementation and its `HIGH_LEVEL` / `high_level` selection
-have been removed, not aliased. Persisted backend value 0 is rejected;
-`LOW_LEVEL=1` and existing LOW_LEVEL metadata v6 payloads retain their meaning.
-The algorithm/backend boundary remains available for future codec implementations.
-The C++ single-buffer compressor still returns `CodecResult`; the decompressor
-now takes `const CompressedBuffer&` (including subchunk sidecars), rather than a
-bare pointer plus compressed size. There is no self-describing HLIF bitstream
-reader or new container format.
+The supported nvCOMP backend is `LOW_LEVEL`, with persisted numeric ID 1.
+Backend and algorithm selection have separate contracts. The native single-buffer
+compressor returns `CodecResult`; decoding accepts `const CompressedBuffer&`,
+which supplies the device buffer, compressed byte count and subchunk sidecars.
+Tensor packages use the `BFTCPK01` container and metadata version 6.
 
-Compression planning now precedes owned CPU-input staging. CPU inputs are staged
+Compression planning precedes owned CPU-input staging. CPU inputs are staged
 only for admitted complete tensor groups, then retired after their last reader.
 GPU inputs remain borrowed. Admission uses current free memory and actual retained
 allocation capacities; BOTH views sharing an owning slab are charged once.
@@ -789,7 +825,7 @@ Metadata stays on CPU. DEVICE output assembles GPU payloads. HOST output copies
 encoded batch results directly into their final CPU layout, without a final encoded
 GPU gather/allocation. Raw split fields still use a GPU temporary until their D2H.
 All paths retain their sources through one terminal completion wait.
-No hidden CPU spill, re-encoding or input aliasing is introduced.
+Allocation failure is reported without CPU spill, re-encoding or input aliasing.
 
 `staging_peak_bytes`, `staging_bytes_at_assembly`, `retired_session_bytes`,
 `retained_output_capacity_bytes`, `assembly_required_additional_bytes` and
@@ -812,9 +848,9 @@ Only SEQUENTIAL and MULTI_STREAM are supported. SEQUENTIAL processes one complet
 tensor per batch. MULTI_STREAM (default) uses byte-budget batches and, for CPU
 inputs, one nonblocking transfer stream to prefetch at most the next batch while
 the current batch computes. GPU-resident inputs are borrowed on the compute
-stream, with no transfer stream or extra copy. SINGLE_STREAM (including enum
-value 1) and max_concurrent_streams were removed; old names/configs are rejected.
-There is no cost-to-worker assignment, worker pool or cross-worker round barrier.
+stream, with no transfer stream or extra copy. Execution mode IDs are
+SEQUENTIAL=0 and MULTI_STREAM=2. A single compute stream preserves the ordered
+tensor-group execution chain.
 
 Compression stages source tensors; restoration stages only selected stored fields.
 `input_staging_window_bytes` selects a fixed 64/128/256/512 MiB CPU pinned window
@@ -854,7 +890,7 @@ retained compressed results plus the final payload.
 
 Allocation retry splits only at complete tensor-group boundaries. NONE bypasses
 codec and prefetch resources and makes independent copies. Per-tensor output
-order, metadata v6, cluster packing and the synchronous public return are unchanged.
+order, metadata v6, cluster packing and synchronous completion are API contracts.
 Reports use stream index 0 for all compute batches; stream_count is 2 only when
 a CPU-input transfer stream exists. Existing round report fields describe serial
 compute steps, not simultaneous workers. prefetched_batch_count,
@@ -901,7 +937,7 @@ the allocation is actually retired (not merely made reusable). input_h2d_bytes a
 transferred padding from pageable_staging_copy_bytes (valid source bytes).
 The 90% CPU setting is a ceiling, not an eager allocation or a throughput promise.
 
-### Execution and output optimizations
+### Execution and output behavior
 
 - DIRECT budgets only actual alignment arenas; already-aligned inputs/outputs do
   not reserve an unused split arena. HOST restore output staging is charged per
@@ -909,15 +945,15 @@ The 90% CPU setting is a ceiling, not an eager allocation or a throughput promis
 - Pinned-window reuse waits for its own H2D only. Codec finalization is checked
   without blocking between transfers; the window pump never waits for codec readiness.
 - Final GPU gather divides large outputs into 64 KiB byte tiles, with guarded
-  16-byte/8-byte vector copies and scalar tails. No stored alignment or format changes.
+  16-byte/8-byte vector copies and scalar tails, following the stored alignment.
 - A single native codec slab may become the DEVICE package payload when its full
   layout matches and no external allocator is supplied. Its ownership leaves the
   workspace pool; it never aliases user input. PyTorch DEVICE allocation callbacks
   and other external allocators remain authoritative and bypass this fast path.
 - CPU restore copies only written ranges (or the raw span for DIRECT), preserving
   caller-owned prefixes, holes and excess capacity without a preservation H2D.
-- Per-operation indexed statistics and range estimates remove repeated task scans;
-  prepared-decompression fingerprints and LRU behavior are unchanged.
+- Per-operation indexed statistics and cached range estimates support repeated
+  admission queries. Prepared-decompression plans use a fingerprint-keyed LRU cache.
 - `adopted_payload_bytes`, `assembly_device_copy_bytes`, and
   `output_staging_peak_bytes` expose these paths. HOST assembly timing includes
   terminal D2H completion; phase timings can overlap and are not additive.

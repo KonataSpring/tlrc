@@ -25,7 +25,7 @@ deployment configuration:
 |   |   |-- src/
 |   |   |   |-- common/           # CUDA, memory, metrics, and workspace utilities
 |   |   |   |-- split_merge/      # tensor split/merge CUDA primitives
-|   |   |   |-- nvcomp_codec/     # high-level and low-level nvCOMP backends
+|   |   |   |-- nvcomp_codec/     # nvCOMP low-level codecs and batch facade
 |   |   |   `-- top/              # execution, planning, and package orchestration
 |   |   |-- python/               # pybind bindings, Python package, and tests
 |   |   `-- cmake/                # CMake package configuration
@@ -91,6 +91,19 @@ The Python distribution name is `bitfaith-tensor-compress`; its import name is
 
 For detailed core build and API notes, see
 `src/bftc/README.md`.
+
+## LMCache Integration
+
+The BFTC adapter in `src/bftc/python/src/bftc/integrations/lmcache/` translates
+tensor groups, options, package views and measurements through public BFTC APIs.
+The host integration in `src/LMCache-v0.5.5/lmcache/v1/` provides compressed
+CPU L1 and filesystem L2 storage, exact-size prefetch, and GPU staging for restore.
+LMCache owns cache keys, admission, allocation, publication and rollback; BFTC
+owns the lossless tensor representation and canonical container.
+
+The [LMCache integration guide](src/LMCache-v0.5.5/README.md) maps the adapter
+and host code locations to their configuration, transfer, storage and lifecycle
+capabilities. BFTC mode is optional; disabled mode uses LMCache's raw-object path.
 
 ## Docker Deployment
 

@@ -5,6 +5,8 @@
 #include "top/planner/decompress_plan.h"
 #include "top/planner/representation.h"
 #include "nvcomp_codec/common/codec_validation.h"
+#include "nvcomp_codec/common/option_domains.h"
+#include "top/option_domains.h"
 #include "common/memory.h"
 #include <algorithm>
 #include <unordered_map>
@@ -107,9 +109,9 @@ void validate_scheduler_options(const SchedulerOptions& opts) {
   if (opts.enable_input_prefetch != 0 && opts.enable_input_prefetch != 1)
     common::throw_invalid("scheduler_opts.enable_input_prefetch must be 0 or 1");
   const auto window = opts.input_staging_window_bytes;
-  constexpr std::size_t mib = 1024ull * 1024ull;
-  if (window != 64 * mib && window != 128 * mib && window != 256 * mib && window != 512 * mib)
-    common::throw_invalid("scheduler_opts.input_staging_window_bytes must be 64, 128, 256 or 512 MiB");
+  if (std::find(kInputStagingWindowBytes.begin(), kInputStagingWindowBytes.end(), window) ==
+      kInputStagingWindowBytes.end())
+    common::throw_invalid("scheduler_opts.input_staging_window_bytes is not a supported window size");
   if (!(opts.pinned_memory_fraction > 0.0 && opts.pinned_memory_fraction <= 1.0))
     common::throw_invalid("scheduler_opts.pinned_memory_fraction must be in (0, 1]");
   if (opts.workspace_reuse != 0 && opts.workspace_reuse != 1) {
@@ -124,19 +126,8 @@ void validate_scheduler_options(const SchedulerOptions& opts) {
   if (!(opts.batch_memory_fraction > 0.0 && opts.batch_memory_fraction <= 1.0)) {
     common::throw_invalid("scheduler_opts.batch_memory_fraction must be in (0, 1]");
   }
-  switch (opts.execution_mode) {
-    case ExecutionMode::SEQUENTIAL:
-    case ExecutionMode::MULTI_STREAM:
-      break;
-    default:
-      common::throw_invalid("scheduler_opts.execution_mode must be SEQUENTIAL or MULTI_STREAM; retired values are rejected");
-  }
-  switch (opts.batched_codec_backend) {
-    case BatchedCodecBackend::LOW_LEVEL:
-      break;
-    default:
-      common::throw_invalid("scheduler_opts.batched_codec_backend must be LOW_LEVEL");
-  }
+  common::require_enum(kExecutionModes, opts.execution_mode, "scheduler_opts.execution_mode");
+  nvcomp_codec::validate_codec_backend(opts.batched_codec_backend);
 }
 
 void validate_compress_tensor_views_request(const CompressTensorViewsRequest& req) {
@@ -162,8 +153,7 @@ void validate_compress_tensor_views_request(const CompressTensorViewsRequest& re
     }
     if (req.compression_mode == CompressionMode::DIRECT) {
       const auto type = top::planner::direct_codec_data_type(req.codec_opts.algorithm, tensor.precision);
-      const std::size_t width = type == DataType::UINT ? 4 :
-          (type == DataType::USHORT || type == DataType::FLOAT16) ? 2 : 1;
+      const auto width = nvcomp_codec::codec_element_bytes(type);
       if (req.codec_opts.chunk_size % width || tensor.storage_byte_size % width) {
         common::throw_invalid("DIRECT chunk size and storage size must be multiples of codec element width");
       }

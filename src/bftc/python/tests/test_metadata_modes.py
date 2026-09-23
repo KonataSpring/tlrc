@@ -6,10 +6,11 @@ import pytest
 import torch
 
 import bftc
+from test_scalar_tensors import none_scalar_meta
 from test_utils import (COMPRESSION_MODES, assert_selected_equal, make_bit_tensor,
                         make_codec, make_mixed_bit_tensors, make_scheduler)
 
-pytestmark = [pytest.mark.cuda, pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")]
+CUDA_ONLY = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
 def clone_meta(meta):
@@ -35,6 +36,8 @@ def assert_meta_equal(left, right):
             assert getattr(original.layout, field) == getattr(copied.layout, field), field
 
 
+@pytest.mark.cuda
+@CUDA_ONLY
 @pytest.mark.parametrize("mode", COMPRESSION_MODES)
 @pytest.mark.parametrize("location", ["cpu", "cuda"])
 @pytest.mark.parametrize("target", ["host_mmap", "device_staged"])
@@ -75,6 +78,8 @@ def both_package():
         codec=make_codec(bftc.CodecAlgorithm.ANS), compression_mode="both").package
 
 
+@pytest.mark.cuda
+@CUDA_ONLY
 @pytest.mark.parametrize("offset,value,message", [
     (8, 5, "version"),   # Binary schema version.
     (16, 5, "version"),  # Package metadata version.
@@ -87,6 +92,8 @@ def test_binary_metadata_rejects_old_versions_and_invalid_mode(both_package, off
         bftc.deserialize_compression_package_meta_binary(binary)
 
 
+@pytest.mark.cuda
+@CUDA_ONLY
 @pytest.mark.parametrize("corruption", ["sm_sidecar", "exp_sidecar", "storage_kind", "codec_type", "fallback", "sm_range"])
 def test_invalid_descriptor_is_rejected_before_codec_launch(both_package, corruption):
     meta = clone_meta(both_package.meta)
@@ -115,8 +122,54 @@ def test_invalid_descriptor_is_rejected_before_codec_launch(both_package, corrup
         bftc.tensors_decompress_merge(invalid)
 
 
+@pytest.mark.cuda
+@CUDA_ONLY
 def test_binary_metadata_rejects_truncation_and_trailing_bytes(both_package):
     binary = bftc.serialize_compression_package_meta_binary(both_package.meta)
     for damaged in (binary[:0], binary[:7], binary[:-1], binary + b"\x00"):
         with pytest.raises(ValueError):
             bftc.deserialize_compression_package_meta_binary(damaged)
+
+
+@pytest.mark.parametrize("backend", ["", "default", "cuda", "GPU", "hardware", "hw", "de"])
+def test_metadata_v6_preserves_option_wire_values_and_spelling(backend):
+    meta = bftc.CompressionPackageMeta()  # Empty EXP metadata needs no CUDA context.
+    opts = meta.codec_opts
+    opts.bitcomp_algorithm = bftc.BitcompAlgorithm.SPARSE
+    opts.deflate_algorithm = bftc.DeflateAlgorithm.RESERVED_MEDIUM
+    opts.gdeflate_algorithm = bftc.DeflateAlgorithm.MAX_COMPRESSION
+    opts.decompress_backend = backend
+    meta.codec_opts = opts
+    binary = bftc.serialize_compression_package_meta_binary(meta)
+    # v6 IDs remain at offsets 112/120/128, as three unsigned 64-bit fields.
+    assert struct.unpack_from("<QQQ", binary, 112) == (1, 3, 5)
+    restored = bftc.deserialize_compression_package_meta_binary(binary)
+    assert restored.version == 6
+    assert restored.codec_opts.decompress_backend == backend
+    assert bftc.serialize_compression_package_meta_binary(restored) == binary
+
+
+def test_invalid_wire_algorithm_id_rejected():
+    binary = bytearray(bftc.serialize_compression_package_meta_binary(bftc.CompressionPackageMeta()))
+    struct.pack_into("<Q", binary, 112, 2)
+    with pytest.raises((ValueError, RuntimeError), match="bitcomp_algorithm"):
+        bftc.deserialize_compression_package_meta_binary(bytes(binary))
+
+
+def test_reserved_backend_metadata_is_rejected():
+    meta = none_scalar_meta()
+    descs = list(meta.tensors)
+    descs[0].exp_codec_backend = bftc.BatchedCodecBackend(0)
+    meta.tensors = descs
+    with pytest.raises((ValueError, RuntimeError), match="backend"):
+        bftc.serialize_compression_package_meta_binary(meta)
+
+
+def test_reserved_backend_binary_reader_rejects_value_zero():
+    binary = bytearray(bftc.serialize_compression_package_meta_binary(none_scalar_meta()))
+    # Metadata v6: 168-byte fixed prefix, EXP backend at descriptor offset 196.
+    offset = 168 + 196
+    assert struct.unpack_from("<I", binary, offset)[0] == 1
+    struct.pack_into("<I", binary, offset, 0)
+    with pytest.raises((ValueError, RuntimeError), match="backend"):
+        bftc.deserialize_compression_package_meta_binary(bytes(binary))

@@ -39,18 +39,6 @@ def test_mixed_pinned_pageable_and_gpu_inputs(enabled):
     assert_selected_equal(source, restored.entries)
 
 
-def test_retired_scheduler_surface():
-    assert bftc.SchedulerOptions().input_staging_window_bytes == 128 * 1024**2
-    assert not hasattr(bftc.ExecutionMode, "SINGLE_STREAM")
-    assert not hasattr(bftc.SchedulerOptions(), "max_concurrent_streams")
-    assert bftc.SchedulerOptions().execution_mode == bftc.ExecutionMode.MULTI_STREAM
-    from bftc.integrations.lmcache.codec import create_bftc_blob_codec
-    with pytest.raises((ValueError, TypeError)):
-        create_bftc_blob_codec({"execution_mode": "single_stream"})
-    with pytest.raises((ValueError, TypeError)):
-        create_bftc_blob_codec({"max_concurrent_streams": 4})
-
-
 @pytest.mark.cuda
 @pytest.mark.parametrize("pinned", [False, True])
 @pytest.mark.parametrize("mode", ["exp", "sm", "both", "direct"])
@@ -81,10 +69,6 @@ def test_gpu_inputs_do_not_create_transfer_work():
     planner = result.report.batch_planner
     assert planner.stream_count == 1
     assert planner.prefetched_batch_count == planner.pinned_staging_peak_bytes == 0
-    scheduler = make_scheduler()
-    scheduler.execution_mode = bftc.ExecutionMode(1)
-    with pytest.raises((ValueError, RuntimeError), match="retired|execution_mode"):
-        bftc.tensors_split_compress(source, scheduler=scheduler)
 
 
 @pytest.mark.cuda

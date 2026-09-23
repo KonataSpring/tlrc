@@ -20,6 +20,16 @@ void check_cuda(cudaError_t err, const char* msg) {
   }
 }
 
+std::string nvcomp_status_message(nvcompStatus_t status) {
+  const char* text = nvcompGetStatusString(status);
+  return "nvCOMP status " + std::to_string(static_cast<int>(status)) + ": " +
+         (text ? text : "unknown status");
+}
+
+void check_nvcomp(nvcompStatus_t status, const char* stage) {
+  if (status != nvcompSuccess) throw_runtime(std::string(stage) + ": " + nvcomp_status_message(status));
+}
+
 bool is_probable_cuda_oom_exception(const std::exception& e) {
   const cudaError_t last_err = cudaPeekAtLastError();
   if (last_err == cudaErrorMemoryAllocation) {

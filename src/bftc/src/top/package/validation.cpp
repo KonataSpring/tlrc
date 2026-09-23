@@ -2,6 +2,7 @@
 #include "top/tensor_layout.h"
 #include "top/planner/representation.h"
 #include "nvcomp_codec/common/codec_validation.h"
+#include "nvcomp_codec/common/option_domains.h"
 #include <algorithm>
 #include <unordered_set>
 namespace bftc::top::package {
@@ -121,9 +122,7 @@ void validate_compression_package_meta(const CompressionPackageMeta& meta) {
     }
     const auto validate_part = [&](StoredPartKind kind, BatchedCodecBackend backend,
         std::size_t logical, std::size_t stored, const std::vector<std::uint32_t>& sizes) {
-      if (backend != BatchedCodecBackend::LOW_LEVEL) {
-        common::throw_invalid("invalid part codec backend");
-      }
+      nvcomp_codec::validate_codec_backend(backend);
       if (kind == StoredPartKind::RAW) {
         if (stored != logical || !sizes.empty()) common::throw_invalid("invalid RAW part size/sidecar");
         return;
@@ -145,8 +144,7 @@ void validate_compression_package_meta(const CompressionPackageMeta& meta) {
         t.sm_stored_bytes, t.sm_low_level_subchunk_compressed_sizes);
     if (meta.compression_mode == CompressionMode::DIRECT) {
       const auto type = t.exp_codec_data_type;
-      const std::size_t width = type == DataType::UINT ? 4 :
-          (type == DataType::USHORT || type == DataType::FLOAT16) ? 2 : 1;
+      const auto width = nvcomp_codec::codec_element_bytes(type);
       if (t.exp_logical_bytes % width || meta.codec_opts.chunk_size % width) {
         common::throw_invalid("DIRECT payload/chunk size is not codec-element aligned");
       }

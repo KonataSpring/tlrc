@@ -129,7 +129,8 @@ std::vector<BatchPlan> bisect_batch(const ExecutionPlan& plan, const BatchPlan& 
           slice_batch(plan, batch, middle, batch.groups.size())};
 }
 
-void schedule_execution_rounds(ExecutionPlan& plan, bool compress) {
+void schedule_execution_rounds(ExecutionPlan& plan, BatchMemoryOperation operation) {
+  const bool compress = is_compression_operation(operation);
   plan.rounds.clear();
   plan.execution_peak_bytes = 0;
   plan.lookahead_reserve_bytes = 0;
@@ -179,12 +180,13 @@ void schedule_execution_rounds(ExecutionPlan& plan, bool compress) {
 
 ExecutionPlan make_execution_plan(const CompressionPackageMeta& meta,
                                   const SchedulerOptions& scheduler, cudaStream_t stream,
-                                  bool compress, bool metrics,
+                                  BatchMemoryOperation operation, bool metrics,
                                   const std::vector<std::size_t>& staging_bytes,
                                   const std::vector<std::uintptr_t>& direct_addresses,
                                   const std::vector<std::size_t>& output_staging_bytes,
                                   bool host_compressed_output) {
   ExecutionPlan plan;
+  const bool compress = is_compression_operation(operation);
   if (meta.compression_mode == CompressionMode::NONE)
     common::throw_invalid("NONE must bypass codec planning");
   // Compression snapshots precede owned staging and output allocations. GPU
@@ -260,7 +262,11 @@ ExecutionPlan make_execution_plan(const CompressionPackageMeta& meta,
         run.options.workspace_reuse = scheduler.workspace_reuse;
         run.options.collect_scratch_metrics = metrics;
         run.options.aggregate_compressed_outputs = 1;
-        run.io_alignment = nvcomp_codec::codec_io_alignment(run.options.codec_opts, compress);
+        const auto codec_operation = compress ? nvcomp_codec::CodecOperation::COMPRESS
+                                             : nvcomp_codec::CodecOperation::DECOMPRESS;
+        nvcomp_codec::validate_codec_chunk_size(run.options.codec_opts, codec_operation);
+        const auto alignments = nvcomp_codec::codec_alignments(run.options.codec_opts, codec_operation);
+        run.io_alignment = compress ? alignments.input : alignments.output;
         run.alignment = std::max<std::size_t>(alignof(std::max_align_t), run.io_alignment);
         if (backend == BatchedCodecBackend::LOW_LEVEL &&
             run.options.codec_opts.chunk_size % run.io_alignment != 0)
@@ -289,7 +295,7 @@ ExecutionPlan make_execution_plan(const CompressionPackageMeta& meta,
     // Every group batch uses the same aggregate codec facade and arena model.
     memory_scheduler.execution_mode = ExecutionMode::MULTI_STREAM;
     run.planner = make_batch_memory_planner(
-        compress ? BatchMemoryOperation::COMPRESS : BatchMemoryOperation::DECOMPRESS, tasks,
+        operation, tasks,
         run.options.codec_opts, memory_scheduler, stream);
     run.planner.arena_alignment = run.alignment;
     run.indices.resize(tasks.size());
@@ -325,7 +331,7 @@ ExecutionPlan make_execution_plan(const CompressionPackageMeta& meta,
       plan.assembly_scratch_bytes =
           add(plan.assembly_scratch_bytes,
               nvcomp_codec::batched::batch_compaction_device_workspace_bytes(count));
-  schedule_execution_rounds(plan, compress);
+  schedule_execution_rounds(plan, operation);
   return plan;
 }
 

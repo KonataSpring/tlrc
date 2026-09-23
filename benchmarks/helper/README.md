@@ -70,8 +70,8 @@ runners may omit --source-manifest for an isolated diagnostic.
 
 Preparation writes schema v3. Loading checks tokenizer class, selection settings,
 source IDs and lengths, without hashing tokenizer files or chat templates.
-Schema v2 and legacy identity/reuse fields are rejected; regenerate in a new
-source directory. Each model prepares its own selection independently.
+The accepted input contract is schema v3 with model-local selection records.
+Each model prepares its own selection independently.
 
 SCBench selects one shortest original body from each of its 12 task
 types, for 12 records. Model-specific token lengths determine the ranking;

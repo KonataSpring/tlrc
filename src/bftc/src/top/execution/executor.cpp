@@ -261,7 +261,7 @@ void defer_report(std::vector<PendingReport>& pending, const pl::BatchPlan& item
                      std::move(batch.input_events), std::move(batch.output_events)});
 }
 void collect_reports(LibraryRunReport& report, const pl::ExecutionPlan& plan,
-                     const std::vector<PendingReport>& pending, bool compress) {
+                     const std::vector<PendingReport>& pending, pl::BatchMemoryOperation operation) {
   for (const auto& row : pending) {
     const auto input_ms = event_ms(row.input);
     report.summary.host_to_device_stage_ms += input_ms;
@@ -271,7 +271,7 @@ void collect_reports(LibraryRunReport& report, const pl::ExecutionPlan& plan,
     report.summary.write_ms += output_ms;
     pl::record_execution_batch(&report, plan, row.item, row.scratch, row.retries, row.stored,
                                row.finalize_ms, event_ms(row.transform), event_ms(row.codec),
-                               row.round, compress);
+                               row.round, operation);
   }
 }
 
@@ -358,7 +358,7 @@ CompressTensorViewsResult compress_tensors(const CompressTensorViewsRequest& req
     direct_addresses.push_back((host ? 0 : reinterpret_cast<std::uintptr_t>(tensor.ptr)) +
         pl::raw_part_offset(tensor.precision, tensor.layout));
   }
-  auto execution = pl::make_execution_plan(pkg.meta, req.scheduler_opts, main.stream, true, metrics,
+  auto execution = pl::make_execution_plan(pkg.meta, req.scheduler_opts, main.stream, pl::BatchMemoryOperation::COMPRESS, metrics,
       staging_bytes, direct_addresses, {}, req.output_location == MemoryLocation::HOST);
   MemoryBudget memory(req.split_merge_opts.gpu);
   if (metrics) pl::describe_execution_plan(report, execution, req.scheduler_opts);
@@ -773,7 +773,7 @@ CompressTensorViewsResult compress_tensors(const CompressTensorViewsRequest& req
   const auto assembly_finish =
       metrics ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   for (auto& workspace : assembly_workspace) workspace.in_flight = false;
-  if (metrics) collect_reports(report, execution, pending_reports, true);
+  if (metrics) collect_reports(report, execution, pending_reports, pl::BatchMemoryOperation::COMPRESS);
   main_guard.dismiss();
   CompressTensorViewsResult result;
   if (metrics) {
@@ -830,7 +830,7 @@ DecompressIntoTensorViewsResult decompress_tensors(const DecompressIntoTensorVie
     output_staging_bytes.push_back(host ? pl::input_staging_bytes(span) : 0);
     direct_addresses.push_back((host ? 0 : reinterpret_cast<std::uintptr_t>(task.packed_output_base)) + raw_offset);
   }
-  auto execution = pl::make_execution_plan(selected, req.scheduler_opts, main.stream, false,
+  auto execution = pl::make_execution_plan(selected, req.scheduler_opts, main.stream, pl::BatchMemoryOperation::DECOMPRESS,
                                            metrics, staging_bytes, direct_addresses, output_staging_bytes);
   MemoryBudget memory(req.split_merge_opts.gpu);
   if (metrics) pl::describe_execution_plan(report, execution, req.scheduler_opts);
@@ -1108,7 +1108,7 @@ DecompressIntoTensorViewsResult decompress_tensors(const DecompressIntoTensorVie
     report.batch_planner.pinned_staging_retry_count = prefetch.pinned_retries;
     report.batch_planner.pinned_window_wait_count = prefetch.window_waits;
   }
-  if (metrics) collect_reports(report, execution, pending_reports, false);
+  if (metrics) collect_reports(report, execution, pending_reports, pl::BatchMemoryOperation::DECOMPRESS);
   outer_guard.dismiss();
   DecompressIntoTensorViewsResult result;
   if (metrics) {

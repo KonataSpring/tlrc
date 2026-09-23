@@ -1,4 +1,5 @@
 #include "bindings.h"
+#include "top/option_domains.h"
 
 #include <pybind11/stl.h>
 
@@ -29,6 +30,9 @@ void bind_options(py::module_& m) {
 
   py::class_<SchedulerOptions>(m, "SchedulerOptions")
       .def(py::init<>())
+      .def_property_readonly_static("supported_input_staging_window_bytes", [](py::object) {
+        return py::tuple(py::cast(top::kInputStagingWindowBytes));
+      })
       .def_readwrite("execution_mode", &SchedulerOptions::execution_mode)
       .def_readwrite("enable_input_prefetch", &SchedulerOptions::enable_input_prefetch)
       .def_readwrite("pinned_memory_fraction", &SchedulerOptions::pinned_memory_fraction)

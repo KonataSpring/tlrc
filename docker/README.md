@@ -127,9 +127,8 @@ fsspec==2026.2.0
 aiohttp
 ```
 
-This Dockerfile intentionally no longer supports compiling vLLM or SGLang from
-the local source trees. LMCache and BFTC are still built from this
-workspace.
+This Dockerfile installs vLLM and SGLang from Python package indexes and builds
+LMCache and BFTC from this workspace.
 
 SGLang 0.5.20 requires `flash-attn-4>=4.0.0b18` and `cuda-tile==1.6.0rc5`.
 Both are direct requirements to opt into these prereleases without globally
@@ -148,7 +147,7 @@ Keep `LMCACHE_TORCH_CUDA_ARCH_LIST` and `BFTC_CUDA_ARCHS` aligned with
 the same deployment GPU target. `LMCACHE_TORCH_CUDA_ARCH_LIST` is also exported
 as `TORCH_CUDA_ARCH_LIST` while building BFTC, because PyTorch's CMake
 files otherwise try to autodetect GPU architectures during Docker build and may
-add unsupported legacy targets such as `compute_50` on CUDA 13. For example, use
+add unsupported targets such as `compute_50` on CUDA 13. For example, use
 `LMCACHE_TORCH_CUDA_ARCH_LIST="8.6"` with `BFTC_CUDA_ARCHS="86"`, or
 `LMCACHE_TORCH_CUDA_ARCH_LIST="9.0"` with `BFTC_CUDA_ARCHS="90"`.
 
@@ -217,8 +216,8 @@ transient HTTP failures twice. The nvCOMP C++ archive uses the separate
 
 The image explicitly uses uv's `unsafe-best-match` multi-index strategy because
 the existing CUDA stack resolves packages across the trusted PyPI, PyTorch, and
-NVIDIA/FlashInfer indexes. See [Runtime Compatibility](runtime-compatibility.md)
-for the pinned versions, migration boundaries, and validation status.
+NVIDIA/FlashInfer indexes. The version declarations and per-environment build
+rules above define the supported installation configuration.
 
 ## Run
 
@@ -312,8 +311,8 @@ bftc-vllm vllm serve /workspace/model/Qwen/Qwen3-4B-Instruct-2507 \
 
 Keep `kv_connector_module_path` explicit: this selects the connector shipped
 with our LMCache 0.5.5 runtime instead of vLLM's bundled connector. The runtime
-retains upstream's default isolated-IPC/event backend; no legacy IPC shim is
-installed. This is runtime `v0.5.5`, not the Kubernetes `operator-v0.5.5` release.
+uses upstream's isolated-IPC/event backend. This is runtime `v0.5.5`, not the
+Kubernetes `operator-v0.5.5` release.
 
 SGLang with LMCache + BFTC uses SGLang's LMCache MP connector. Reuse
 the LMCache MP server above, then point SGLang at the same YAML file:
@@ -344,7 +343,7 @@ All pytest RUN steps use `--network=none`, including the optional GPU validation
 image. Only dependency installation/download stages use the network. Model and
 dataset mounts are not needed to run core pytest.
 
-The normal deployment image build now installs pytest and runs the BFTC **CPU
+The normal deployment image build installs pytest and runs the BFTC **CPU
 test subset in both uv environments** after dependency/import checks. Test
 failures fail the build. CUDA is hidden for this step, GPU tests are explicitly
 deselected with `-m "not cuda"`, and third-party pytest plugin autoload is disabled.
@@ -437,18 +436,17 @@ was run during the local, static-only implementation of this change.
   `d0b42d81db2eed6725058359e6eb287b5d4748dcccc95c93f337bce15fc8c3bf`
   for ARM64 SBSA. CMake pins this exact package version too; update its core
   and exported dependency declarations together with any future archive change.
-- nvCOMP 5.3.0 adds an ANS FP8 E4M3 mode. Split-field modes use byte-oriented
+- nvCOMP 5.3.0 supports the ANS FP8 E4M3 mode. Split-field modes use byte-oriented
   coding for packed EXP/SM streams. DIRECT selects native ANS FLOAT16 for
   FP16/BF16, native E4M3 for FP8 E4M3FN, and byte mode for FP32/FP8 E5M2.
-  The new ANS subchunk override remains at the official automatic default.
+  ANS internal subchunk selection uses the official automatic default.
 - With the pinned 5.3 API, decompression backend values are mapped directly
   from the SDK enums: `cuda` explicitly uses CUDA SMs, while `default` permits
   nvCOMP's automatic choice. Scratch-size queries and launches use identical
   options. Enum constants are not detected with preprocessor `#ifdef` checks.
-- This rename and native dependency upgrade requires rebuilding the image.
-  The Python distribution is `bitfaith-tensor-compress`, imported as `bftc`;
-  LMCache uses `--bftc-mode`. Regenerate persisted packages/cache blobs for
-  the new `BFTCPK01` / `BFTCMTA1` magic and metadata version 6.
+- The Python distribution is `bitfaith-tensor-compress`, imported as `bftc`.
+  LMCache enables compression through `--bftc-mode`. Packages and cache blobs
+  use `BFTCPK01` containers with `BFTCMTA1` metadata version 6.
 
 - BFTC is built once inside each uv-managed environment so the extension
   links against that environment's exact Torch installation.
@@ -471,7 +469,7 @@ was run during the local, static-only implementation of this change.
   intentionally not copied into the image. Mount the runtime inputs you need
   explicitly.
 
-## Refactor regression suites
+## Regression test targets
 
 The ordinary image runs both core and focused LMCache CPU tests in each serving
 environment. The optional GPU test image additionally runs both CUDA suites and

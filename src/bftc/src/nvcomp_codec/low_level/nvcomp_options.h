@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nvcomp_codec/common/batched_options.h"
+#include "nvcomp_codec/common/option_domains.h"
 
 #include <nvcomp/ans.h>
 #include <nvcomp/bitcomp.h>
@@ -29,7 +30,8 @@ inline nvcompBatchedANSDecompressOpts_t make_low_level_ans_decompress_opts(const
 
 inline nvcompBatchedBitcompCompressOpts_t make_low_level_bitcomp_compress_opts(const CodecOptions& opts) {
   nvcompBatchedBitcompCompressOpts_t c = nvcompBatchedBitcompCompressDefaultOpts;
-  c.algorithm = opts.bitcomp_algorithm;
+  common::require_enum(kBitcompAlgorithms, opts.bitcomp_algorithm, "codec_opts.bitcomp_algorithm");
+  c.algorithm = static_cast<int>(opts.bitcomp_algorithm);
   c.data_type = to_nvcomp_type(opts.data_type);
   return c;
 }
@@ -42,9 +44,7 @@ inline nvcompBatchedBitcompDecompressOpts_t make_low_level_bitcomp_decompress_op
 
 inline nvcompBatchedCascadedCompressOpts_t make_low_level_cascaded_compress_opts(const CodecOptions& opts) {
   nvcompBatchedCascadedCompressOpts_t c = nvcompBatchedCascadedCompressDefaultOpts;
-  if (opts.cascaded_internal_chunk_bytes != 0) {
-    c.internal_chunk_bytes = opts.cascaded_internal_chunk_bytes;
-  }
+  validate_cascaded_internal_chunk_bytes(opts.cascaded_internal_chunk_bytes);
   c.type = to_nvcomp_type(opts.data_type);
   c.num_RLEs = opts.cascaded_rles;
   c.num_deltas = opts.cascaded_deltas;
@@ -60,7 +60,8 @@ inline nvcompBatchedCascadedDecompressOpts_t make_low_level_cascaded_decompress_
 
 inline nvcompBatchedDeflateCompressOpts_t make_low_level_deflate_compress_opts(const CodecOptions& opts) {
   nvcompBatchedDeflateCompressOpts_t c = nvcompBatchedDeflateCompressDefaultOpts;
-  c.algorithm = opts.deflate_algorithm;
+  common::require_enum(kDeflateAlgorithms, opts.deflate_algorithm, "codec_opts.deflate_algorithm");
+  c.algorithm = static_cast<int>(opts.deflate_algorithm);
   return c;
 }
 
@@ -73,7 +74,8 @@ inline nvcompBatchedDeflateDecompressOpts_t make_low_level_deflate_decompress_op
 
 inline nvcompBatchedGdeflateCompressOpts_t make_low_level_gdeflate_compress_opts(const CodecOptions& opts) {
   nvcompBatchedGdeflateCompressOpts_t c = nvcompBatchedGdeflateCompressDefaultOpts;
-  c.algorithm = opts.gdeflate_algorithm;
+  common::require_enum(kDeflateAlgorithms, opts.gdeflate_algorithm, "codec_opts.gdeflate_algorithm");
+  c.algorithm = static_cast<int>(opts.gdeflate_algorithm);
   return c;
 }
 

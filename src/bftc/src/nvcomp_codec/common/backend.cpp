@@ -1,64 +1,47 @@
 #include "bftc/nvcomp_codec.h"
 #include "common/common_internal.h"
+#include "nvcomp_codec/common/option_domains.h"
 namespace bftc {
 using common::lower_ascii;
 using common::throw_runtime;
-std::string codec_algorithm_to_string(CodecAlgorithm t) {
-  switch (t) {
-    case CodecAlgorithm::ANS: return "ans";
-    case CodecAlgorithm::BITCOMP: return "bitcomp";
-    case CodecAlgorithm::CASCADED: return "cascaded";
-    case CodecAlgorithm::GDEFLATE: return "gdeflate";
-    case CodecAlgorithm::DEFLATE: return "deflate";
-    case CodecAlgorithm::LZ4: return "lz4";
-    case CodecAlgorithm::SNAPPY: return "snappy";
-    case CodecAlgorithm::ZSTD: return "zstd";
+namespace {
+template <typename Enum, std::size_t N>
+std::string domain_name(const std::pair<const char*, Enum> (&domain)[N], Enum value) {
+  for (const auto& entry : domain) if (entry.second == value) return entry.first;
+  throw_runtime("invalid enum value in codec name conversion");
+}
+
+template <typename Enum, std::size_t N>
+Enum parse_domain(const std::pair<const char*, Enum> (&domain)[N], const std::string& value) {
+  const auto normalized = lower_ascii(value);
+  for (const auto& entry : domain) {
+    if (lower_ascii(entry.first) == normalized) return entry.second;
   }
-  throw_runtime("unknown codec algorithm");
+  throw_runtime("unsupported codec option string: " + value);
+}
+}  // namespace
+std::string codec_algorithm_to_string(CodecAlgorithm value) {
+  return lower_ascii(domain_name(nvcomp_codec::kCodecAlgorithms, value));
 }
 
-CodecAlgorithm codec_algorithm_from_string(const std::string& s) {
-  const std::string v = lower_ascii(s);
-  if (v == "ans") return CodecAlgorithm::ANS;
-  if (v == "bitcomp") return CodecAlgorithm::BITCOMP;
-  if (v == "cascaded") return CodecAlgorithm::CASCADED;
-  if (v == "gdeflate") return CodecAlgorithm::GDEFLATE;
-  if (v == "deflate") return CodecAlgorithm::DEFLATE;
-  if (v == "lz4") return CodecAlgorithm::LZ4;
-  if (v == "snappy") return CodecAlgorithm::SNAPPY;
-  if (v == "zstd") return CodecAlgorithm::ZSTD;
-  throw_runtime("unsupported codec algorithm string: " + s);
+CodecAlgorithm codec_algorithm_from_string(const std::string& value) {
+  return parse_domain(nvcomp_codec::kCodecAlgorithms, value);
 }
 
-std::string data_type_to_string(DataType t) {
-  switch (t) {
-    case DataType::CHAR: return "char";
-    case DataType::UCHAR: return "uchar";
-    case DataType::SHORT: return "short";
-    case DataType::USHORT: return "ushort";
-    case DataType::INT: return "int";
-    case DataType::UINT: return "uint";
-    case DataType::LONGLONG: return "longlong";
-    case DataType::ULONGLONG: return "ulonglong";
-    case DataType::FLOAT16: return "float16";
-    case DataType::FLOAT8_E4M3: return "float8_e4m3";
-  }
-  throw_runtime("unknown data type");
+std::string data_type_to_string(DataType value) {
+  return lower_ascii(domain_name(nvcomp_codec::kDataTypes, value));
 }
 
-DataType data_type_from_string(const std::string& s) {
-  const std::string v = lower_ascii(s);
-  if (v == "char" || v == "int8") return DataType::CHAR;
-  if (v == "uchar" || v == "uint8") return DataType::UCHAR;
-  if (v == "short" || v == "int16") return DataType::SHORT;
-  if (v == "ushort" || v == "uint16") return DataType::USHORT;
-  if (v == "int" || v == "int32") return DataType::INT;
-  if (v == "uint" || v == "uint32") return DataType::UINT;
-  if (v == "longlong" || v == "int64") return DataType::LONGLONG;
-  if (v == "ulonglong" || v == "uint64") return DataType::ULONGLONG;
-  if (v == "float16" || v == "half") return DataType::FLOAT16;
-  if (v == "float8_e4m3") return DataType::FLOAT8_E4M3;
-  throw_runtime("unsupported data type string: " + s);
+DataType data_type_from_string(const std::string& value) {
+  static constexpr std::pair<const char*, DataType> aliases[] = {
+      {"int8", DataType::CHAR}, {"uint8", DataType::UCHAR},
+      {"int16", DataType::SHORT}, {"uint16", DataType::USHORT},
+      {"int32", DataType::INT}, {"uint32", DataType::UINT},
+      {"int64", DataType::LONGLONG}, {"uint64", DataType::ULONGLONG},
+      {"half", DataType::FLOAT16}};
+  const auto normalized = lower_ascii(value);
+  for (const auto& entry : aliases) if (normalized == entry.first) return entry.second;
+  return parse_domain(nvcomp_codec::kDataTypes, value);
 }
 
 std::string checksum_policy_to_string(ChecksumPolicy mode) {
@@ -93,27 +76,17 @@ BitstreamKind bitstream_kind_from_string(const std::string& s) {
   throw_runtime("unsupported bitstream kind string: " + s);
 }
 
-std::string ans_scheme_to_string(ANSCompressionType mode) {
-  switch (mode) {
-    case ANSCompressionType::AUTO: return "auto";
-    case ANSCompressionType::RANS: return "rans";
-  }
-  throw_runtime("unknown ANS scheme");
+std::string ans_scheme_to_string(ANSCompressionType value) {
+  return lower_ascii(domain_name(nvcomp_codec::kAnsSchemes, value));
 }
 
-ANSCompressionType ans_scheme_from_string(const std::string& s) {
-  const std::string v = lower_ascii(s);
-  if (v == "auto" || v == "default") return ANSCompressionType::AUTO;
-  if (v == "rans") return ANSCompressionType::RANS;
-  throw_runtime("unsupported ANS scheme string: " + s);
+ANSCompressionType ans_scheme_from_string(const std::string& value) {
+  if (lower_ascii(value) == "default") return ANSCompressionType::AUTO;
+  return parse_domain(nvcomp_codec::kAnsSchemes, value);
 }
 
-std::string batched_codec_backend_to_string(BatchedCodecBackend b) {
-  switch (b) {
-    case BatchedCodecBackend::LOW_LEVEL:
-      return "LOW_LEVEL";
-  }
-  throw_runtime("unknown batched codec backend");
+std::string batched_codec_backend_to_string(BatchedCodecBackend value) {
+  return domain_name(nvcomp_codec::kCodecBackends, value);
 }
 
 } // namespace bftc

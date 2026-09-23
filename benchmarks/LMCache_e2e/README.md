@@ -61,8 +61,8 @@ LOW_LEVEL + MULTI_STREAM, workspace reuse, and no core report collection.
 The E2E total context ceiling is 128K (131,072 tokens), with up to 256 output tokens
 and request concurrency 4. There are no context-length or concurrency sweep
 groups. Multi-round schedules characterize request ordering and history reuse,
-not scaling across concurrency levels. PythonAPI's separate KV context/chunk
-experiments are unchanged.
+not scaling across concurrency levels. PythonAPI provides separate KV context
+and logical-chunk experiments.
 
 | Group | Default design | Cases including 3 independent repeats |
 | --- | --- | ---: |
@@ -105,9 +105,8 @@ assumed identical across different tokenizers. Changed selection settings requir
 a new manifest directory. Missing manifests fail before server startup.
 Source manifests require schema v3. Loading checks tokenizer class, selection
 settings, source IDs and token lengths; it does not hash tokenizer/template
-assets. Old v2 manifests and legacy identity fields are rejected: prepare new
-manifests in a new source directory. Inputs are prepared independently per
-model; there is no cross-model tokenizer fingerprint reuse.
+assets. Each model has its own prepared inputs and source manifest.
+A manifest directory represents one selection configuration.
 
 SCBench covers all 12 task types, selecting the shortest original body
 from each task, for 12 records in total. Tasks have equal quotas; an absent
@@ -225,7 +224,7 @@ independent restarts and workload-specific passes; these are different units.
 - Cache placement is natural throughout measured passes: no forced L1 clearing
   between fill and reuse, and no requested-tier pass/fail rule. L1/L2 lookup,
   eviction and FS I/O counters still report where data was actually retrieved.
-  Fresh-service setup and cleanup after engine warmup remain unchanged.
+  Each variant uses the documented fresh-service setup and post-warmup cleanup.
 - Raw and BFTC use the same native --prefetch-policy default/retain option.
   BFTC's retain_prefetched is derived from that option. No eviction-policy rewrite.
 
@@ -243,8 +242,9 @@ Standalone runners retain their existing BM_results/LMCache_e2e defaults.
 The scheduler waits for GPU idle at experiment boundaries, records temperature
 and utilization, and stops on fatal CUDA/native crashes. Ctrl-C allows worker
 finally blocks to terminate servers before temporary FS cleanup.
-Resume skips only complete cases with an identical manifest, benchmark source
-identity and input-file metadata. It does not hash large input payloads.
+Resume skips only complete cases whose manifest configuration, cases, interpreter,
+snapshot settings and input-file metadata match. It does not hash benchmark source
+or large input payloads.
 
 Model/connector support still requires server-side verification. The benchmark
 does not claim that mixed recurrent/attention state is fully supported merely
@@ -253,6 +253,5 @@ SGLang remains available via --engine sglang and SGLANG_PYTHON; its serving
 workflow still needs separate validation. No Llama/Mistral or datacenter-GPU
 evidence is implied.
 
-The old model-named matrices and environment-variable sweeps were removed.
-Small workload shell scripts now forward to the same scheduler; pass CLI options
-rather than obsolete STAGES/ENGINES/RETAIN_PREFETCHED_SWEEP variables.
+Small workload shell scripts forward to the shared scheduler. Use its CLI
+arguments and matrix configuration to select stages, engines and retention policy.

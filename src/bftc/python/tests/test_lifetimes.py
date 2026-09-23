@@ -78,3 +78,24 @@ def test_payload_ownership_across_current_device_switch():
             gc.collect()
     finally:
         torch.cuda.set_device(initial)
+
+
+@pytest.mark.parametrize("reports", [False, True])
+def test_external_stream_reports_and_owner_lifetime(reports):
+    stream = torch.cuda.Stream()
+    scheduler = make_scheduler(execution=bftc.ExecutionMode.MULTI_STREAM)
+    scheduler.external_stream = stream.cuda_stream
+    scheduler.batch_memory_fraction = 1e-8  # Force isolated whole-group rounds.
+    with torch.cuda.stream(stream):
+        source = {f"x{i}": make_bit_tensor(torch.float16, 33 + i, "cuda") for i in range(4)}
+        compressed = bftc.tensors_split_compress(
+            source, compression_mode="both", scheduler=scheduler, generate_report=reports)
+        package = rebuild_package_with_binary_meta(compressed.package)
+        del compressed
+        gc.collect()
+        result = bftc.tensors_decompress_merge(
+            package, scheduler=scheduler, generate_report=reports)
+    assert (result.report is not None) == reports
+    del package
+    gc.collect()
+    assert_selected_equal(source, result.entries)

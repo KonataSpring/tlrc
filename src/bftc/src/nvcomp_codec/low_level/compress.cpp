@@ -23,6 +23,10 @@ PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
     cudaStream_t stream,
     LowLevelBatchedSession* session) {
   validate_low_level_batched_codec_options(opts);
+  validate_codec_chunk_size(opts.codec_opts, CodecOperation::COMPRESS);
+  const auto alignment = codec_alignments(opts.codec_opts, CodecOperation::COMPRESS);
+  if (low_level_payload_alignment(opts.codec_opts) % alignment.output)
+    throw_invalid("metadata v6 packed layout cannot satisfy codec output alignment");
 
   auto impl = std::make_shared<PendingBatchedCompressionImpl>();
   impl->result_count = inputs.size();
@@ -58,7 +62,7 @@ PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
     pending.impl = std::move(impl);
     return pending;
   }
-  validate_low_level_subchunk_inputs(subchunks, opts.codec_opts);
+  validate_low_level_subchunk_inputs(subchunks, opts.codec_opts, alignment);
   impl->low_level_pending = 1;
   impl->low_level_subchunk_count = subchunks.size();
   const std::size_t pointer_table_bytes = checked_size_mul(
@@ -174,6 +178,8 @@ PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
         (session != nullptr)
             ? session->chunk_bound_outputs_[i].ptr
             : impl->low_level_owned_chunk_outputs[i].ptr;
+    validate_codec_buffer_alignment(host_descriptors.output_ptrs[i], subchunk_output_bounds[i],
+                                    alignment.output, "codec compression output");
   }
 
   CodecDeviceBufferOwner* d_temp = nullptr;
@@ -198,6 +204,7 @@ PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
     d_statuses = &*impl->low_level_owned_statuses;
   }
 
+  validate_codec_buffer_alignment(d_temp->buf.ptr, temp_bytes, alignment.temp, "codec compression temp");
   check_cuda(
       cudaMemcpyAsync(
           d_input_ptrs->buf.ptr,

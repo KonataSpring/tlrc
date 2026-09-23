@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bftc/bftc.h"
+#include "common/enum_domain.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,14 @@ enum class BatchMemoryOperation {
   COMPRESS = 0,
   DECOMPRESS = 1
 };
+
+inline constexpr std::pair<const char*, BatchMemoryOperation> kBatchMemoryOperations[] = {
+    {"COMPRESS", BatchMemoryOperation::COMPRESS}, {"DECOMPRESS", BatchMemoryOperation::DECOMPRESS}};
+
+inline bool is_compression_operation(BatchMemoryOperation operation) {
+  common::require_enum(kBatchMemoryOperations, operation, "planner operation");
+  return operation == BatchMemoryOperation::COMPRESS;
+}
 
 struct BatchMemoryTask {
   std::size_t exp_logical_bytes = 0;

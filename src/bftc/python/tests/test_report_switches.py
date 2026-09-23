@@ -4,7 +4,10 @@ import pytest
 import torch
 
 import bftc
-from test_utils import COMPRESSION_MODES, layer_names_for, make_codec, make_sample_tensors
+from test_utils import (
+    COMPRESSION_MODES, assert_selected_equal, layer_names_for, make_codec,
+    make_sample_tensors, make_tail_bit_tensors,
+)
 
 
 pytestmark = [pytest.mark.cuda, pytest.mark.skipif(
@@ -41,12 +44,14 @@ def test_generate_report_false_keeps_compute_report_disabled(mode) -> None:
 
 
 @pytest.mark.parametrize("mode", ["exp", "sm", "both", "direct"])
-def test_generate_report_true_populates_planner_and_scratch_fields(mode) -> None:
-    source = make_sample_tensors("cuda")
+@pytest.mark.parametrize("budget_fraction", [0.90, 1e-8])
+def test_generate_report_true_populates_planner_and_scratch_fields(mode, budget_fraction) -> None:
+    source = make_tail_bit_tensors() if budget_fraction < 1e-7 else make_sample_tensors("cuda")
     scheduler = bftc.SchedulerOptions()
     scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
     scheduler.batched_codec_backend = bftc.BatchedCodecBackend.LOW_LEVEL
     scheduler.workspace_reuse = 1
+    scheduler.batch_memory_fraction = budget_fraction
 
     compressed = bftc.tensors_split_compress(
         source,
@@ -79,7 +84,23 @@ def test_generate_report_true_populates_planner_and_scratch_fields(mode) -> None
         generate_report=True,
     )
     assert restored.report is not None
+    assert_selected_equal(source, restored.entries)
     dec_planner = restored.report.batch_planner
     assert dec_planner.enabled == 1
     assert dec_planner.executed_batch_count >= 1
     assert dec_planner.max_actual_scratch_peak_bytes >= 0
+
+    if budget_fraction < 1e-7:
+        for compression, report in ((True, compressed.report), (False, restored.report)):
+            planner = report.batch_planner
+            assert planner.estimated_global_peak_exceeds_budget
+            assert all(count == 1 for count in planner.round_planned_active_stream_counts)
+            for batch in planner.executed_batches:
+                assert batch.tensor_count == 1
+                assert len(batch.tensor_indices) == 1
+                assert batch.estimated_variable_bytes == max(
+                    batch.estimated_split_phase_bytes, batch.estimated_codec_phase_bytes,
+                    batch.estimated_pack_phase_bytes, batch.estimated_compact_phase_bytes)
+                if not compression:
+                    assert batch.estimated_split_phase_bytes == 0
+                assert batch.total_ms >= 0

@@ -1,6 +1,7 @@
 #include "nvcomp_codec/common/batched_options.h"
 
 #include "nvcomp_codec/common/batched_error.h"
+#include "nvcomp_codec/common/option_domains.h"
 
 #include <cctype>
 
@@ -31,33 +32,24 @@ nvcompANSType_t to_nvcomp_ans_type(ANSCompressionType t) {
   switch (t) {
     case ANSCompressionType::AUTO:
     case ANSCompressionType::RANS: return nvcomp_rANS;
-    default: return nvcomp_rANS;
   }
+  throw_invalid("codec_opts.ans_scheme is invalid");
 }
 
 nvcompDecompressBackend_t to_nvcomp_decompress_backend(const std::string& backend_str) {
-  const std::string s = lower_ascii(backend_str);
-  if (s.empty() || s == "default") {
-    return NVCOMP_DECOMPRESS_BACKEND_DEFAULT;
+  switch (parse_decompress_backend(backend_str)) {
+    case DecompressBackend::DEFAULT: return NVCOMP_DECOMPRESS_BACKEND_DEFAULT;
+    case DecompressBackend::CUDA: return NVCOMP_DECOMPRESS_BACKEND_CUDA;
+    case DecompressBackend::HARDWARE: return NVCOMP_DECOMPRESS_BACKEND_HARDWARE;
   }
-  if (s == "cuda" || s == "gpu") {
-    return NVCOMP_DECOMPRESS_BACKEND_CUDA;
-  }
-  if (s == "hw" || s == "hardware" || s == "de") return NVCOMP_DECOMPRESS_BACKEND_HARDWARE;
-  throw_invalid(
-      "unsupported decompress_backend string: " + backend_str +
-      " (expected default/cuda/gpu or hardware/hw/de)");
+  throw_invalid("invalid parsed decompression backend");
 }
 
 
 
 BatchedCodecBackend resolve_batched_codec_backend_checked(const BatchedCodecOptions& opts) {
-  if (opts.backend != BatchedCodecBackend::LOW_LEVEL)
-    throw_invalid("unsupported codec backend (retired backend values are not accepted)");
-  if (opts.codec_opts.bitstream_mode != BitstreamKind::NVCOMP_NATIVE)
-    throw_invalid("LOW_LEVEL requires bitstream_mode=NVCOMP_NATIVE");
-  if (opts.codec_opts.checksum_mode != ChecksumPolicy::NO_CHECKSUM)
-    throw_invalid("LOW_LEVEL does not support checksum computation/verification");
+  validate_codec_backend(opts.backend);
+  validate_low_level_features(opts.codec_opts);
   return opts.backend;
 }
 

@@ -20,7 +20,7 @@ void record_execution_batch(LibraryRunReport*, const ExecutionPlan&, const Batch
                             const nvcomp_codec::BatchedCodecRetryStats&,
                             const std::vector<std::size_t>& actual_stored_bytes,
                             double finalize_sync_ms, double transform_ms, double codec_ms,
-                            std::size_t round, bool compress);
+                            std::size_t round, BatchMemoryOperation operation);
 void describe_representation_report(LibraryRunReport&, const CompressionPackageMeta&,
                                     const SchedulerOptions&);
 

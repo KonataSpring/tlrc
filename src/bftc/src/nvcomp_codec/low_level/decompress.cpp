@@ -51,6 +51,8 @@ LowLevelDecompressDescriptorStats build_low_level_decompress_descriptors(
     const std::vector<std::size_t>& uncompressed_bytes,
     std::size_t chunk_size,
     std::size_t payload_alignment,
+    const CodecAlignments& alignment,
+    const CodecChunkLimits& limits,
     LowLevelHostDescriptorViews* views) {
   LowLevelDecompressDescriptorStats stats;
   std::size_t descriptor_index = 0;
@@ -97,6 +99,11 @@ LowLevelDecompressDescriptorStats build_low_level_decompress_descriptors(
       const std::size_t uncomp_bytes = std::min(
           chunk_size,
           uncompressed_bytes[tensor_index] - chunk_begin);
+      validate_codec_decompression_sizes(comp_bytes, uncomp_bytes, limits);
+      validate_codec_buffer_alignment(packed_base + payload_offset, comp_bytes,
+                                      alignment.input, "codec decompression input");
+      validate_codec_buffer_alignment(outputs[tensor_index].ptr + chunk_begin, uncomp_bytes,
+                                      alignment.output, "codec decompression output");
       if (views != nullptr) {
         views->input_ptrs[descriptor_index] = packed_base + payload_offset;
         views->input_sizes[descriptor_index] = comp_bytes;
@@ -131,6 +138,11 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_low_level(
     cudaStream_t stream,
     LowLevelBatchedSession* session) {
   validate_low_level_batched_codec_options(opts);
+  validate_codec_chunk_size(opts.codec_opts, CodecOperation::DECOMPRESS);
+  const auto limits = codec_chunk_limits(opts.codec_opts.algorithm);
+  const auto alignment = codec_alignments(opts.codec_opts, CodecOperation::DECOMPRESS);
+  if (low_level_payload_alignment(opts.codec_opts) % alignment.input)
+    throw_invalid("metadata v6 packed layout cannot satisfy codec input alignment");
   if (compressed.device_chunks.size() != outputs.size() ||
       compressed.device_chunks.size() != uncompressed_bytes.size() ||
       compressed.low_level_subchunk_compressed_sizes.size() != compressed.device_chunks.size()) {
@@ -255,6 +267,8 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_low_level(
       uncompressed_bytes,
       chunk_size,
       payload_alignment,
+      alignment,
+      limits,
       &host_descriptors);
   if (populated_descriptor_stats.num_chunks != descriptor_stats.num_chunks ||
       populated_descriptor_stats.max_uncompressed_chunk_bytes !=
@@ -265,6 +279,7 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_low_level(
         "LOW_LEVEL decompress descriptor planning invariant failed");
   }
 
+  validate_codec_buffer_alignment(d_temp->buf.ptr, temp_bytes, alignment.temp, "codec decompression temp");
   check_cuda(
       cudaMemcpyAsync(
           d_comp_ptrs->buf.ptr,

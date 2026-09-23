@@ -208,7 +208,8 @@ void record_execution_batch(LibraryRunReport* report, const ExecutionPlan& plan,
                             const nc::BatchedCodecRetryStats& retries,
                             const std::vector<std::size_t>& actual_stored_bytes,
                             double finalize_sync_ms, double transform_ms, double codec_ms,
-                            std::size_t round, bool compress) {
+                            std::size_t round, BatchMemoryOperation operation) {
+  const bool compress = is_compression_operation(operation);
   if (!report) return;
   merge_batch_planner_retry_stats(report->batch_planner, retries);
   const auto& run = plan.runs[batch.run];
@@ -296,8 +297,11 @@ void describe_representation_report(LibraryRunReport& report, const CompressionP
       break;
     }
   }
-  report.codec_runtime_info = make_default_codec_runtime_info(
-      meta.codec_opts, CodecExecutionKind::BATCHED, scheduler.batched_codec_backend);
+  report.codec_runtime_info = meta.compression_mode == CompressionMode::NONE
+      ? make_default_codec_runtime_info(meta.codec_opts, CodecExecutionKind::BATCHED,
+                                        scheduler.batched_codec_backend)
+      : make_codec_runtime_info_for_batched(meta.codec_opts, scheduler.batched_codec_backend,
+                                            effective_backend);
   report.codec_runtime_info.effective_batched_backend = effective_backend;
   if (meta.compression_mode == CompressionMode::NONE) {
     report.codec_runtime_info.used_batched_codec = 0;

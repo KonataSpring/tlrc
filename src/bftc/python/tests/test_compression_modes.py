@@ -83,45 +83,72 @@ def test_direct_codec_datatype_selection_and_roundtrip(algorithm, backend):
 
 @pytest.mark.cuda
 @CUDA_ONLY
-def test_none_preserves_bytes_and_ignores_unused_codec_options():
-    source = make_mixed_bit_tensors("cpu")
+@pytest.mark.parametrize("device,reports", [("cpu", False), ("cpu", True), ("cuda", True)])
+def test_none_preserves_bytes_and_ignores_unused_codec_options(device, reports):
+    source = make_mixed_bit_tensors(device)
+    expected = {name: tensor.clone() for name, tensor in source.items()}
     codec = make_codec(bftc.CodecAlgorithm.ANS)
     codec.chunk_size = 0  # Invalid for compression; NONE must not invoke a codec.
     result = bftc.tensors_split_compress(source, codec=codec,
-        compression_mode=bftc.CompressionMode.NONE, output_location="cpu", generate_report=False)
-    assert result.report is None
+        compression_mode=bftc.CompressionMode.NONE, output_location=device, generate_report=reports)
+    if reports:
+        assert result.report.batch_planner.task_count == 0
+    else:
+        assert result.report is None
     assert result.package.meta.sm_payload_bytes == 0
     for desc in result.package.meta.tensors:
         stored = result.package.exp_payload[desc.exp_payload_offset:desc.exp_payload_offset + desc.exp_stored_bytes]
-        expected = source[desc.name].reshape(-1).view(torch.uint8)
-        assert torch.equal(stored, expected)
+        expected_bytes = expected[desc.name].reshape(-1).view(torch.uint8)
+        assert torch.equal(stored, expected_bytes)
+    for tensor in source.values():
+        tensor.zero_()  # The package must own an independent copy.
     outputs = {name: torch.empty_like(tensor) for name, tensor in source.items()}
     restored = bftc.tensors_decompress_merge(result.package, outputs=outputs)
-    assert_selected_equal(source, restored.entries)
+    assert_selected_equal(expected, restored.entries)
 
 
 @pytest.mark.cuda
 @CUDA_ONLY
 @pytest.mark.parametrize("mode", ["none", "direct"])
 @pytest.mark.parametrize("reuse", [0, 1])
-def test_raw_modes_preserve_noncontiguous_storage_span(mode, reuse):
+def test_raw_modes_preserve_offsets_and_storage_span(mode, reuse):
     base = make_bit_tensor(torch.float16, 257, "cuda")
-    source = {"x": base[1:81:2]}
+    source = {"contiguous": base[3:36], "strided": base[1:82:2]}
     scheduler = make_scheduler(reuse=reuse)
     compressed = bftc.tensors_split_compress(source, scheduler=scheduler,
         codec=make_codec(bftc.CodecAlgorithm.ANS), compression_mode=mode)
-    descriptor = compressed.package.meta.tensors[0]
-    assert descriptor.exp_logical_bytes == descriptor.source_storage_byte_size
-    outputs = {"x": allocate_reuse_tensor_like(source["x"], "cuda")}
+    for descriptor in compressed.package.meta.tensors:
+        tensor = source[descriptor.name]
+        expected_bytes = (tensor.numel() * tensor.element_size() if tensor.is_contiguous()
+                          else descriptor.source_storage_byte_size)
+        assert descriptor.exp_logical_bytes == expected_bytes
+    outputs = {name: allocate_reuse_tensor_like(tensor, "cuda") for name, tensor in source.items()}
     restored = bftc.tensors_decompress_merge(compressed.package, scheduler=scheduler, outputs=outputs)
-    assert restored.entries[0].tensor.data_ptr() == outputs["x"].data_ptr()
+    for entry in restored.entries:
+        assert entry.tensor.data_ptr() == outputs[entry.name].data_ptr()
     assert_selected_equal(source, restored.entries)
-    bad_output = torch.empty(257, dtype=torch.float16, device="cuda").as_strided((40,), (2,), 0)
+    bad_output = torch.empty(257, dtype=torch.float16, device="cuda").as_strided((41,), (2,), 0)
     with pytest.raises(ValueError):
-        bftc.tensors_decompress_merge(compressed.package, scheduler=scheduler, outputs={"x": bad_output})
+        bftc.tensors_decompress_merge(compressed.package, scheduler=scheduler,
+                                     outputs={**outputs, "strided": bad_output})
 
 
 @pytest.mark.parametrize("bad_mode,error", [("invalid", ValueError), (7, TypeError), (None, TypeError)])
 def test_invalid_compression_mode_is_rejected_by_python(bad_mode, error):
     with pytest.raises(error, match="compression_mode"):
         bftc.tensors_split_compress({}, compression_mode=bad_mode)
+
+
+@pytest.mark.cuda
+@CUDA_ONLY
+def test_direct_mixed_alignment_with_reused_outputs():
+    base = make_bit_tensor(torch.float16, 193, "cuda")
+    source = {"aligned": base[:64], "offset": base[1:65], "tail": base[3:68]}
+    scheduler = make_scheduler()
+    package = bftc.tensors_split_compress(
+        source, compression_mode="direct", scheduler=scheduler).package
+    outputs = {name: allocate_reuse_tensor_like(tensor, "cuda") for name, tensor in source.items()}
+    result = bftc.tensors_decompress_merge(package, scheduler=scheduler, outputs=outputs)
+    assert_selected_equal(source, result.entries)
+    for entry in result.entries:
+        assert entry.tensor.data_ptr() == outputs[entry.name].data_ptr()

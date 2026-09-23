@@ -349,11 +349,11 @@ CompressionPackageMeta deserialize_compression_package_meta_binary_impl(
   meta.codec_opts.cascaded_use_bp =
       read_nonnegative_int(cursor, end, "codec_opts.cascaded_use_bp");
   meta.codec_opts.bitcomp_algorithm =
-      read_nonnegative_int(cursor, end, "codec_opts.bitcomp_algorithm");
+      static_cast<BitcompAlgorithm>(read_nonnegative_int(cursor, end, "codec_opts.bitcomp_algorithm"));
   meta.codec_opts.deflate_algorithm =
-      read_nonnegative_int(cursor, end, "codec_opts.deflate_algorithm");
+      static_cast<DeflateAlgorithm>(read_nonnegative_int(cursor, end, "codec_opts.deflate_algorithm"));
   meta.codec_opts.gdeflate_algorithm =
-      read_nonnegative_int(cursor, end, "codec_opts.gdeflate_algorithm");
+      static_cast<DeflateAlgorithm>(read_nonnegative_int(cursor, end, "codec_opts.gdeflate_algorithm"));
   meta.codec_opts.ans_scheme = static_cast<ANSCompressionType>(read_u32(cursor, end));
   meta.codec_opts.checksum_mode = static_cast<ChecksumPolicy>(read_u32(cursor, end));
   meta.codec_opts.bitstream_mode = static_cast<BitstreamKind>(read_u32(cursor, end));

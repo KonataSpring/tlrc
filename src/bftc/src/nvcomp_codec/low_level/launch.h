@@ -32,7 +32,7 @@ inline void launch_low_level_compress_async(
   nvcompStatus_t* statuses = static_cast<nvcompStatus_t*>(d_statuses.buf.ptr);
   switch (opts.algorithm) {
     case CodecAlgorithm::ANS:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedANSCompressAsync(
               input_ptrs,
               input_sizes,
@@ -48,7 +48,7 @@ inline void launch_low_level_compress_async(
           "nvcompBatchedANSCompressAsync failed");
       break;
     case CodecAlgorithm::BITCOMP:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedBitcompCompressAsync(
               input_ptrs,
               input_sizes,
@@ -64,7 +64,7 @@ inline void launch_low_level_compress_async(
           "nvcompBatchedBitcompCompressAsync failed");
       break;
     case CodecAlgorithm::CASCADED:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedCascadedCompressAsync(
               input_ptrs,
               input_sizes,
@@ -80,7 +80,7 @@ inline void launch_low_level_compress_async(
           "nvcompBatchedCascadedCompressAsync failed");
       break;
     case CodecAlgorithm::DEFLATE:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedDeflateCompressAsync(
               input_ptrs,
               input_sizes,
@@ -96,7 +96,7 @@ inline void launch_low_level_compress_async(
           "nvcompBatchedDeflateCompressAsync failed");
       break;
     case CodecAlgorithm::GDEFLATE:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedGdeflateCompressAsync(
               input_ptrs,
               input_sizes,
@@ -112,7 +112,7 @@ inline void launch_low_level_compress_async(
           "nvcompBatchedGdeflateCompressAsync failed");
       break;
     case CodecAlgorithm::LZ4:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedLZ4CompressAsync(
               input_ptrs,
               input_sizes,
@@ -128,7 +128,7 @@ inline void launch_low_level_compress_async(
           "nvcompBatchedLZ4CompressAsync failed");
       break;
     case CodecAlgorithm::SNAPPY:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedSnappyCompressAsync(
               input_ptrs,
               input_sizes,
@@ -144,7 +144,7 @@ inline void launch_low_level_compress_async(
           "nvcompBatchedSnappyCompressAsync failed");
       break;
     case CodecAlgorithm::ZSTD:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedZstdCompressAsync(
               input_ptrs,
               input_sizes,
@@ -187,7 +187,7 @@ inline void launch_low_level_decompress_async(
   nvcompStatus_t* statuses = static_cast<nvcompStatus_t*>(d_statuses.buf.ptr);
   switch (opts.algorithm) {
     case CodecAlgorithm::ANS:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedANSDecompressAsync(
               comp_ptrs,
               comp_sizes,
@@ -203,7 +203,7 @@ inline void launch_low_level_decompress_async(
           "nvcompBatchedANSDecompressAsync failed");
       break;
     case CodecAlgorithm::BITCOMP:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedBitcompDecompressAsync(
               comp_ptrs,
               comp_sizes,
@@ -219,7 +219,7 @@ inline void launch_low_level_decompress_async(
           "nvcompBatchedBitcompDecompressAsync failed");
       break;
     case CodecAlgorithm::CASCADED:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedCascadedDecompressAsync(
               comp_ptrs,
               comp_sizes,
@@ -235,7 +235,7 @@ inline void launch_low_level_decompress_async(
           "nvcompBatchedCascadedDecompressAsync failed");
       break;
     case CodecAlgorithm::DEFLATE:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedDeflateDecompressAsync(
               comp_ptrs,
               comp_sizes,
@@ -251,7 +251,7 @@ inline void launch_low_level_decompress_async(
           "nvcompBatchedDeflateDecompressAsync failed");
       break;
     case CodecAlgorithm::GDEFLATE:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedGdeflateDecompressAsync(
               comp_ptrs,
               comp_sizes,
@@ -267,7 +267,7 @@ inline void launch_low_level_decompress_async(
           "nvcompBatchedGdeflateDecompressAsync failed");
       break;
     case CodecAlgorithm::LZ4:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedLZ4DecompressAsync(
               comp_ptrs,
               comp_sizes,
@@ -283,7 +283,7 @@ inline void launch_low_level_decompress_async(
           "nvcompBatchedLZ4DecompressAsync failed");
       break;
     case CodecAlgorithm::SNAPPY:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedSnappyDecompressAsync(
               comp_ptrs,
               comp_sizes,
@@ -299,7 +299,7 @@ inline void launch_low_level_decompress_async(
           "nvcompBatchedSnappyDecompressAsync failed");
       break;
     case CodecAlgorithm::ZSTD:
-      check_nvcomp_status(
+      check_nvcomp(
           nvcompBatchedZstdDecompressAsync(
               comp_ptrs,
               comp_sizes,

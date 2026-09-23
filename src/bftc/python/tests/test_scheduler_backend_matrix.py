@@ -6,7 +6,8 @@ import torch
 import bftc
 from test_utils import (
     assert_selected_equal, layer_names_for, make_bit_tensor,
-    make_codec, make_sample_tensors, make_scheduler,
+    make_codec, make_sample_tensors, make_scheduler, make_tail_bit_tensors,
+    rebuild_package_with_binary_meta,
 )
 
 
@@ -137,3 +138,40 @@ def test_empty_exp_entries_in_shared_and_empty_payloads(mode, backend, reuse, lo
                 selection={"tensor_names": list(empty), "decompress_all": False},
             )
             assert_selected_equal(empty, selected.entries)
+
+
+@pytest.mark.parametrize("mode", ["exp", "sm", "both", "direct"])
+@pytest.mark.parametrize("execution", [
+    bftc.ExecutionMode.SEQUENTIAL, bftc.ExecutionMode.MULTI_STREAM,
+])
+def test_tensor_group_order_pairing_and_assembly_bounds(mode, execution):
+    source = make_tail_bit_tensors()
+    scheduler = make_scheduler(execution=execution)
+    result = bftc.tensors_split_compress(
+        source, compression_mode=mode, scheduler=scheduler, generate_report=True)
+    package = rebuild_package_with_binary_meta(result.package)
+    restored = bftc.tensors_decompress_merge(
+        package, scheduler=scheduler, generate_report=True)
+    assert_selected_equal(source, restored.entries)
+    assert [m.name for m in result.report.per_tensor] == list(source)
+    expected_tasks = 15 * (2 if mode == "both" else 1)
+    for report in (result.report, restored.report):
+        assert report.batch_planner.task_count == expected_tasks
+        planner = report.batch_planner
+        assert planner.stream_count == 1  # GPU-resident inputs need no transfer stream.
+        batches = planner.planned_batches
+        assert all(0 <= batch.stream_index < planner.stream_count for batch in batches)
+        assert sorted(index for batch in batches for index in batch.tensor_indices) == [
+            index for index, tensor in enumerate(source.values()) if tensor.numel()
+        ]
+        assert sum(b.tensor_count for b in batches) == 15
+        if execution == bftc.ExecutionMode.SEQUENTIAL:
+            assert all(b.tensor_count == 1 for b in batches)
+        if mode == "both":
+            assert all(b.end - b.begin == 2 * b.tensor_count for b in batches)
+    assert result.report.batch_planner.estimated_final_exp_payload_bytes >= package.meta.exp_payload_bytes
+    assert result.report.batch_planner.estimated_final_sm_payload_bytes >= package.meta.sm_payload_bytes
+    assert result.report.batch_planner.estimated_package_assembly_peak_bytes >= (
+        result.report.batch_planner.estimated_retained_exp_output_bytes
+        + result.report.batch_planner.estimated_final_exp_payload_bytes
+    )

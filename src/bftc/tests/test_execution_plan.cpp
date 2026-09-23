@@ -38,13 +38,13 @@ void pure_planner_checks() {
     memory.retained_output_bytes = 10;
     plan.batches.push_back({i, {0, 1, memory}, {i}});
   }
-  pl::schedule_execution_rounds(plan, true);
+  pl::schedule_execution_rounds(plan, pl::BatchMemoryOperation::COMPRESS);
   require(plan.rounds.size() == 2, "global budget must serialize batches");
   require(plan.rounds[0].peak_bytes == 70 && plan.rounds[1].peak_bytes == 80,
           "previous outputs remain resident");
   require(plan.assembly_peak_bytes == 54, "assembly includes retained and final output overlap");
   plan.budget = 20;
-  pl::schedule_execution_rounds(plan, true);
+  pl::schedule_execution_rounds(plan, pl::BatchMemoryOperation::COMPRESS);
   require(plan.rounds.size() == 2 && plan.rounds[0].batches.size() == 1,
           "oversized single group must advance alone");
   // Different codec sessions on the same worker retain separate workspaces.
@@ -54,7 +54,7 @@ void pure_planner_checks() {
     b.range.breakdown.retained_workspace_bytes = 7;
     b.range.breakdown.non_workspace_variable_bytes = 53;
   }
-  pl::schedule_execution_rounds(plan, true);
+  pl::schedule_execution_rounds(plan, pl::BatchMemoryOperation::COMPRESS);
   require(plan.rounds.back().workspace_after == 14, "session workspace must not be conflated");
   require(plan.assembly_peak_bytes == 54, "assembly retires session workspaces");
 }
@@ -239,7 +239,7 @@ void gpu_checks() {
   auto req = request(input.ptr);
   auto tensor_plan = pl::make_tensor_plan(req, false);
   auto meta = top::package::build_representation_meta(req, tensor_plan);
-  auto plan = pl::make_execution_plan(meta, req.scheduler_opts, nullptr, true, false);
+  auto plan = pl::make_execution_plan(meta, req.scheduler_opts, nullptr, pl::BatchMemoryOperation::COMPRESS, false);
   require(plan.batches.size() == 1 && plan.batches[0].groups.size() == 2,
           "one complete-group batch");
   require(plan.runs[0].jobs.size() == 4, "BOTH pairs are in the same run");
@@ -357,13 +357,13 @@ void gpu_checks() {
   req.tensors[1].precision = TensorPrecision::FP16;
   req.tensors[1].storage_byte_size = 66;
   meta = top::package::build_representation_meta(req, pl::make_tensor_plan(req, false));
-  plan = pl::make_execution_plan(meta, req.scheduler_opts, nullptr, true, false);
+  plan = pl::make_execution_plan(meta, req.scheduler_opts, nullptr, pl::BatchMemoryOperation::COMPRESS, false);
   require(plan.runs.size() == 2, "DIRECT effective input types must use separate codec runs");
   require(plan.runs[0].options.codec_opts.data_type != plan.runs[1].options.codec_opts.data_type,
           "DIRECT type key");
-  const auto aligned_direct = pl::make_execution_plan(meta, req.scheduler_opts, nullptr, true,
+  const auto aligned_direct = pl::make_execution_plan(meta, req.scheduler_opts, nullptr, pl::BatchMemoryOperation::COMPRESS,
                                                       false, {}, {0, 0});
-  const auto misaligned_direct = pl::make_execution_plan(meta, req.scheduler_opts, nullptr, true,
+  const auto misaligned_direct = pl::make_execution_plan(meta, req.scheduler_opts, nullptr, pl::BatchMemoryOperation::COMPRESS,
                                                          false, {}, {1, 1});
   for (std::size_t i = 0; i < aligned_direct.batches.size(); ++i) {
     require(aligned_direct.batches[i].range.breakdown.exp_tmp_bytes == 0,

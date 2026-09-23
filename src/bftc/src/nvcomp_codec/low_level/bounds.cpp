@@ -8,29 +8,6 @@
 
 namespace bftc::nvcomp_codec::low_level {
 
-std::size_t low_level_max_chunk_bytes(CodecAlgorithm algorithm) {
-  switch (algorithm) {
-    case CodecAlgorithm::ANS:
-      return nvcompANSCompressionMaxAllowedChunkSize;
-    case CodecAlgorithm::BITCOMP:
-      return nvcompBitcompCompressionMaxAllowedChunkSize;
-    case CodecAlgorithm::CASCADED:
-      return nvcompCascadedCompressionMaxAllowedChunkSize;
-    case CodecAlgorithm::DEFLATE:
-      return 65536;
-    case CodecAlgorithm::GDEFLATE:
-      return 65536;
-    case CodecAlgorithm::LZ4:
-      return nvcompLZ4CompressionMaxAllowedChunkSize;
-    case CodecAlgorithm::SNAPPY:
-      return nvcompSnappyCompressionMaxAllowedChunkSize;
-    case CodecAlgorithm::ZSTD:
-      return 1u << 24;
-    default:
-      throw_invalid("unsupported algorithm for LOW_LEVEL");
-  }
-}
-
 std::size_t low_level_chunk_count_for_bytes(std::size_t bytes, std::size_t chunk_size) {
   return ceil_div_nonzero(bytes, std::max<std::size_t>(1, chunk_size));
 }

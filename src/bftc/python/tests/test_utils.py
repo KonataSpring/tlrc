@@ -94,16 +94,16 @@ def make_codec(algorithm: object) -> object:
     if algorithm == bftc.CodecAlgorithm.ANS:
         codec.ans_scheme = bftc.ANSCompressionType.RANS
     elif algorithm == bftc.CodecAlgorithm.BITCOMP:
-        codec.bitcomp_algorithm = 0
+        codec.bitcomp_algorithm = bftc.BitcompAlgorithm.DEFAULT
     elif algorithm == bftc.CodecAlgorithm.CASCADED:
-        codec.cascaded_internal_chunk_bytes = 2048
+        codec.cascaded_internal_chunk_bytes = 4096
         codec.cascaded_rles = 1
         codec.cascaded_deltas = 1
         codec.cascaded_use_bp = 1
     elif algorithm == bftc.CodecAlgorithm.DEFLATE:
-        codec.deflate_algorithm = 1
+        codec.deflate_algorithm = bftc.DeflateAlgorithm.LOW_COMPRESSION
     elif algorithm == bftc.CodecAlgorithm.GDEFLATE:
-        codec.gdeflate_algorithm = 1
+        codec.gdeflate_algorithm = bftc.DeflateAlgorithm.LOW_COMPRESSION
 
     return codec
 
@@ -178,3 +178,11 @@ def rebuild_package_with_binary_meta(package: object) -> object:
     rebuilt.sm_payload = package.sm_payload
     rebuilt.meta = bftc.deserialize_compression_package_meta_binary(meta_bytes)
     return rebuilt
+
+
+def make_tail_bit_tensors(device: str | torch.device = "cuda") -> dict[str, torch.Tensor]:
+    return {
+        f"layer{i}.n{n}": make_bit_tensor(dtype, n, device)
+        for i, dtype in enumerate(FLOAT_DTYPES)
+        for n in (0, 1, 7, 33)
+    }

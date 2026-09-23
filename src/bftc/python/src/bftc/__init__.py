@@ -33,6 +33,8 @@ DataType = _C.DataType
 ChecksumPolicy = _C.ChecksumPolicy
 BitstreamKind = _C.BitstreamKind
 ANSCompressionType = _C.ANSCompressionType
+BitcompAlgorithm = _C.BitcompAlgorithm
+DeflateAlgorithm = _C.DeflateAlgorithm
 BatchedCodecBackend = _C.BatchedCodecBackend
 VerifyStatus = _C.VerifyStatus
 ExecutionMode = _C.ExecutionMode
@@ -66,6 +68,8 @@ shutdown_workspace_pool = _C.shutdown_workspace_pool
 __all__ = [
     "shutdown_workspace_pool",
     "ANSCompressionType",
+    "BitcompAlgorithm",
+    "DeflateAlgorithm",
     "BatchPlannerBatchReport",
     "BatchPlannerReport",
     "BatchedCodecBackend",
