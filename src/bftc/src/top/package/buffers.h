@@ -1,11 +1,17 @@
 #pragma once
 #include "bftc/bftc.h"
 namespace bftc::top::package {
-CompressionPackage move_compression_package_to_location(
-    CompressionPackage&& pkg, MemoryLocation dst_location, cudaStream_t stream,
-    bool pinned_host, bool collect_metrics, double& write_ms_accumulator);
+struct PayloadCopy {
+  const std::uint8_t* source = nullptr;
+  std::size_t bytes = 0, offset = 0;
+  const void* allocation = nullptr;
+};
+// Adjacent copies may include initialized codec alignment gaps only when they
+// share the same owning allocation and the source/destination layouts match.
+void copy_payload_to_host(const std::vector<PayloadCopy>&, OwnedBuffer&, cudaStream_t);
 // Final payload ownership never enters the stream-ordered workspace pool.
 OwnedBuffer allocate_package_device_buffer(std::size_t bytes, cudaStream_t stream, int gpu);
+OwnedBuffer adopt_package_device_buffer(DeviceBuffer& allocation, std::size_t logical_bytes, int gpu);
 OwnedBuffer allocate_package_payload_buffer(
     const PackageBufferAllocator& allocator, PackagePayloadKind kind,
     std::size_t bytes, MemoryLocation location, cudaStream_t stream, int gpu,

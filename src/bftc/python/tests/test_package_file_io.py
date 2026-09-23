@@ -18,7 +18,7 @@ pytestmark = [pytest.mark.cuda, pytest.mark.skipif(
 def _make_cuda_package() -> tuple[object, dict[str, torch.Tensor]]:
     inputs = make_sample_tensors("cuda")
     scheduler = bftc.SchedulerOptions()
-    scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
+    scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
     scheduler.batched_codec_backend = bftc.BatchedCodecBackend.LOW_LEVEL
     scheduler.workspace_reuse = 1
     scheduler.use_default_stream = 1

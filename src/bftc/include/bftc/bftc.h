@@ -29,7 +29,7 @@ enum class CompressionMode {
 
 enum class ExecutionMode {
   SEQUENTIAL = 0,
-  SINGLE_STREAM = 1,
+  // Value 1 (retired SINGLE_STREAM) is not accepted.
   MULTI_STREAM = 2
 };
 
@@ -96,9 +96,14 @@ struct SplitMergeOptions {
 };
 
 struct SchedulerOptions {
-  ExecutionMode execution_mode = ExecutionMode::SINGLE_STREAM;
-
-  std::size_t max_concurrent_streams = 0;
+  ExecutionMode execution_mode = ExecutionMode::MULTI_STREAM;
+  // Disable only lookahead/transfer overlap, retaining the same batched compute
+  // and pinned staging mechanisms. Does not restore the retired SINGLE_STREAM.
+  int enable_input_prefetch = 1;
+  // Fraction of available CPU RAM reserved for the two reusable pinned windows.
+  double pinned_memory_fraction = 0.90;
+  // Per CPU bounce window; supported requested sizes are 64/128/256/512 MiB.
+  std::size_t input_staging_window_bytes = 128ull * 1024ull * 1024ull;
 
   // Fraction of current free GPU memory available to auto byte-aware batching.
   double batch_memory_fraction = 0.90;
@@ -107,7 +112,7 @@ struct SchedulerOptions {
 
   // Defaults to disabled to minimize peak memory. When enabled, bftc
   // may keep stream-ordered internal temporary workspaces between batches.
-  // For HIGH_LEVEL compression this includes temporary max-bound compressed outputs:
+  // Temporary codec buffers can be retained in the workspace pool:
   //   acquire from the workspace buffer pool, release with the producing stream,
   //   and keep final package payloads outside the pool.
   // It does not change package ownership or make final EXP/SM payloads reusable.
@@ -373,8 +378,51 @@ struct BatchPlannerBatchReport {
 };
 
 struct BatchPlannerReport {
+  double runtime_planning_ms = 0;
+  double resource_query_ms = 0;
+  std::size_t batch_estimate_evaluations = 0;
+  std::size_t host_available_bytes = 0;
+  std::size_t host_staging_budget_bytes = 0;
+  std::size_t planned_pinned_window_bytes = 0;
+  std::size_t requested_pinned_window_bytes = 0;
+  std::size_t effective_pinned_window_bytes = 0;
+  std::string pinned_window_limit_reason;
+  std::string input_slot_fallback_reason;
+  std::size_t input_slot_count = 0;
+  std::size_t input_slot_reuse_count = 0;
+  std::size_t input_slot_growth_count = 0;
+  std::size_t input_slot_fallback_count = 0;
+  std::vector<std::size_t> input_slot_capacities;
+  double pageable_fill_ms = 0.0;
+  double pinned_window_wait_ms = 0.0;
+  std::size_t lookahead_reserve_bytes = 0;
+  int dma_async_engine_count = 0;
+  bool host_cgroup_limited = false;
+  std::size_t input_h2d_calls = 0;
+  std::size_t input_h2d_bytes = 0;
+  std::size_t input_staging_padding_bytes = 0;
+  std::size_t pageable_staging_copy_bytes = 0;
+  std::size_t pinned_staging_allocation_count = 0;
+  std::size_t pinned_staging_retry_count = 0;
+  std::size_t pinned_window_wait_count = 0;
+  std::size_t prefetched_batch_count = 0;
+  std::size_t prefetch_deferred_count = 0;
+  std::size_t pinned_staging_peak_bytes = 0;
+  std::size_t staging_peak_bytes = 0;
+  std::size_t output_staging_peak_bytes = 0;
+  std::size_t restore_progress_completions = 0;
+  std::size_t restore_decode_lease_release_count = 0;
+  std::size_t restore_merge_lease_release_count = 0;
+  std::size_t adopted_payload_bytes = 0;
+  std::size_t assembly_device_copy_bytes = 0;
+  // Conservatively includes already-enqueued frees whose events are not ready.
+  std::size_t staging_bytes_at_assembly = 0;
+  std::size_t retired_session_bytes = 0;
+  std::size_t retained_output_capacity_bytes = 0;
+  std::size_t assembly_required_additional_bytes = 0;
+  std::size_t memory_admission_replans = 0;
   int enabled = 0;
-  ExecutionMode execution_mode = ExecutionMode::SINGLE_STREAM;
+  ExecutionMode execution_mode = ExecutionMode::MULTI_STREAM;
 
   std::size_t task_count = 0;
   std::size_t stream_count = 0;

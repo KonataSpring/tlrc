@@ -1,8 +1,11 @@
 #pragma once
 
 #include "top/planner/batch_memory_planner.h"
+#include <deque>
+#include <map>
 #include "top/planner/plan_types.h"
 #include "nvcomp_codec/common/batched_internal.h"
+#include "common/host_memory.h"
 
 namespace bftc::top::planner {
 
@@ -21,11 +24,11 @@ struct TensorGroup {
   TensorPartDescriptor descriptor;
   bool split = false;
   std::vector<PartPlan> parts;
-  std::size_t worker = 0;
-  std::size_t cost = 0;
+  std::size_t staging_bytes = 0;
+  std::size_t output_staging_bytes = 0;
 };
 
-// Each run has one effective codec configuration and one worker. The package
+// Each run has one effective codec configuration on the sole compute stream. The package
 // contract gives BOTH the same CHAR codec on both fields, so a group never
 // crosses runs. DIRECT groups may use different input types.
 struct CodecRun {
@@ -34,18 +37,18 @@ struct CodecRun {
   BatchMemoryPlanner planner;
   std::vector<std::size_t> indices;
   std::vector<std::size_t> group_ends;
-  std::size_t worker = 0;
   std::size_t alignment = alignof(std::max_align_t);
   std::size_t io_alignment = 1;
+  mutable std::map<std::pair<std::size_t, std::size_t>, BatchMemoryEstimateBreakdown> range_estimates;
 };
 
 struct BatchPlan {
   std::size_t run = 0;
-  std::size_t worker = 0;
   BatchMemoryBatchEstimate range;
   std::vector<std::size_t> groups;
   std::size_t estimated_total_bytes = 0;
   std::size_t retry_depth = 0;
+  std::size_t staging_bytes = 0;
 };
 
 struct ExecutionRound {
@@ -64,7 +67,16 @@ struct ExecutionPlan {
   std::vector<CodecRun> runs;
   std::vector<BatchPlan> batches;
   std::vector<ExecutionRound> rounds;
-  std::size_t workers = 1;
+  bool prefetch = false;
+  bool reuse_split_input = false;
+  bool host_compressed_output = false;
+  bool one_group_per_batch = false;
+  mutable std::size_t estimate_evaluations = 0;
+  common::HostMemorySnapshot host_memory;
+  std::size_t host_staging_budget = 0;
+  std::size_t pinned_window_bytes = 0;
+  std::size_t lookahead_reserve_bytes = 0;
+  int dma_async_engine_count = 0;
   std::size_t budget = 0;
   std::size_t free_bytes = 0;
   std::size_t total_bytes = 0;
@@ -80,11 +92,37 @@ struct ExecutionPlan {
 
 InternalSplitCompressPlan make_tensor_plan(const CompressTensorViewsRequest&, bool metrics);
 ExecutionPlan make_execution_plan(const CompressionPackageMeta&, const SchedulerOptions&,
-                                  cudaStream_t, bool compress, bool metrics);
+                                  cudaStream_t, bool compress, bool metrics,
+                                  const std::vector<std::size_t>& staging_bytes = {},
+                                  const std::vector<std::uintptr_t>& direct_addresses = {},
+                                  const std::vector<std::size_t>& output_staging_bytes = {},
+                                  bool host_compressed_output = false);
 
-// Deterministic policy, also exercised with synthetic costs and estimates.
-std::vector<std::size_t> assign_group_workers(const std::vector<std::size_t>& costs,
-                                              std::size_t workers);
+// One compute batch per reported step; no concurrent compute workers.
 void schedule_execution_rounds(ExecutionPlan&, bool compress);
+struct RuntimeMemorySnapshot {
+  std::size_t free_bytes = 0;
+  std::size_t live_owned_bytes = 0;
+  std::vector<BatchMemoryRetainedWorkspace> sessions;
+  // Persistent physical capacity already charged in live_owned_bytes.
+  std::size_t reusable_staging_bytes = 0;
+  std::size_t spare_staging_bytes = 0;
+};
+struct BatchAdmission {
+  std::vector<BatchPlan> batches;
+  std::size_t additional_bytes = 0;
+  std::size_t minimum_required_bytes = 0;
+  std::size_t split_count = 0;
+};
+using PendingBatches = std::deque<BatchPlan>;
+PendingBatches pending_batches(const ExecutionPlan&);
+bool has_pending_batches(const PendingBatches&);
+std::size_t batch_allocation_reservation(const BatchPlan&, const BatchMemoryRetainedWorkspace&);
+BatchAdmission admit_batch(const ExecutionPlan&, PendingBatches&,
+                                       const RuntimeMemorySnapshot&, std::size_t staged_credit = 0);
+bool prepare_prefetch(const ExecutionPlan&, PendingBatches&, const RuntimeMemorySnapshot&,
+                       const BatchPlan& current, std::size_t current_reservation,
+                       std::size_t resident_capacity);
+std::size_t assembly_allocation_reservation(std::size_t final_bytes, std::size_t scratch_bytes);
 std::vector<BatchPlan> bisect_batch(const ExecutionPlan&, const BatchPlan&);
 }  // namespace bftc::top::planner

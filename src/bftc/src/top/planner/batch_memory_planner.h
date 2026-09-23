@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -21,7 +22,9 @@ struct BatchMemoryTask {
   std::size_t exp_logical_bytes = 0;
   std::size_t sm_logical_bytes = 0;
   std::size_t exp_stored_bytes = 0;
+  bool needs_arena = true;
 };
+struct BatchMemoryIndex;
 
 struct BatchMemoryPlanner {
   BatchMemoryOperation operation = BatchMemoryOperation::COMPRESS;
@@ -30,9 +33,14 @@ struct BatchMemoryPlanner {
   std::vector<BatchMemoryTask> tasks;
   std::vector<std::size_t> compress_output_bound_bytes;
   std::vector<std::uint8_t> compress_output_bound_sources;
+  std::vector<std::size_t> intermediate_slab_bounds;
   mutable std::unordered_map<std::string, std::size_t> workspace_cache;
   std::size_t arena_alignment = alignof(std::max_align_t);
+  std::shared_ptr<const BatchMemoryIndex> range_index;
 };
+// Build after tasks, ordering and alignment are finalized; indexed inputs remain
+// immutable for the lifetime of this per-operation planner.
+void prepare_batch_memory_index(BatchMemoryPlanner&, const std::vector<std::size_t>&);
 
 struct BatchMemoryRetainedWorkspace {
   std::size_t codec_bytes = 0;
@@ -98,12 +106,6 @@ BatchMemoryRetainedWorkspace merge_retained_workspace(
 std::size_t retained_workspace_total_bytes(
     const BatchMemoryRetainedWorkspace& retained);
 
-std::vector<BatchMemoryBatchEstimate> build_byte_budget_batch_estimates(
-    const BatchMemoryPlanner& planner,
-    const std::vector<std::size_t>& task_indices,
-    std::size_t byte_budget,
-    const std::vector<std::size_t>& group_ends = {},
-    bool one_group_per_batch = false);
 
 
 } // namespace bftc::top::planner

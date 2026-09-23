@@ -104,6 +104,14 @@ void validate_split_merge_options(const SplitMergeOptions& opts) {
 }
 
 void validate_scheduler_options(const SchedulerOptions& opts) {
+  if (opts.enable_input_prefetch != 0 && opts.enable_input_prefetch != 1)
+    common::throw_invalid("scheduler_opts.enable_input_prefetch must be 0 or 1");
+  const auto window = opts.input_staging_window_bytes;
+  constexpr std::size_t mib = 1024ull * 1024ull;
+  if (window != 64 * mib && window != 128 * mib && window != 256 * mib && window != 512 * mib)
+    common::throw_invalid("scheduler_opts.input_staging_window_bytes must be 64, 128, 256 or 512 MiB");
+  if (!(opts.pinned_memory_fraction > 0.0 && opts.pinned_memory_fraction <= 1.0))
+    common::throw_invalid("scheduler_opts.pinned_memory_fraction must be in (0, 1]");
   if (opts.workspace_reuse != 0 && opts.workspace_reuse != 1) {
     common::throw_invalid("scheduler_opts.workspace_reuse must be 0 or 1");
   }
@@ -118,18 +126,16 @@ void validate_scheduler_options(const SchedulerOptions& opts) {
   }
   switch (opts.execution_mode) {
     case ExecutionMode::SEQUENTIAL:
-    case ExecutionMode::SINGLE_STREAM:
     case ExecutionMode::MULTI_STREAM:
       break;
     default:
-      common::throw_invalid("scheduler_opts.execution_mode must be SEQUENTIAL, SINGLE_STREAM, or MULTI_STREAM");
+      common::throw_invalid("scheduler_opts.execution_mode must be SEQUENTIAL or MULTI_STREAM; retired values are rejected");
   }
   switch (opts.batched_codec_backend) {
-    case BatchedCodecBackend::HIGH_LEVEL:
     case BatchedCodecBackend::LOW_LEVEL:
       break;
     default:
-      common::throw_invalid("scheduler_opts.batched_codec_backend must be HIGH_LEVEL or LOW_LEVEL");
+      common::throw_invalid("scheduler_opts.batched_codec_backend must be LOW_LEVEL");
   }
 }
 

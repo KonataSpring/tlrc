@@ -15,7 +15,10 @@ from test_utils import (
 
 def test_public_default_options_match_core_policy() -> None:
     scheduler = bftc.SchedulerOptions()
-    assert scheduler.execution_mode == bftc.ExecutionMode.SINGLE_STREAM
+    assert scheduler.execution_mode == bftc.ExecutionMode.MULTI_STREAM
+    assert scheduler.enable_input_prefetch == 1
+    assert scheduler.pinned_memory_fraction == 0.90
+    assert scheduler.input_staging_window_bytes == 128 * 1024**2
     assert scheduler.batched_codec_backend == bftc.BatchedCodecBackend.LOW_LEVEL
     assert scheduler.workspace_reuse == 0
     assert bftc.CompressionPackageMeta().version == 6
@@ -52,7 +55,7 @@ def test_default_split_compress_uses_cuda_output_and_low_level_backend() -> None
     assert compressed.report is not None
     assert compressed.package.meta.compression_mode == bftc.CompressionMode.EXP
     assert compressed.report.batch_planner.execution_mode == (
-        bftc.ExecutionMode.SINGLE_STREAM
+        bftc.ExecutionMode.MULTI_STREAM
     )
     assert compressed.report.codec_runtime_info.requested_batched_backend == (
         bftc.BatchedCodecBackend.LOW_LEVEL

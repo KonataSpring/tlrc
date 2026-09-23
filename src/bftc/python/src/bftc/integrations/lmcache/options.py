@@ -9,13 +9,15 @@ _OPTION_KEYS = {
     "compression_mode",
     "algorithm",
     "batch_memory_fraction",
+    "pinned_memory_fraction",
+    "input_staging_window_bytes",
+    "enable_input_prefetch",
     "batched_codec_backend",
     "chunk_size",
     "codec_chunk_size",
     "execution_mode",
     "generate_report",
     "gpu",
-    "max_concurrent_streams",
     "workspace_reuse",
 }
 
@@ -78,28 +80,33 @@ def _make_options(kwargs: dict[str, object]) -> _BftcBlobOptions:
 
     scheduler = _bftc.SchedulerOptions()
     scheduler.execution_mode = _enum_value(
-        _bftc.ExecutionMode, kwargs.get("execution_mode", "SINGLE_STREAM")
+        _bftc.ExecutionMode, kwargs.get("execution_mode", "MULTI_STREAM")
     )
     if "batched_codec_backend" in kwargs:
         scheduler.batched_codec_backend = _enum_value(
             _bftc.BatchedCodecBackend, kwargs["batched_codec_backend"]
         )
+    if scheduler.batched_codec_backend != _bftc.BatchedCodecBackend.LOW_LEVEL:
+        raise ValueError("Unsupported or retired BFTC codec backend")
     # Default to the event-guarded workspace pool: it removes the per-call
     # cudaMalloc/cudaFree of split scratch and staging buffers, whose implicit
     # device-wide synchronization serializes otherwise-independent streams.
     scheduler.workspace_reuse = int(_binary_flag(kwargs, "workspace_reuse", True))
+    scheduler.enable_input_prefetch = int(_binary_flag(kwargs, "enable_input_prefetch", True))
+    scheduler.pinned_memory_fraction = float(kwargs.get("pinned_memory_fraction", 0.90))
+    window = kwargs.get("input_staging_window_bytes", 128 * 1024**2)
+    if isinstance(window, bool) or not isinstance(window, int) or window not in {
+        size * 1024**2 for size in (64, 128, 256, 512)
+    }:
+        raise ValueError("input_staging_window_bytes must be 64, 128, 256 or 512 MiB")
+    scheduler.input_staging_window_bytes = window
+    if not (0.0 < scheduler.pinned_memory_fraction <= 1.0):
+        raise ValueError("bftc LMCache pinned_memory_fraction must be in (0, 1]")
     scheduler.batch_memory_fraction = float(kwargs.get("batch_memory_fraction", 0.90))
     if not (0.0 < scheduler.batch_memory_fraction <= 1.0):
         raise ValueError(
             "bftc LMCache batch_memory_fraction must be in (0, 1]"
         )
-    if "max_concurrent_streams" in kwargs:
-        max_streams = int(kwargs["max_concurrent_streams"])
-        if max_streams < 0:
-            raise ValueError(
-                "bftc LMCache max_concurrent_streams must be non-negative"
-            )
-        scheduler.max_concurrent_streams = max_streams
 
     gpu_value = kwargs.get("gpu")
     gpu = int(torch.cuda.current_device() if gpu_value is None else gpu_value)
@@ -120,7 +127,9 @@ def _scheduler_with_external_stream(scheduler: Any, external_stream: int) -> Any
         raise ValueError("external_stream must be a non-zero CUDA stream handle")
     cloned = _bftc.SchedulerOptions()
     cloned.execution_mode = scheduler.execution_mode
-    cloned.max_concurrent_streams = scheduler.max_concurrent_streams
+    cloned.enable_input_prefetch = scheduler.enable_input_prefetch
+    cloned.pinned_memory_fraction = scheduler.pinned_memory_fraction
+    cloned.input_staging_window_bytes = scheduler.input_staging_window_bytes
     cloned.batch_memory_fraction = scheduler.batch_memory_fraction
     cloned.batched_codec_backend = scheduler.batched_codec_backend
     cloned.workspace_reuse = scheduler.workspace_reuse

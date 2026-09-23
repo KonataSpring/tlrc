@@ -157,7 +157,7 @@ def main() -> int:
                                 rows = [weight.run_one_raw_flow(model_dir=model_dir, **common)]
                             else:
                                 rows = weight.run_one_bftc_flow(**common, algorithm_name=case["algorithm"],
-                                    chunk_size_override=case["codec_chunk_size"], execution_mode="single_stream",
+                                    chunk_size_override=case["codec_chunk_size"], execution_mode="multi_stream",
                                     batched_codec_backend="low_level", package_loader="cpp_mmap")
                         else:
                             rows = []
@@ -169,7 +169,7 @@ def main() -> int:
                                 else:
                                     rows.append(kv.run_one_compressed_flow(**common,
                                         algorithm_name=case["algorithm"], chunk_size=case["codec_chunk_size"],
-                                        backend="low_level", execution_mode="single_stream", package_loader="cpp_mmap"))
+                                        backend="low_level", execution_mode="multi_stream", package_loader="cpp_mmap"))
                         window_end_ns = time.time_ns()
                         for result in rows:
                             row = {**asdict(result), "case_id": identity, "physical_tier": case["tier"],

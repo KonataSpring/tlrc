@@ -8,6 +8,9 @@
 namespace bftc::python {
 
 void bind_ops(py::module_& m) {
+  m.def("shutdown_workspace_pool", &bftc::shutdown_workspace_pool,
+        py::call_guard<py::gil_scoped_release>(),
+        "Release cached native workspaces at a quiescent operation boundary.");
   m.def(
       "_tensors_split_compress",
       [](const py::object& entries,

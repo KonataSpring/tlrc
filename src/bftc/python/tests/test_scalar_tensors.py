@@ -82,11 +82,10 @@ def test_scalar_binary_metadata_cpu_roundtrip_and_rejection():
 @pytest.mark.cuda
 @pytest.mark.parametrize("mode", COMPRESSION_MODES)
 @pytest.mark.parametrize("execution", [
-    bftc.ExecutionMode.SEQUENTIAL, bftc.ExecutionMode.SINGLE_STREAM,
-    bftc.ExecutionMode.MULTI_STREAM,
+    bftc.ExecutionMode.SEQUENTIAL, bftc.ExecutionMode.MULTI_STREAM,
 ])
 @pytest.mark.parametrize("backend", [
-    bftc.BatchedCodecBackend.LOW_LEVEL, bftc.BatchedCodecBackend.HIGH_LEVEL,
+    bftc.BatchedCodecBackend.LOW_LEVEL,
 ])
 def test_scalar_matrix_bit_exact_metadata_and_output_reuse(mode, execution, backend):
     source = scalar_inputs("cuda")

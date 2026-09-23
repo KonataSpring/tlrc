@@ -16,9 +16,8 @@ CUDA_ONLY = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires C
 @pytest.mark.cuda
 @CUDA_ONLY
 @pytest.mark.parametrize("mode", COMPRESSION_MODES)
-@pytest.mark.parametrize("execution", [bftc.ExecutionMode.SEQUENTIAL, bftc.ExecutionMode.SINGLE_STREAM,
-                                       bftc.ExecutionMode.MULTI_STREAM])
-@pytest.mark.parametrize("backend", [bftc.BatchedCodecBackend.HIGH_LEVEL, bftc.BatchedCodecBackend.LOW_LEVEL])
+@pytest.mark.parametrize("execution", [bftc.ExecutionMode.SEQUENTIAL, bftc.ExecutionMode.MULTI_STREAM])
+@pytest.mark.parametrize("backend", [ bftc.BatchedCodecBackend.LOW_LEVEL])
 @pytest.mark.parametrize("location", ["cpu", "cuda"])
 def test_modes_mixed_precision_roundtrip(mode, execution, backend, location):
     source = make_mixed_bit_tensors("cuda")
@@ -56,7 +55,7 @@ def test_modes_mixed_precision_roundtrip(mode, execution, backend, location):
 @pytest.mark.cuda
 @CUDA_ONLY
 @pytest.mark.parametrize("algorithm", ALL_CODEC_ALGORITHMS)
-@pytest.mark.parametrize("backend", [bftc.BatchedCodecBackend.HIGH_LEVEL, bftc.BatchedCodecBackend.LOW_LEVEL])
+@pytest.mark.parametrize("backend", [ bftc.BatchedCodecBackend.LOW_LEVEL])
 def test_direct_codec_datatype_selection_and_roundtrip(algorithm, backend):
     source = make_mixed_bit_tensors("cuda")
     scheduler = make_scheduler(backend)

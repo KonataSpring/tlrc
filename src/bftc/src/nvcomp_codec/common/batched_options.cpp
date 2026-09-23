@@ -49,15 +49,15 @@ nvcompDecompressBackend_t to_nvcomp_decompress_backend(const std::string& backen
       " (expected default/cuda/gpu or hardware/hw/de)");
 }
 
-bool high_level_batched_bitstream_supported(const BatchedCodecOptions& opts) {
-  return opts.codec_opts.bitstream_mode == BitstreamKind::NVCOMP_NATIVE;
-}
+
 
 BatchedCodecBackend resolve_batched_codec_backend_checked(const BatchedCodecOptions& opts) {
-  if (opts.backend == BatchedCodecBackend::HIGH_LEVEL &&
-      !high_level_batched_bitstream_supported(opts)) {
-    throw_invalid("HIGH_LEVEL batched codec backend requires bitstream_mode=NVCOMP_NATIVE");
-  }
+  if (opts.backend != BatchedCodecBackend::LOW_LEVEL)
+    throw_invalid("unsupported codec backend (retired backend values are not accepted)");
+  if (opts.codec_opts.bitstream_mode != BitstreamKind::NVCOMP_NATIVE)
+    throw_invalid("LOW_LEVEL requires bitstream_mode=NVCOMP_NATIVE");
+  if (opts.codec_opts.checksum_mode != ChecksumPolicy::NO_CHECKSUM)
+    throw_invalid("LOW_LEVEL does not support checksum computation/verification");
   return opts.backend;
 }
 

@@ -104,12 +104,11 @@ bftc_apply_cuda_target_defaults(bftc_split_merge)
 # ------------------------------------------------------------------------------
 
 set(BFTC_CORE_SOURCES
-  src/common/device_scalar.cu
   src/common/memory.cpp
+  src/common/host_memory.cpp
   src/common/runtime_info.cpp
   src/common/workspace_pool.cpp
   src/nvcomp_codec/common/alloc_internal.cpp
-  src/nvcomp_codec/common/buffer_cleanup.cpp
   src/nvcomp_codec/common/codec_validation.cpp
   src/nvcomp_codec/common/backend.cpp
   src/nvcomp_codec/common/batched_api.cpp
@@ -120,11 +119,8 @@ set(BFTC_CORE_SOURCES
   src/nvcomp_codec/batched/compress.cpp
   src/nvcomp_codec/batched/decompress.cpp
   src/nvcomp_codec/batched/pending.cpp
-  src/nvcomp_codec/high_level/batch_output_compaction.cu
-  src/nvcomp_codec/high_level/compress.cpp
-  src/nvcomp_codec/high_level/decompress.cpp
-  src/nvcomp_codec/high_level/scratch_tracker.cpp
-  src/nvcomp_codec/high_level/session.cpp
+  src/nvcomp_codec/batched/single_buffer.cpp
+  src/nvcomp_codec/batched/output_compaction.cu
   src/nvcomp_codec/low_level/bounds.cpp
   src/nvcomp_codec/low_level/capabilities.cpp
   src/nvcomp_codec/low_level/compress.cpp
@@ -135,9 +131,13 @@ set(BFTC_CORE_SOURCES
   src/top/tensor_view.cpp
   src/top/selection.cpp
   src/top/request_validation.cpp
+  src/top/execution/memory_budget.cpp
+  src/top/execution/input_prefetch.cpp
   src/top/execution/executor.cpp
+  src/top/execution/output_staging.cpp
   src/top/execution/copy_only.cpp
   src/top/planner/execution_plan.cpp
+  src/top/planner/input_staging_layout.cpp
   src/top/planner/split_compress_plan.cpp
   src/top/planner/decompress_plan.cpp
   src/top/planner/batch_memory_planner.cpp
@@ -147,7 +147,6 @@ set(BFTC_CORE_SOURCES
   src/top/package/meta_binary.cpp
   src/top/package/package_container.cpp
   src/top/package/package_loader.cpp
-  src/top/package/staging_internal.cpp
   src/top/package/validation.cpp
 )
 
@@ -229,9 +228,19 @@ endif()
 
 option(BFTC_BUILD_CORE_TESTS "Build focused internal execution-plan acceptance checks" OFF)
 if(BFTC_BUILD_CORE_TESTS)
+  add_executable(bftc_input_prefetch_test tests/test_input_prefetch.cpp)
+  target_include_directories(bftc_input_prefetch_test PRIVATE "${BFTC_PRIVATE_INCLUDE_DIR}")
+  target_link_libraries(bftc_input_prefetch_test PRIVATE bftc::core)
+  target_link_options(bftc_input_prefetch_test PRIVATE "-Wl,--wrap=cudaMallocHost")
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "Controlled CUDA allocation failure test requires Linux linker wrapping")
   endif()
+  add_executable(bftc_memory_planning_test tests/test_memory_planning.cpp)
+  target_include_directories(bftc_memory_planning_test PRIVATE "${BFTC_PRIVATE_INCLUDE_DIR}")
+  target_link_libraries(bftc_memory_planning_test PRIVATE bftc::core)
+  target_link_options(bftc_memory_planning_test PRIVATE "-Wl,--wrap=cudaMemGetInfo"
+    "-Wl,--wrap=cudaMalloc" "-Wl,--wrap=cudaMallocAsync"
+    "-Wl,--wrap=cudaStreamSynchronize" "-Wl,--wrap=cudaEventCreateWithFlags")
   add_executable(bftc_scalar_split_test tests/test_scalar_split_merge.cpp)
   target_link_libraries(bftc_scalar_split_test PRIVATE bftc::split_merge)
   add_executable(bftc_execution_plan_test tests/test_execution_plan.cpp)

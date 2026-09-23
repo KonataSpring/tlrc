@@ -2,10 +2,10 @@
 
 #include "nvcomp_codec/common/alloc_internal.h"
 #include "nvcomp_codec/common/batched_internal.h"
-#include "nvcomp_codec/high_level/manager_types.h"
 #include "common/cuda_utils.h"
 
 #include <cuda_runtime.h>
+#include <nvcomp.h>
 
 #include <cstddef>
 #include <memory>
@@ -20,40 +20,16 @@ namespace low_level {
 class LowLevelBatchedSession;
 } // namespace low_level
 using LowLevelBatchedSession = low_level::LowLevelBatchedSession;
-namespace high_level {
-class HighLevelScratchTracker;
-} // namespace high_level
-using HighLevelScratchTracker = high_level::HighLevelScratchTracker;
-
 struct PendingBatchedCompressionImpl {
   bool completed_sync = false;
   bool finalized = false;
   bool reusable_outputs = false;
-  bool release_manager_scratch_on_finalize = true;
   int device = -1;
   cudaStream_t stream = nullptr;
   std::size_t result_count = 0;
   std::vector<std::size_t> nonzero_indices;
 
   BatchedCodecResult completed_result;
-
-  std::shared_ptr<HighLevelScratchTracker> high_level_scratch_tracker;
-  bool has_high_level_scratch_interval = false;
-  std::shared_ptr<nvcomp::nvcompManagerBase> manager;
-  std::vector<nvcomp::CompressionConfig> high_level_configs;
-  std::vector<const uint8_t*> host_uncomp_ptrs;
-  std::vector<uint8_t*> host_comp_ptrs;
-  std::vector<DeviceBuffer> owned_outputs;
-  common::DeviceBufferOwner high_level_bound_output_arena;
-  DeviceBuffer high_level_bound_output_arena_view{};
-  std::vector<std::size_t> high_level_bound_output_offsets;
-  bool high_level_bound_output_arena_session_owned = false;
-  bool high_level_aggregate_outputs = false;
-  CodecDeviceBufferOwner d_comp_sizes;
-  PinnedSizeBuffer h_comp_sizes;
-  HighLevelManagerSession* high_level_session = nullptr;
-  bool high_level_session_staging_active = false;
-  std::size_t* high_level_h_comp_sizes_ptr = nullptr;
 
   int low_level_pending = 0;
   BatchedCodecOptions low_level_opts{};
@@ -83,22 +59,9 @@ struct PendingBatchedCompressionImpl {
 struct PendingBatchedDecompressionImpl {
   bool completed_sync = false;
   bool finalized = false;
-  bool release_manager_scratch_on_finalize = true;
   int device = -1;
   cudaStream_t stream = nullptr;
   std::vector<std::size_t> nonzero_indices;
-
-  std::shared_ptr<HighLevelScratchTracker> high_level_scratch_tracker;
-  bool has_high_level_scratch_interval = false;
-  std::shared_ptr<nvcomp::nvcompManagerBase> manager;
-  std::vector<nvcomp::CompressionConfig> high_level_comp_configs;
-  std::vector<nvcomp::DecompressionConfig> high_level_decomp_configs;
-  std::vector<const uint8_t*> host_comp_ptrs;
-  std::vector<uint8_t*> host_decomp_ptrs;
-  std::vector<CodecDeviceBufferOwner> staged_comp_chunks;
-  PinnedSizeBuffer h_comp_sizes;
-  HighLevelManagerSession* high_level_session = nullptr;
-  bool high_level_session_staging_active = false;
 
   ~PendingBatchedDecompressionImpl();
 

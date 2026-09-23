@@ -12,7 +12,7 @@
 #include <map>
 #include <numeric>
 #include <limits>
-#include "nvcomp_codec/high_level/batch_output_compaction.h"
+#include "nvcomp_codec/batched/output_compaction.h"
 #include <tuple>
 
 namespace bftc::top::planner {
@@ -31,13 +31,16 @@ std::size_t add(std::size_t a, std::size_t b) {
 BatchPlan make_batch(const ExecutionPlan& plan, std::size_t run_index,
                      const BatchMemoryBatchEstimate& range) {
   const auto& run = plan.runs.at(run_index);
-  BatchPlan batch{run_index, run.worker, range, {}};
+  BatchPlan batch{run_index, range, {}};
   for (auto j = range.begin; j < range.end; ++j) {
     if (batch.groups.empty() || batch.groups.back() != run.jobs[j].tensor)
       batch.groups.push_back(run.jobs[j].tensor);
   }
   std::size_t transform_bytes = 0;
+  std::size_t output_bytes = 0;
   for (auto group : batch.groups) {
+    batch.staging_bytes = add(batch.staging_bytes, plan.groups[group].staging_bytes);
+    output_bytes = add(output_bytes, plan.groups[group].output_staging_bytes);
     if (batch.groups.size() > 1 && plan.groups[group].split)
       transform_bytes = add(transform_bytes, split_merge::batched_transform_workspace_bound(
                                                  plan.groups[group].descriptor.layout.numel()));
@@ -57,152 +60,157 @@ BatchPlan make_batch(const ExecutionPlan& plan, std::size_t run_index,
   }
   memory.non_workspace_variable_bytes =
       add(memory.non_workspace_variable_bytes, memory.variable_bytes - before);
+  // Staging is conservatively included in every batch phase; runtime releases
+  // it after the last reader. Host inputs are no longer staged before planning.
+  for (auto* phase : {&memory.split_phase_bytes, &memory.codec_phase_bytes,
+                      &memory.pack_phase_bytes, &memory.compact_phase_bytes})
+    if (*phase) *phase = add(*phase, add(batch.staging_bytes, output_bytes));
+  memory.variable_bytes = add(memory.variable_bytes, add(batch.staging_bytes, output_bytes));
+  memory.non_workspace_variable_bytes =
+      add(memory.non_workspace_variable_bytes, add(batch.staging_bytes, output_bytes));
   return batch;
 }
 }  // namespace
 
-std::vector<std::size_t> assign_group_workers(const std::vector<std::size_t>& costs,
-                                              std::size_t workers) {
-  if (workers == 0) common::throw_invalid("execution plan requires a worker");
-  std::vector<std::size_t> order(costs.size()), assigned(costs.size()), loads(workers);
-  std::iota(order.begin(), order.end(), 0);
-  std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return costs[a] > costs[b]; });
-  for (auto group : order) {
-    const auto worker =
-        static_cast<std::size_t>(std::min_element(loads.begin(), loads.end()) - loads.begin());
-    assigned[group] = worker;
-    loads[worker] = add(loads[worker], costs[group]);
-  }
-  return assigned;
-}
 
+
+namespace {
+const BatchMemoryEstimateBreakdown& range_estimate(const ExecutionPlan& plan,
+    std::size_t run_index, std::size_t begin, std::size_t end) {
+  const auto& run = plan.runs.at(run_index);
+  const auto key = std::make_pair(begin, end);
+  const auto found = run.range_estimates.find(key);
+  if (found != run.range_estimates.end()) return found->second;
+  auto estimate = estimate_batch_memory_breakdown(run.planner, run.indices, begin, end);
+  ++plan.estimate_evaluations;
+  return run.range_estimates.emplace(key, std::move(estimate)).first->second;
+}
+BatchPlan slice_batch(const ExecutionPlan& plan, const BatchPlan& batch,
+                      std::size_t first_group, std::size_t end_group) {
+  const auto& run = plan.runs.at(batch.run);
+  const auto base = static_cast<std::size_t>(std::upper_bound(run.group_ends.begin(),
+      run.group_ends.end(), batch.range.begin) - run.group_ends.begin());
+  const auto start = first_group ? run.group_ends.at(base + first_group - 1) : batch.range.begin;
+  const auto finish = end_group < batch.groups.size()
+      ? run.group_ends.at(base + end_group - 1) : batch.range.end;
+  auto out = make_batch(plan, batch.run, {start, finish,
+      range_estimate(plan, batch.run, start, finish)});
+  out.retry_depth = batch.retry_depth;
+  return out;
+}
+BatchPlan coalesce_front(const ExecutionPlan& plan, PendingBatches& pending) {
+  auto batch = pending.front();
+  if (plan.one_group_per_batch || batch.retry_depth) return batch;
+  std::size_t count = 1;
+  while (count < pending.size() && pending[count].run == batch.run &&
+         pending[count].range.begin == batch.range.end && !pending[count].retry_depth) {
+    batch.range.end = pending[count].range.end;
+    batch.groups.insert(batch.groups.end(), pending[count].groups.begin(), pending[count].groups.end());
+    ++count;
+  }
+  if (count > 1) {
+    batch = slice_batch(plan, batch, 0, batch.groups.size());
+    while (count--) pending.pop_front();
+    pending.push_front(batch);
+  }
+  return batch;
+}
+void retain_suffix(const ExecutionPlan& plan, PendingBatches& pending,
+                   const BatchPlan& original, const BatchPlan& prefix) {
+  pending.pop_front();
+  if (prefix.groups.size() < original.groups.size())
+    pending.push_front(slice_batch(plan, original, prefix.groups.size(), original.groups.size()));
+}
+}
 std::vector<BatchPlan> bisect_batch(const ExecutionPlan& plan, const BatchPlan& batch) {
   if (batch.groups.size() < 2) return {};
-  const auto& run = plan.runs.at(batch.run);
-  const auto middle_group = batch.groups[batch.groups.size() / 2];
-  auto middle = batch.range.begin;
-  while (middle < batch.range.end && run.jobs[middle].tensor != middle_group) ++middle;
-  if (middle == batch.range.begin || middle == batch.range.end)
-    common::throw_invalid("invalid complete-group batch boundary");
-  std::vector<BatchPlan> halves;
-  for (auto limits :
-       {std::make_pair(batch.range.begin, middle), std::make_pair(middle, batch.range.end)}) {
-    BatchMemoryBatchEstimate range{
-        limits.first, limits.second,
-        estimate_batch_memory_breakdown(run.planner, run.indices, limits.first, limits.second)};
-    halves.push_back(make_batch(plan, batch.run, range));
-  }
-  return halves;
+  const auto middle = batch.groups.size() / 2;
+  return {slice_batch(plan, batch, 0, middle),
+          slice_batch(plan, batch, middle, batch.groups.size())};
 }
 
 void schedule_execution_rounds(ExecutionPlan& plan, bool compress) {
   plan.rounds.clear();
   plan.execution_peak_bytes = 0;
-  std::vector<std::deque<BatchPlan>> queues(plan.workers);
-  for (const auto& batch : plan.batches) queues.at(batch.worker).push_back(batch);
-  // A worker can retain sessions for multiple DIRECT input types. Track their
-  // workspaces separately, rather than taking one maximum across the worker.
+  plan.lookahead_reserve_bytes = 0;
   std::vector<BatchMemoryRetainedWorkspace> workspace(plan.runs.size());
+  PendingBatches pending(plan.batches.begin(), plan.batches.end());
   std::size_t retained = 0;
-  for (;;) {
-    bool pending = false;
-    ExecutionRound round;
-    round.retained_before = retained;
+  std::size_t slot_capacity = 0;
+  while (!pending.empty()) {
+    ExecutionRound step;
+    step.retained_before = retained;
     for (const auto& w : workspace)
-      round.workspace_before = add(round.workspace_before, retained_workspace_total_bytes(w));
-    auto peak = add(add(plan.raw_payload_bytes, retained), round.workspace_before);
-    for (std::size_t worker = 0; worker < queues.size(); ++worker) {
-      auto& queue = queues[worker];
-      if (queue.empty()) continue;
-      pending = true;
-      for (;;) {
-        const auto& candidate = queue.front();
-        const auto& before = workspace[candidate.run];
-        const auto active =
-            estimate_batch_decision_variable_bytes(candidate.range.breakdown, before);
-        const auto delta = active - retained_workspace_total_bytes(before);
-        const auto proposed = add(peak, delta);
-        if (proposed <= plan.budget) {
-          peak = proposed;
-          round.batches.push_back(candidate);
-          queue.pop_front();
-          break;
-        }
-        // A batch which cannot fit even on its own is reduced only at complete
-        // tensor boundaries. A single oversized group must still make progress.
-        const auto alone =
-            add(add(add(plan.raw_payload_bytes, retained), round.workspace_before), delta);
-        if (alone > plan.budget && candidate.groups.size() > 1) {
-          auto halves = bisect_batch(plan, candidate);
-          queue.pop_front();
-          queue.push_front(std::move(halves[1]));
-          queue.push_front(std::move(halves[0]));
-          continue;
-        }
-        break;
-      }
+      step.workspace_before = add(step.workspace_before, retained_workspace_total_bytes(w));
+    const auto base = add(add(add(plan.raw_payload_bytes, retained), step.workspace_before), slot_capacity);
+    // Static forecasts use bounds. Runtime repeats admission with actual retained
+    // capacities and may greedily merge these forecast slices into larger batches.
+    RuntimeMemorySnapshot state;
+    state.live_owned_bytes = base;
+    state.free_bytes = std::numeric_limits<std::size_t>::max();
+    state.sessions = workspace;
+    state.reusable_staging_bytes = slot_capacity;
+    auto admitted = admit_batch(plan, pending, state);
+    auto batch = std::move(admitted.batches.front());
+    auto peak = add(base, admitted.additional_bytes);
+    if (plan.prefetch && !plan.reuse_split_input && !pending.empty()) {
+      const auto allowance = plan.budget > peak ? plan.budget - peak : 0;
+      const auto reserved = std::min(batch.staging_bytes, allowance);
+      plan.lookahead_reserve_bytes = std::max(plan.lookahead_reserve_bytes, reserved);
+      peak = add(peak, reserved);
     }
-    if (!pending) break;
-    if (round.batches.empty()) {
-      // Deterministic isolated progress for an indivisible oversized group.
-      std::size_t chosen = queues.size(), smallest = ~std::size_t{0};
-      for (std::size_t w = 0; w < queues.size(); ++w) {
-        if (queues[w].empty()) continue;
-        const auto& b = queues[w].front();
-        const auto active =
-            estimate_batch_decision_variable_bytes(b.range.breakdown, workspace[b.run]);
-        const auto delta = active - retained_workspace_total_bytes(workspace[b.run]);
-        if (chosen == queues.size() || delta < smallest) {
-          chosen = w;
-          smallest = delta;
-        }
-      }
-      peak = add(peak, smallest);
-      round.batches.push_back(queues[chosen].front());
-      queues[chosen].pop_front();
-    }
-    for (const auto& batch : round.batches) {
-      workspace[batch.run] = merge_retained_workspace(workspace[batch.run], batch.range.breakdown);
-      if (compress) retained = add(retained, batch.range.breakdown.retained_output_bytes);
-    }
-    round.retained_after = retained;
+    slot_capacity = std::max(slot_capacity, batch.staging_bytes);
+    workspace[batch.run] = merge_retained_workspace(workspace[batch.run], batch.range.breakdown);
+    if (compress) retained = add(retained, batch.range.breakdown.retained_output_bytes);
+    step.retained_after = retained;
     for (const auto& w : workspace)
-      round.workspace_after = add(round.workspace_after, retained_workspace_total_bytes(w));
-    for (auto& batch : round.batches) batch.estimated_total_bytes = peak;
-    round.peak_bytes = peak;
+      step.workspace_after = add(step.workspace_after, retained_workspace_total_bytes(w));
+    batch.estimated_total_bytes = step.peak_bytes = peak;
+    step.batches.push_back(std::move(batch));
     plan.execution_peak_bytes = std::max(plan.execution_peak_bytes, peak);
-    plan.rounds.push_back(std::move(round));
+    plan.rounds.push_back(std::move(step));
   }
-  std::size_t final_workspace = 0;
-  for (const auto& w : workspace)
-    final_workspace = add(final_workspace, retained_workspace_total_bytes(w));
   plan.retained_output_bound = retained;
   plan.assembly_peak_bytes =
-      compress ? add(add(add(add(plan.raw_payload_bytes, retained), plan.final_payload_bound),
-                         plan.assembly_scratch_bytes),
-                     final_workspace)
-               : 0;
+      compress ? add(add(add(plan.raw_payload_bytes, retained),
+                         plan.host_compressed_output ? 0 : plan.final_payload_bound),
+                     plan.assembly_scratch_bytes) : 0;
 }
 
 ExecutionPlan make_execution_plan(const CompressionPackageMeta& meta,
                                   const SchedulerOptions& scheduler, cudaStream_t stream,
-                                  bool compress, bool metrics) {
+                                  bool compress, bool metrics,
+                                  const std::vector<std::size_t>& staging_bytes,
+                                  const std::vector<std::uintptr_t>& direct_addresses,
+                                  const std::vector<std::size_t>& output_staging_bytes,
+                                  bool host_compressed_output) {
   ExecutionPlan plan;
   if (meta.compression_mode == CompressionMode::NONE)
     common::throw_invalid("NONE must bypass codec planning");
-  // Snapshot before planner queries or output allocations, after caller staging.
+  // Compression snapshots precede owned staging and output allocations. GPU
+  // inputs are borrowed and already reflected in free_bytes, never charged twice.
   plan.budget = resolve_auto_batch_byte_budget(scheduler, plan.free_bytes, plan.total_bytes);
+  plan.host_memory = common::query_host_memory();
+  plan.host_staging_budget = static_cast<std::size_t>(
+      static_cast<long double>(plan.host_memory.available_bytes) * scheduler.pinned_memory_fraction);
+  int device = 0;
+  cudaDeviceProp properties{};
+  common::check_cuda(cudaGetDevice(&device), "query planner device");
+  common::check_cuda(cudaGetDeviceProperties(&properties, device), "query DMA capabilities");
+  plan.dma_async_engine_count = properties.asyncEngineCount;
   const auto count = meta.tensors.size();
-  plan.workers = scheduler.execution_mode == ExecutionMode::MULTI_STREAM && count
-                     ? std::max<std::size_t>(
-                           1, std::min<std::size_t>(count, scheduler.max_concurrent_streams
-                                                               ? scheduler.max_concurrent_streams
-                                                               : 4))
-                     : 1;
-  std::vector<std::size_t> costs;
+  if (!staging_bytes.empty() && staging_bytes.size() != count)
+    common::throw_invalid("input location count does not match tensor groups");
+  plan.one_group_per_batch = scheduler.execution_mode == ExecutionMode::SEQUENTIAL;
+  plan.host_compressed_output = host_compressed_output;
+  plan.reuse_split_input = compress && uses_split(meta.compression_mode);
+  plan.prefetch = scheduler.execution_mode == ExecutionMode::MULTI_STREAM &&
+                  scheduler.enable_input_prefetch && properties.asyncEngineCount > 0;
   for (std::size_t i = 0; i < count; ++i) {
     const auto& d = meta.tensors[i];
-    TensorGroup group{d, uses_split(meta.compression_mode), {}, 0, 0};
+    TensorGroup group{d, uses_split(meta.compression_mode), {}};
+    if (!staging_bytes.empty()) group.staging_bytes = staging_bytes[i];
+    if (!output_staging_bytes.empty()) group.output_staging_bytes = output_staging_bytes.at(i);
     for (auto part : {PackagePayloadKind::EXP, PackagePayloadKind::SM}) {
       const bool exp = part == PackagePayloadKind::EXP;
       PartPlan field{
@@ -213,33 +221,39 @@ ExecutionPlan make_execution_plan(const CompressionPackageMeta& meta,
           compresses_part(meta.compression_mode, part) ? PartAction::CODEC : PartAction::COPY,
           exp ? d.exp_codec_data_type : DataType::CHAR};
       group.parts.push_back(field);
-      group.cost = add(group.cost, add(field.logical, compress ? field.logical : field.stored));
       if (compress && field.action == PartAction::COPY) {
         plan.raw_payload_bytes = add(plan.raw_payload_bytes, field.logical);
         auto& section = plan.final_section_bounds[exp ? 0 : 1];
         section = add(section, field.logical);
       }
     }
-    costs.push_back(group.cost);
     plan.groups.push_back(std::move(group));
   }
-  const auto assignments = assign_group_workers(costs, plan.workers);
-  // All effective codec settings other than dtype/backend are immutable at the
-  // package level. Including those two and worker therefore fully keys a run.
-  using Key = std::tuple<std::size_t, BatchedCodecBackend, DataType>;
+  plan.prefetch = plan.prefetch && std::any_of(plan.groups.begin(), plan.groups.end(),
+      [](const auto& group) { return group.staging_bytes != 0; });
+  const bool has_host_input = std::any_of(plan.groups.begin(), plan.groups.end(),
+      [](const auto& group) { return group.staging_bytes != 0; });
+  if (has_host_input) {
+    plan.pinned_window_bytes = std::min(scheduler.input_staging_window_bytes,
+                                       plan.host_staging_budget / 2);
+    std::size_t total_input = 0;
+    for (const auto bytes : staging_bytes) total_input = add(total_input, bytes);
+    plan.pinned_window_bytes = std::min(plan.pinned_window_bytes, total_input);
+    if (!plan.pinned_window_bytes) common::throw_runtime("insufficient CPU staging budget");
+  }
+  // One compute chain; runs differ only by effective codec configuration.
+  using Key = std::tuple<BatchedCodecBackend, DataType>;
   std::map<Key, std::size_t> run_indices;
   for (std::size_t i = 0; i < count; ++i) {
     auto& group = plan.groups[i];
-    group.worker = assignments[i];
     for (auto& part : group.parts) {
       if (part.action != PartAction::CODEC || part.logical == 0) continue;
       const auto backend = part.part == PackagePayloadKind::EXP ? group.descriptor.exp_codec_backend
                                                                 : group.descriptor.sm_codec_backend;
-      const Key key{group.worker, backend, part.input_type};
+      const Key key{backend, part.input_type};
       auto entry = run_indices.emplace(key, plan.runs.size());
       if (entry.second) {
         CodecRun run;
-        run.worker = group.worker;
         run.options.codec_opts = meta.codec_opts;
         run.options.codec_opts.data_type = part.input_type;
         run.options.backend = backend;
@@ -262,26 +276,36 @@ ExecutionPlan make_execution_plan(const CompressionPackageMeta& meta,
     std::vector<BatchMemoryTask> tasks;
     for (std::size_t j = 0; j < run.jobs.size(); ++j) {
       const auto& job = run.jobs[j];
-      tasks.push_back({job.logical, 0, job.stored});
+      const bool arena = plan.groups[job.tensor].split || direct_addresses.empty() ||
+          direct_addresses.at(job.tensor) % run.io_alignment != 0 ||
+          ((plan.groups[job.tensor].staging_bytes || plan.groups[job.tensor].output_staging_bytes) &&
+           run.io_alignment > 256);
+      tasks.push_back({job.logical, 0, job.stored, arena});
       if (j + 1 == run.jobs.size() || job.tensor != run.jobs[j + 1].tensor)
         run.group_ends.push_back(j + 1);
     }
     auto memory_scheduler = scheduler;
     memory_scheduler.batched_codec_backend = run.options.backend;
     // Every group batch uses the same aggregate codec facade and arena model.
-    memory_scheduler.execution_mode = ExecutionMode::SINGLE_STREAM;
+    memory_scheduler.execution_mode = ExecutionMode::MULTI_STREAM;
     run.planner = make_batch_memory_planner(
         compress ? BatchMemoryOperation::COMPRESS : BatchMemoryOperation::DECOMPRESS, tasks,
         run.options.codec_opts, memory_scheduler, stream);
     run.planner.arena_alignment = run.alignment;
     run.indices.resize(tasks.size());
     std::iota(run.indices.begin(), run.indices.end(), 0);
-    const auto available =
-        plan.budget > plan.raw_payload_bytes ? plan.budget - plan.raw_payload_bytes : 1;
-    for (const auto& range :
-         build_byte_budget_batch_estimates(run.planner, run.indices, available, run.group_ends,
-                                           scheduler.execution_mode == ExecutionMode::SEQUENTIAL))
-      plan.batches.push_back(make_batch(plan, ri, range));
+    prepare_batch_memory_index(run.planner, run.indices);
+    if (plan.one_group_per_batch) {
+      std::size_t start = 0;
+      for (auto end : run.group_ends) {
+        plan.batches.push_back(make_batch(plan, ri, {start, end,
+            range_estimate(plan, ri, start, end)}));
+        start = end;
+      }
+    } else if (!run.jobs.empty()) {
+      plan.batches.push_back(make_batch(plan, ri, {0, run.jobs.size(),
+          range_estimate(plan, ri, 0, run.jobs.size())}));
+    }
     if (compress) {
       for (std::size_t j = 0; j < run.jobs.size(); ++j) {
         const auto bound = add(run.planner.compress_output_bound_bytes[j], 7);
@@ -291,13 +315,16 @@ ExecutionPlan make_execution_plan(const CompressionPackageMeta& meta,
         section = add(section, bound);
         if (exp) plan.retained_exp_output_bound = add(plan.retained_exp_output_bound, bound);
       }
-      // Two pointer tables, lengths and offsets in the existing gather workspace.
-      plan.assembly_scratch_bytes =
-          add(plan.assembly_scratch_bytes,
-              nvcomp_codec::high_level::high_level_batch_compaction_device_workspace_bytes(
-                  tasks.size()));
     }
   }
+  std::size_t part_counts[2] = {0, 0};
+  for (const auto& run : plan.runs)
+    for (const auto& job : run.jobs) ++part_counts[job.part == PackagePayloadKind::EXP ? 0 : 1];
+  for (auto count : part_counts)
+    if (count > 1 && !host_compressed_output)
+      plan.assembly_scratch_bytes =
+          add(plan.assembly_scratch_bytes,
+              nvcomp_codec::batched::batch_compaction_device_workspace_bytes(count));
   schedule_execution_rounds(plan, compress);
   return plan;
 }
@@ -315,3 +342,151 @@ InternalSplitCompressPlan make_tensor_plan(const CompressTensorViewsRequest& req
   return plan;
 }
 }  // namespace bftc::top::planner
+
+namespace bftc::top::planner {
+PendingBatches pending_batches(const ExecutionPlan& plan) {
+  // Consume the already refined plan, not its unrefined candidates; otherwise
+  // execution repeats the same binary splits performed by static planning.
+  if (plan.rounds.empty()) return PendingBatches(plan.batches.begin(), plan.batches.end());
+  PendingBatches pending;
+  for (const auto& step : plan.rounds)
+    for (const auto& batch : step.batches) pending.push_back(batch);
+  return pending;
+}
+bool has_pending_batches(const PendingBatches& pending) { return !pending.empty(); }
+std::size_t batch_allocation_reservation(const BatchPlan& batch,
+                                         const BatchMemoryRetainedWorkspace& current) {
+  const auto& m = batch.range.breakdown;
+  if (!m.retained_workspace_bytes) return m.variable_bytes;
+  const auto& required = m.retained_workspace;
+  // Growing a buffer can allocate a replacement before releasing the old one.
+  // Reserve the whole replacement, not just the capacity difference.
+  const auto growth = [](auto need, auto capacity) { return need > capacity ? need : 0; };
+  auto result = m.non_workspace_variable_bytes;
+  for (auto bytes : {growth(required.codec_bytes, current.codec_bytes),
+                     growth(required.aux_bytes, current.aux_bytes),
+                     growth(required.intermediate_bytes, current.intermediate_bytes),
+                     growth(required.pack_tensor_bytes, current.pack_tensor_bytes),
+                     growth(required.pack_subchunk_bytes, current.pack_subchunk_bytes),
+                     growth(required.compaction_bytes, current.compaction_bytes),
+                     growth(required.bound_output_bytes, current.bound_output_bytes)})
+    result = common::checked_add(result, bytes, "round allocation reservation");
+  return result;
+}
+BatchAdmission admit_batch(const ExecutionPlan& plan, PendingBatches& pending,
+                            const RuntimeMemorySnapshot& state, std::size_t staged_credit) {
+  BatchAdmission admission;
+  if (pending.empty()) return admission;
+  const auto original = staged_credit ? pending.front() : coalesce_front(plan, pending);
+  const auto soft = plan.budget > state.live_owned_bytes ? plan.budget - state.live_owned_bytes : 0;
+  const auto target = std::min(soft, state.free_bytes);
+  const auto required = [&](const BatchPlan& batch) {
+    const auto full = batch_allocation_reservation(batch, state.sessions.at(batch.run));
+    const auto capacity = std::max(staged_credit, state.reusable_staging_bytes);
+    // A larger replacement needs its full capacity; only an existing fitting
+    // slot can pay for staging. Growth happens after draining its old readers.
+    return full - (batch.staging_bytes <= capacity ? batch.staging_bytes : 0);
+  };
+  const auto fits = [&](const BatchPlan& batch) {
+    const auto need = required(batch);
+    // First admit useful compute. A second DIRECT/restore slot is opportunistic,
+    // never a reason to reduce the current batch solely to reserve lookahead.
+    const auto capacity = std::max(staged_credit, state.reusable_staging_bytes);
+    if (capacity && batch.staging_bytes > capacity && batch.groups.size() > 1) return false;
+    return need <= target;
+  };
+  auto chosen = original;
+  if (!fits(chosen) && chosen.groups.size() > 1) {
+    chosen = slice_batch(plan, original, 0, 1);
+    // Positive per-group costs make larger prefixes impossible when even the
+    // minimum does not fit. Avoid logarithmic searches for every forced singleton.
+    if (fits(chosen)) {
+      std::size_t low = 2, high = original.groups.size() - 1;
+      while (low <= high) {
+        const auto middle = low + (high - low) / 2;
+        auto candidate = slice_batch(plan, original, 0, middle);
+        if (fits(candidate)) {
+          chosen = std::move(candidate);
+          low = middle + 1;
+        } else {
+          high = middle - 1;
+        }
+      }
+    }
+    ++admission.split_count;
+  }
+  admission.minimum_required_bytes = required(chosen);
+  if (admission.minimum_required_bytes <= state.free_bytes) {
+    admission.additional_bytes = admission.minimum_required_bytes;
+    admission.batches.push_back(chosen);
+    retain_suffix(plan, pending, original, chosen);
+  }
+  return admission;
+}
+std::size_t assembly_allocation_reservation(std::size_t final_bytes, std::size_t scratch_bytes) {
+  return common::checked_add(final_bytes, scratch_bytes, "assembly allocation reservation");
+}
+}  // namespace bftc::top::planner
+
+namespace bftc::top::planner {
+bool prepare_prefetch(const ExecutionPlan& plan, PendingBatches& pending,
+                      const RuntimeMemorySnapshot& state, const BatchPlan& current,
+                      std::size_t current_reservation, std::size_t resident_capacity) {
+  if (!plan.prefetch || pending.empty()) return false;
+  auto original = coalesce_front(plan, pending);
+  auto future = state;
+  const auto before = retained_workspace_total_bytes(future.sessions[current.run]);
+  future.sessions[current.run] = merge_retained_workspace(
+      future.sessions[current.run], current.range.breakdown);
+  const auto after = retained_workspace_total_bytes(future.sessions[current.run]);
+  const auto retained = plan.runs[current.run].planner.operation == BatchMemoryOperation::COMPRESS
+                          ? current.range.breakdown.retained_output_bytes : 0;
+  const auto persistent = add(after - before, retained);
+  // Persistent slots are not freed after split. Reuse is a capacity credit,
+  // not an increase in cudaMemGetInfo's free bytes.
+  const auto current_capacity = std::max({current.staging_bytes, resident_capacity,
+                                          state.reusable_staging_bytes});
+  const auto current_new = current.staging_bytes <= std::max(resident_capacity, state.reusable_staging_bytes)
+                               ? 0 : current.staging_bytes;
+  future.live_owned_bytes = add(add(state.live_owned_bytes, current_new), persistent);
+  const auto used = add(current_new, persistent);
+  future.free_bytes = state.free_bytes > used ? state.free_bytes - used : 0;
+  const auto fits = [&](const BatchPlan& batch) {
+    if (!batch.staging_bytes) return false;
+    if (plan.reuse_split_input && batch.staging_bytes > current_capacity) return false;
+    const auto next_capacity = plan.reuse_split_input ? current_capacity
+        : (resident_capacity ? state.reusable_staging_bytes : state.spare_staging_bytes);
+    const auto extra = batch.staging_bytes <= next_capacity ? 0 : batch.staging_bytes;
+    const auto soft = plan.budget > state.live_owned_bytes ? plan.budget - state.live_owned_bytes : 0;
+    const auto available = std::min(soft, state.free_bytes);
+    if (current_reservation > available || extra > available - current_reservation) return false;
+    auto next = batch_allocation_reservation(batch, future.sessions.at(batch.run));
+    // Its upload allocation is charged separately; executing a resident next
+    // batch must still leave enough room for transforms/codec/retained outputs.
+    next -= batch.staging_bytes;
+    next = add(next, extra);
+    return next <= std::min(future.free_bytes, plan.budget > future.live_owned_bytes
+                                               ? plan.budget - future.live_owned_bytes : 0);
+  };
+  auto chosen = original;
+  if (!fits(chosen)) {
+    if (original.groups.size() == 1) return false;
+    chosen = slice_batch(plan, original, 0, 1);
+    if (!fits(chosen)) return false;
+    std::size_t low = 2, high = original.groups.size() - 1;
+    while (low <= high) {
+      const auto middle = low + (high - low) / 2;
+      auto candidate = slice_batch(plan, original, 0, middle);
+      if (fits(candidate)) {
+        chosen = std::move(candidate);
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+  }
+  retain_suffix(plan, pending, original, chosen);
+  pending.push_front(std::move(chosen));
+  return true;
+}
+}

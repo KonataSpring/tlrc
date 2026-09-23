@@ -7,6 +7,55 @@ safetensors and a supported GPU.
 
 ## Experiment Groups
 
+### Restore from a temporary local archive
+
+```bash
+python benchmarks/pythonAPI/benchmark_restore.py --model /models/qwen2b \
+  --modes exp --window-mib 128 --outputs cuda cpu --warmup 1 --repetitions 5 \
+  --summary-csv BM_results/restore_pipeline/summary.csv
+```
+
+The runner reads local weights, creates a private temporary `weights.bftc`, loads
+it using HOST_MMAP, and compares restore with input prefetch disabled/enabled.
+It checks bit-exact values and tensor metadata for each configuration. It deletes
+its generated archive in a `finally` block, including on failure; source weights
+are never deleted or changed. JSONL stdout records creation and deletion.
+`--modes sm both direct --tensor-limit 32` provides an explicitly labeled local
+checkpoint-prefix control. Unsupported dtypes are rejected, not silently omitted.
+For a DIRECT progress-path check, `--order float32_first` places the same selected
+FP32 tensors before the large BF16 group without changing tensor values. This is
+a labeled diagnostic ordering, not the default checkpoint-order workload.
+
+Decode-into API timing includes H2D, decode, merge, optional output D2H and terminal
+completion. Archive preparation/loading, mmap page prefault, reused output-buffer
+allocation, verification and pool cleanup are outside timing and identified in
+the data. This is not a cold-disk or end-to-end model loading benchmark. No download
+or serving framework is started.
+
+### Fixed input-window ablation
+
+`benchmark_planner.py` reads only an existing local checkpoint, never downloads
+weights or starts a serving engine. The input CPU pinned window has four supported
+sizes (64/128/256/512 MiB), default 128; the standard sweep measures 64/128/256.
+For example:
+
+```bash
+python benchmarks/pythonAPI/benchmark_planner.py --model /models/qwen2b \
+  --windows-mib 64 128 256 --modes exp --fractions 0.9 \
+  --outputs cuda cpu --warmup 1 --repetitions 5 --verify \
+  --summary-csv BM_results/window_ablation/summary.csv
+```
+
+JSONL on stdout contains raw samples, failures, verification and summaries. Both
+prefetch settings use the same packing rules. Configuration order rotates;
+allocation, CPU fill and synchronous completion are inside API timing. Loading,
+verification and explicit pool cleanup are outside it. Each call starts after
+pool cleanup, not with retained workspaces from the previous call. GPU/RSS sampled
+peaks are approximate. Keep requested/effective windows and actual batch/slot
+counts with results; resource-clipped runs are not measurements of the requested
+window. `--modes direct --tensor-limit 32` is an explicit checkpoint-prefix
+control, not a full-model measurement. No experiment changes the library default.
+
 | Group | Scope | Default measured cases |
 | --- | --- | ---: |
 | dtype | Five floating-point types x five representations; no model/inference | 25 |
@@ -19,7 +68,7 @@ safetensors and a supported GPU.
 Selecting weight + all three KV groups deduplicates to **68 cases** (8 weight,
 60 KV). Cases are not iterations: each performance case has one discarded warmup
 and five measured iterations; each KV case also has three distinct LongBench-v2
-samples. Mainline settings are EXP, ANS 64 KiB, LOW_LEVEL + SINGLE_STREAM,
+samples. Mainline settings are EXP, ANS 64 KiB, LOW_LEVEL + MULTI_STREAM,
 workspace_reuse=1, verify=1, generate_report=0. No algorithm/execution-mode
 Cartesian sweep is added to the system experiments.
 
@@ -147,7 +196,7 @@ Direct diagnostic entrypoint (single config, no matrix warmup):
 ```bash
 "$PYTHON_BIN" benchmarks/pythonAPI/benchmark_weight.py \
   --model-name Qwen/Qwen3.5-4B --scope full_model --representations raw bftc \
-  --algorithms ans --chunk-size 65536 --execution-modes single_stream \
+  --algorithms ans --chunk-size 65536 --execution-modes multi_stream \
   --batched-codec-backends low_level --compression-mode exp --verify 1
 ```
 
@@ -246,7 +295,7 @@ Direct entrypoint:
   --model-name Qwen/Qwen3.5-4B --context-tokens 32768 --sample-limit 3 \
   --prefill-chunk-tokens 2048 \
   --chunk-tokens 256 --representations raw bftc --tiers l1_gpu l2_cpu l4_ssd \
-  --algorithms ans --chunk-size 65536 --execution-modes single_stream \
+  --algorithms ans --chunk-size 65536 --execution-modes multi_stream \
   --batched-codec-backends low_level --compression-mode exp --verify 1
 ```
 
@@ -290,3 +339,23 @@ are retained.
 Static validation is not CUDA acceptance. These new models must be validated
 on the server before publishing measurements; no new performance or accuracy
 claim follows merely from matrix expansion or syntax checks.
+
+## Local checkpoint planner ablation
+
+`benchmark_planner.py` reads existing local safetensors only and compares
+MULTI_STREAM with `enable_input_prefetch=0/1`. It never downloads weights or
+starts an inference engine. It keeps ANS/EXP, 65,536-byte chunks, workspace reuse,
+and dynamic pinned staging identical. Each configuration has one warmup and three
+measured repetitions by default, with alternating strategy order. Checkpoint
+loading, pool cleanup and optional selected-tensor bitwise verification are outside
+the synchronous compression timing; CPU output includes final D2H.
+
+```bash
+python benchmarks/pythonAPI/benchmark_planner.py --model /path/to/local/model \\
+  --fractions 0.9 0.5 --outputs cuda cpu --warmup 1 --repetitions 3 --verify
+```
+
+JSON lines on stdout contain resource snapshots, planned/executed batch sizes,
+copy counts, planner CPU times, 20-ms sampled memory peaks and latency summaries.
+Sampling can miss short allocation peaks. Use a quiet device; these observations
+are not a guarantee of globally optimal batching or transfer-window size.

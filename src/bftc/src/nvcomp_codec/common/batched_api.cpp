@@ -34,20 +34,6 @@ void free_batched_compressed_buffer(BatchedCompressedBuffer& buf, cudaStream_t s
 
 bool supports_batched_codec_backend(CodecAlgorithm algorithm, BatchedCodecBackend backend) {
   switch (backend) {
-    case BatchedCodecBackend::HIGH_LEVEL:
-      switch (algorithm) {
-        case CodecAlgorithm::ANS:
-        case CodecAlgorithm::BITCOMP:
-        case CodecAlgorithm::LZ4:
-        case CodecAlgorithm::SNAPPY:
-        case CodecAlgorithm::DEFLATE:
-        case CodecAlgorithm::GDEFLATE:
-        case CodecAlgorithm::ZSTD:
-        case CodecAlgorithm::CASCADED:
-          return true;
-        default:
-          return false;
-      }
     case BatchedCodecBackend::LOW_LEVEL:
       switch (algorithm) {
         case CodecAlgorithm::ANS:

@@ -188,4 +188,36 @@ LowLevelBatchedSession::~LowLevelBatchedSession() {
   chunk_output_stride_bytes_ = 0;
 }
 
+void LowLevelBatchedSession::retire_device_workspace() noexcept {
+  // Sessions exist only with workspace reuse: slab recycling records its own
+  // completion event. Device descriptor frees are stream ordered. Do not reset
+  // pack_workspace_ wholesale, because it also owns asynchronous H2D sources.
+  release_low_level_slab_noexcept(chunk_output_slab_, opts_.workspace_reuse != 0,
+                                  device_, stream_, false);
+  for (auto* buffer : {&d_temp_, &d_input_ptrs_, &d_input_sizes_, &d_output_ptrs_,
+                       &d_output_sizes_, &d_actual_uncomp_sizes_, &d_statuses_,
+                       &pack_workspace_.d_descs, &pack_workspace_.d_segment_begins,
+                       &pack_workspace_.d_aligned_chunk_sizes,
+                       &pack_workspace_.d_chunk_prefix_offsets, &pack_workspace_.d_cub_temp})
+    buffer->reset();
+}
+
 } // namespace bftc::nvcomp_codec::low_level
+
+namespace bftc::nvcomp_codec::low_level {
+CodecWorkspaceUsage LowLevelBatchedSession::workspace_usage() const {
+  const auto add = [](std::size_t a, std::size_t b) {
+    return common::checked_add(a, b, "codec workspace capacity");
+  };
+  CodecWorkspaceUsage out;
+  out.codec = d_temp_.buf.bytes;
+  for (const auto bytes : {d_input_ptrs_.buf.bytes, d_input_sizes_.buf.bytes,
+       d_output_ptrs_.buf.bytes, d_output_sizes_.buf.bytes, d_actual_uncomp_sizes_.buf.bytes,
+       d_statuses_.buf.bytes}) out.aux = add(out.aux, bytes);
+  out.intermediate = chunk_output_slab_.bytes;
+  out.pack_tensor = add(pack_workspace_.d_descs.buf.bytes, pack_workspace_.d_segment_begins.buf.bytes);
+  out.pack_subchunk = add(add(pack_workspace_.d_aligned_chunk_sizes.buf.bytes,
+      pack_workspace_.d_chunk_prefix_offsets.buf.bytes), pack_workspace_.d_cub_temp.buf.bytes);
+  return out;
+}
+}

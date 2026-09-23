@@ -4676,14 +4676,14 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
     parser.add_argument("--algorithm", choices=["ans", "bitcomp", "zstd"], default="ans")
     parser.add_argument("--codec-chunk-size", type=positive_int, default=None)
-    parser.add_argument("--execution-mode", choices=["sequential", "single_stream", "multi_stream"], default="single_stream")
+    parser.add_argument("--execution-mode", choices=["sequential", "multi_stream"], default="multi_stream")
     parser.add_argument(
         "--batched-codec-backend",
-        choices=["high_level", "low_level"],
+        choices=["low_level"],
         default="low_level",
         help=(
             "BFTC batched codec backend for bftc mode. "
-            "high_level uses nvCOMP high-level batched managers; low_level "
+            "low_level "
             "uses nvCOMP low-level batched APIs with tensor-internal subchunks."
         ),
     )

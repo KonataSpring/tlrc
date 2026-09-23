@@ -579,6 +579,28 @@ class WorkspaceBufferPool {
     return true;
   }
 
+  std::size_t capacity(int device, const void* ptr, std::size_t fallback) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto state = devices_.find(device);
+    if (state == devices_.end()) return fallback;
+    const auto allocation = state->second.live_buffers.find(const_cast<void*>(ptr));
+    return allocation == state->second.live_buffers.end() ? fallback : allocation->second.buf.bytes;
+  }
+
+  DeviceBuffer detach(DeviceBuffer buffer, int device) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto state = devices_.find(device);
+    if (state == devices_.end()) return buffer;
+    auto& entry = state->second;
+    const auto found = entry.live_buffers.find(buffer.ptr);
+    if (found == entry.live_buffers.end()) return buffer;
+    buffer = found->second.buf;
+    entry.checked_out_bytes -= buffer.bytes;
+    --entry.checked_out_buffer_count;
+    entry.live_buffers.erase(found);
+    return buffer;
+  }
+
   WorkspaceReusePoolStats stats(int device) const {
     std::lock_guard<std::mutex> lock(mu_);
     if (device >= 0) {
@@ -849,6 +871,14 @@ void release_workspace_reuse_buffer(
 
 bool try_release_workspace_reuse_buffer(DeviceBuffer& buf, cudaStream_t stream) noexcept {
   return g_workspace_buffer_pool.recycle(buf, stream);
+}
+
+std::size_t workspace_allocation_capacity(int device, const void* ptr, std::size_t fallback) {
+  return g_workspace_buffer_pool.capacity(device, ptr, fallback);
+}
+
+DeviceBuffer detach_workspace_reuse_buffer(DeviceBuffer buffer, int device) {
+  return g_workspace_buffer_pool.detach(buffer, device);
 }
 
 WorkspaceReusePoolStats get_workspace_reuse_pool_stats(int device) {

@@ -300,7 +300,7 @@ bftc-vllm python -m lmcache.v1.multiprocess.http_server \
   --l1-size-gb 20 \
   --l1-init-size-gb 20 \
   --l2-adapter '{"type":"fs","base_path":"/tmp/lmcache_l2_fs"}' \
-  --bftc-mode '{"type":"bftc","algorithm":"ans","execution_mode":"single_stream","batched_codec_backend":"low_level","codec_chunk_size":65536,"workspace_reuse":true,"generate_report":false,"retain_prefetched":false}' &
+  --bftc-mode '{"type":"bftc","algorithm":"ans","execution_mode":"multi_stream","batched_codec_backend":"low_level","codec_chunk_size":65536,"workspace_reuse":true,"generate_report":false,"retain_prefetched":false}' &
 ```
 
 vLLM with LMCache + BFTC:

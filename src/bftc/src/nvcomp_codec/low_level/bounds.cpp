@@ -46,24 +46,22 @@ std::size_t low_level_packed_header_bytes(std::size_t num_subchunks) {
 }
 
 std::size_t low_level_intermediate_chunk_slab_bound_bytes(
-    const CodecOptions& opts,
-    std::size_t uncompressed_bytes) {
-  if (uncompressed_bytes == 0) {
-    return 0;
-  }
-  const std::size_t chunk_size = std::max<std::size_t>(1, opts.chunk_size);
-  const std::size_t payload_alignment = low_level_payload_alignment(opts);
+    const CodecOptions& opts, std::size_t uncompressed_bytes) {
+  if (!uncompressed_bytes) return 0;
+  const auto chunk = std::max<std::size_t>(1, opts.chunk_size);
+  const auto alignment = low_level_payload_alignment(opts);
+  const auto full = uncompressed_bytes / chunk;
+  const auto tail = uncompressed_bytes % chunk;
   std::size_t total = 0;
-  std::size_t offset = 0;
-  while (offset < uncompressed_bytes) {
-    const std::size_t chunk_bytes = std::min(chunk_size, uncompressed_bytes - offset);
-    total = align_up(total, payload_alignment);
+  if (full) {
+    const auto bound = low_level_compress_output_bound(opts, chunk);
     total = checked_size_add(
-        total,
-        low_level_compress_output_bound(opts, chunk_bytes),
-        "LOW_LEVEL intermediate chunk slab bound bytes");
-    offset += chunk_bytes;
+        checked_size_mul(full - 1, align_up(bound, alignment), "full chunk slab bound"),
+        bound, "last full chunk bound");
   }
+  if (tail)
+    total = checked_size_add(align_up(total, alignment),
+        low_level_compress_output_bound(opts, tail), "tail chunk slab bound");
   return total;
 }
 
@@ -129,28 +127,15 @@ std::size_t low_level_pack_workspace_bound_bytes(
 }
 
 std::size_t low_level_packed_tensor_bound_bytes(
-    const CodecOptions& opts,
-    std::size_t uncompressed_bytes) {
-  if (uncompressed_bytes == 0) {
-    return 0;
-  }
-  const std::size_t chunk_size = std::max<std::size_t>(1, opts.chunk_size);
-  const std::size_t num_subchunks = low_level_chunk_count_for_bytes(uncompressed_bytes, chunk_size);
-  const std::size_t payload_alignment = low_level_payload_alignment(opts);
-  std::size_t packed_bound = align_up(
-      low_level_packed_header_bytes(num_subchunks),
-      payload_alignment);
-  std::size_t offset = 0;
-  for (std::size_t i = 0; i < num_subchunks; ++i) {
-    const std::size_t chunk_bytes = std::min(chunk_size, uncompressed_bytes - offset);
-    packed_bound = align_up(packed_bound, payload_alignment);
-    packed_bound = checked_size_add(
-        packed_bound,
-        low_level_compress_output_bound(opts, chunk_bytes),
-        "LOW_LEVEL packed tensor payload bound");
-    offset += chunk_bytes;
-  }
-  return packed_bound;
+    const CodecOptions& opts, std::size_t uncompressed_bytes) {
+  if (!uncompressed_bytes) return 0;
+  const auto chunks = low_level_chunk_count_for_bytes(
+      uncompressed_bytes, std::max<std::size_t>(1, opts.chunk_size));
+  const auto header = align_up(low_level_packed_header_bytes(chunks),
+                              low_level_payload_alignment(opts));
+  return checked_size_add(header,
+      low_level_intermediate_chunk_slab_bound_bytes(opts, uncompressed_bytes),
+      "packed tensor bound");
 }
 
 } // namespace bftc::nvcomp_codec::low_level

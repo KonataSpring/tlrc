@@ -102,9 +102,9 @@ def test_cuda_output_reuse_tensorentry_sequence_smoke() -> None:
     ]
 
     scheduler = bftc.SchedulerOptions()
-    scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
+    scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
     scheduler.batched_codec_backend = (
-        bftc.BatchedCodecBackend.HIGH_LEVEL
+        bftc.BatchedCodecBackend.LOW_LEVEL
     )
     scheduler.workspace_reuse = 1
     scheduler.use_default_stream = 0
@@ -137,9 +137,9 @@ def test_cuda_output_reuse_tensorentry_sequence_smoke() -> None:
     ]
 
     dec_scheduler = bftc.SchedulerOptions()
-    dec_scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
+    dec_scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
     dec_scheduler.batched_codec_backend = (
-        bftc.BatchedCodecBackend.HIGH_LEVEL
+        bftc.BatchedCodecBackend.LOW_LEVEL
     )
     dec_scheduler.workspace_reuse = 1
 
@@ -203,10 +203,10 @@ def test_output_reuse_sequence_of_dict_entries_smoke() -> None:
 
 
 @pytest.mark.parametrize("compression_mode", ["exp", "sm", "both", "direct"])
-def test_byte_budget_batch_planner_report_SINGLE_STREAM_smoke(compression_mode) -> None:
+def test_byte_budget_batch_planner_report_MULTI_STREAM_smoke(compression_mode) -> None:
     inputs = _make_sample_tensors("cuda")
     scheduler = bftc.SchedulerOptions()
-    scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
+    scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
     scheduler.workspace_reuse = 1
     scheduler.use_default_stream = 1
     scheduler.batch_memory_fraction = 1e-9
@@ -225,7 +225,7 @@ def test_byte_budget_batch_planner_report_SINGLE_STREAM_smoke(compression_mode) 
     fields = 2 if compression_mode == "both" else 1
     assert planner.task_count == len(inputs) * fields
     assert planner.enabled == 1
-    assert planner.execution_mode == bftc.ExecutionMode.SINGLE_STREAM
+    assert planner.execution_mode == bftc.ExecutionMode.MULTI_STREAM
     assert planner.resolved_byte_budget >= 1
     assert planner.executed_batch_count >= planner.planned_batch_count >= 1
     assert planner.max_estimated_batch_bytes > 0
@@ -259,7 +259,6 @@ def test_byte_budget_auto_resolved_budget_and_report_multistream_smoke(compressi
     source = _make_sample_tensors("cuda")
     scheduler = bftc.SchedulerOptions()
     scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
-    scheduler.max_concurrent_streams = 2
     scheduler.batch_memory_fraction = 0.25
     scheduler.workspace_reuse = 1
     scheduler.use_default_stream = 1
@@ -280,7 +279,7 @@ def test_byte_budget_auto_resolved_budget_and_report_multistream_smoke(compressi
     assert planner.enabled == 1
     assert planner.execution_mode == bftc.ExecutionMode.MULTI_STREAM
     assert planner.resolved_byte_budget >= 1
-    assert planner.stream_count == 2
+    assert planner.stream_count == 1  # GPU input: one compute chain, no transfer stream.
     assert planner.max_rounds >= 1
     assert planner.executed_batch_count >= planner.planned_batch_count >= 1
     assert planner.max_actual_scratch_peak_bytes >= 0
@@ -288,7 +287,6 @@ def test_byte_budget_auto_resolved_budget_and_report_multistream_smoke(compressi
 
     dec_scheduler = bftc.SchedulerOptions()
     dec_scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
-    dec_scheduler.max_concurrent_streams = 2
     dec_scheduler.batch_memory_fraction = 0.25
     dec_scheduler.workspace_reuse = 1
     dec_scheduler.use_default_stream = 1
@@ -316,7 +314,6 @@ def test_byte_budget_auto_resolved_budget_and_report_multistream_smoke(compressi
 @pytest.mark.parametrize(
     "mode",
     [
-        bftc.ExecutionMode.SINGLE_STREAM,
         bftc.ExecutionMode.MULTI_STREAM,
     ],
 )
@@ -325,8 +322,6 @@ def test_split_merge_correctness_modes_smoke(mode: object) -> None:
     scheduler = bftc.SchedulerOptions()
     scheduler.execution_mode = mode
     scheduler.workspace_reuse = 1
-    if mode == bftc.ExecutionMode.MULTI_STREAM:
-        scheduler.max_concurrent_streams = 2
 
     compressed = bftc.tensors_split_compress(
         source,
@@ -355,7 +350,7 @@ def test_all_public_codec_algorithms_smoke(algorithm: object) -> None:
     }
 
     scheduler = bftc.SchedulerOptions()
-    scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
+    scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
     scheduler.workspace_reuse = 1
 
     compressed = bftc.tensors_split_compress(
@@ -382,7 +377,6 @@ def test_all_public_codec_algorithms_smoke(algorithm: object) -> None:
     "mode",
     [
         bftc.ExecutionMode.SEQUENTIAL,
-        bftc.ExecutionMode.SINGLE_STREAM,
         bftc.ExecutionMode.MULTI_STREAM,
     ],
 )
@@ -404,12 +398,10 @@ def test_scheduler_modes_and_dict_entry_forms_smoke(
     scheduler.execution_mode = mode
     scheduler.workspace_reuse = 1
     scheduler.use_default_stream = 1
-    if mode == bftc.ExecutionMode.SINGLE_STREAM:
-        scheduler.batched_codec_backend = (
-            bftc.BatchedCodecBackend.HIGH_LEVEL
-        )
     if mode == bftc.ExecutionMode.MULTI_STREAM:
-        scheduler.max_concurrent_streams = 2
+        scheduler.batched_codec_backend = (
+            bftc.BatchedCodecBackend.LOW_LEVEL
+        )
 
     compressed = bftc.tensors_split_compress(
         entries,
@@ -428,12 +420,10 @@ def test_scheduler_modes_and_dict_entry_forms_smoke(
     dec_scheduler.execution_mode = mode
     dec_scheduler.workspace_reuse = 1
     dec_scheduler.use_default_stream = 1
-    if mode == bftc.ExecutionMode.SINGLE_STREAM:
-        dec_scheduler.batched_codec_backend = (
-            bftc.BatchedCodecBackend.HIGH_LEVEL
-        )
     if mode == bftc.ExecutionMode.MULTI_STREAM:
-        dec_scheduler.max_concurrent_streams = 2
+        dec_scheduler.batched_codec_backend = (
+            bftc.BatchedCodecBackend.LOW_LEVEL
+        )
 
     restored = bftc.tensors_decompress_merge(
         compressed.package,

@@ -20,14 +20,13 @@ pytestmark = [pytest.mark.cuda, pytest.mark.skipif(
     "mode",
     [
         bftc.ExecutionMode.SEQUENTIAL,
-        bftc.ExecutionMode.SINGLE_STREAM,
         bftc.ExecutionMode.MULTI_STREAM,
     ],
 )
 @pytest.mark.parametrize(
     "backend",
     [
-        bftc.BatchedCodecBackend.HIGH_LEVEL,
+
         bftc.BatchedCodecBackend.LOW_LEVEL,
     ],
 )
@@ -42,8 +41,6 @@ def test_backend_and_execution_mode_matrix_roundtrip(
     scheduler.batched_codec_backend = backend
     scheduler.workspace_reuse = 1
     scheduler.use_default_stream = 1
-    if mode == bftc.ExecutionMode.MULTI_STREAM:
-        scheduler.max_concurrent_streams = 2
 
     compressed = bftc.tensors_split_compress(
         source,
@@ -101,9 +98,8 @@ def test_low_level_sequential_roundtrip_is_explicitly_supported() -> None:
 
 
 @pytest.mark.parametrize("mode", [bftc.ExecutionMode.SEQUENTIAL,
-                                  bftc.ExecutionMode.SINGLE_STREAM,
                                   bftc.ExecutionMode.MULTI_STREAM])
-@pytest.mark.parametrize("backend", [bftc.BatchedCodecBackend.HIGH_LEVEL,
+@pytest.mark.parametrize("backend", [
                                      bftc.BatchedCodecBackend.LOW_LEVEL])
 @pytest.mark.parametrize("reuse", [0, 1])
 @pytest.mark.parametrize("location", ["cpu", "cuda"])

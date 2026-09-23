@@ -86,11 +86,10 @@ DECOMPRESS_BACKEND_CHOICES = [
 
 EXECUTION_MODE_BY_NAME = {
     "sequential": bftc.ExecutionMode.SEQUENTIAL,
-    "single_stream": bftc.ExecutionMode.SINGLE_STREAM,
     "multi_stream": bftc.ExecutionMode.MULTI_STREAM,
 }
 
-DEFAULT_EXECUTION_MODE = "single_stream"
+DEFAULT_EXECUTION_MODE = "multi_stream"
 DEFAULT_BATCH_MEMORY_FRACTION = 0.90
 
 ALGORITHM_SPECIFIC_CODEC_ARGUMENTS = {
@@ -262,7 +261,9 @@ def build_layer_names(tensors: OrderedDict[str, torch.Tensor]) -> dict[str, str]
 def scheduler_options_to_dict(scheduler: Any) -> dict[str, Any]:
     return {
         "execution_mode": enum_name(scheduler.execution_mode),
-        "max_concurrent_streams": int(scheduler.max_concurrent_streams),
+        "enable_input_prefetch": int(scheduler.enable_input_prefetch),
+        "pinned_memory_fraction": float(scheduler.pinned_memory_fraction),
+        "input_staging_window_bytes": int(scheduler.input_staging_window_bytes),
         "batch_memory_fraction": float(scheduler.batch_memory_fraction),
         "batched_codec_backend": enum_name(scheduler.batched_codec_backend),
         "workspace_reuse": int(scheduler.workspace_reuse),
@@ -310,8 +311,6 @@ def file_stem_for_codec(codec: Any, scheduler: Any) -> str:
     execution_mode = enum_name(scheduler.execution_mode).lower()
     if execution_mode != DEFAULT_EXECUTION_MODE:
         parts.append(f"exec-{layout.sanitize_token(execution_mode)}")
-    if int(scheduler.max_concurrent_streams) != 0:
-        parts.append(f"streams-{int(scheduler.max_concurrent_streams)}")
     if abs(float(scheduler.batch_memory_fraction) - DEFAULT_BATCH_MEMORY_FRACTION) > 1e-12:
         parts.append(f"memfrac-{float_token(float(scheduler.batch_memory_fraction))}")
     if int(scheduler.workspace_reuse) != 0:
@@ -834,11 +833,9 @@ def scheduler_for_algorithm(
 ) -> Any:
     scheduler = bftc.SchedulerOptions()
     if args is None or args.execution_mode is None:
-        scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
+        scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
     else:
         scheduler.execution_mode = EXECUTION_MODE_BY_NAME[args.execution_mode]
-    if args is not None and args.max_concurrent_streams is not None:
-        scheduler.max_concurrent_streams = int(args.max_concurrent_streams)
     if args is not None and args.batch_memory_fraction is not None:
         scheduler.batch_memory_fraction = float(args.batch_memory_fraction)
     if args is not None and args.workspace_reuse is not None:

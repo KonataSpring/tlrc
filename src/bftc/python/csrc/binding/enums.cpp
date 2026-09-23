@@ -56,7 +56,7 @@ void bind_enums(py::module_& m) {
   bind_basic_enum<BatchedCodecBackend>(
       m,
       "BatchedCodecBackend",
-      {{"HIGH_LEVEL", BatchedCodecBackend::HIGH_LEVEL},
+      {
        {"LOW_LEVEL", BatchedCodecBackend::LOW_LEVEL}});
 
   bind_basic_enum<VerifyStatus>(
@@ -70,7 +70,6 @@ void bind_enums(py::module_& m) {
       m,
       "ExecutionMode",
       {{"SEQUENTIAL", ExecutionMode::SEQUENTIAL},
-       {"SINGLE_STREAM", ExecutionMode::SINGLE_STREAM},
        {"MULTI_STREAM", ExecutionMode::MULTI_STREAM}});
 
   bind_basic_enum<PackageLoadTarget>(

@@ -30,9 +30,9 @@ void bind_options(py::module_& m) {
   py::class_<SchedulerOptions>(m, "SchedulerOptions")
       .def(py::init<>())
       .def_readwrite("execution_mode", &SchedulerOptions::execution_mode)
-      .def_readwrite(
-          "max_concurrent_streams",
-          &SchedulerOptions::max_concurrent_streams)
+      .def_readwrite("enable_input_prefetch", &SchedulerOptions::enable_input_prefetch)
+      .def_readwrite("pinned_memory_fraction", &SchedulerOptions::pinned_memory_fraction)
+      .def_readwrite("input_staging_window_bytes", &SchedulerOptions::input_staging_window_bytes)
       .def_readwrite(
           "batch_memory_fraction",
           &SchedulerOptions::batch_memory_fraction)

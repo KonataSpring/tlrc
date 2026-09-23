@@ -1879,10 +1879,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--execution-modes",
         type=lower_token,
         nargs="+",
-        default=["single_stream"],
+        default=["multi_stream"],
         choices=sorted(cm.EXECUTION_MODE_BY_NAME),
     )
-    parser.add_argument("--max-concurrent-streams", type=non_negative_int, default=None)
     parser.add_argument("--batch-memory-fraction", type=positive_float, default=None)
     parser.add_argument("--workspace-reuse", type=zero_or_one_int, default=1)
     parser.add_argument("--generate-report", type=zero_or_one_int, default=0)

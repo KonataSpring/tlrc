@@ -35,6 +35,8 @@ inline void check_low_level_statuses(
 }
 
 inline void validate_low_level_batched_codec_options(const BatchedCodecOptions& opts) {
+  if (opts.codec_opts.checksum_mode != ChecksumPolicy::NO_CHECKSUM)
+    throw_invalid("LOW_LEVEL does not support checksum computation/verification");
   if (opts.codec_opts.bitstream_mode != BitstreamKind::NVCOMP_NATIVE) {
     throw_invalid("LOW_LEVEL requires bitstream_mode=NVCOMP_NATIVE");
   }

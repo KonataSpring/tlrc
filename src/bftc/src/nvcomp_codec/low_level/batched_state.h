@@ -1,4 +1,5 @@
 #pragma once
+#include "nvcomp_codec/common/workspace_usage.h"
 
 #include "nvcomp_codec/common/alloc_internal.h"
 #include "nvcomp_codec/common/batched_internal.h"
@@ -65,6 +66,11 @@ class LowLevelBatchedSession {
       cudaStream_t stream,
       int device);
   ~LowLevelBatchedSession();
+  CodecWorkspaceUsage workspace_usage() const;
+  // Terminal device retirement on the owning stream. Keep this session alive
+  // until completion: host descriptor storage can still be read by queued copies.
+  // No further codec operations may use the session after this call.
+  void retire_device_workspace() noexcept;
 
   LowLevelBatchedSession(const LowLevelBatchedSession&) = delete;
   LowLevelBatchedSession& operator=(const LowLevelBatchedSession&) = delete;

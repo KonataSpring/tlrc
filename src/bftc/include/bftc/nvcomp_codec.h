@@ -49,7 +49,7 @@ enum class ANSCompressionType {
 };
 
 enum class BatchedCodecBackend {
-  HIGH_LEVEL = 0,
+  // Value 0 is retired; keep persisted LOW_LEVEL descriptors stable.
   LOW_LEVEL = 1
 };
 
@@ -165,8 +165,7 @@ CodecResult compress_device_buffer(
     cudaStream_t stream);
 
 void decompress_device_buffer(
-    const void* d_compressed,
-    std::size_t compressed_bytes,
+    const CompressedBuffer& compressed,
     uint8_t* d_output,
     std::size_t output_bytes,
     const CodecOptions& opts,

@@ -60,9 +60,11 @@ BatchPlannerReport = _C.BatchPlannerReport
 LibraryRunReport = _C.LibraryRunReport
 CodecRuntimeInfo = _C.CodecRuntimeInfo
 TensorLayout = _C.TensorLayout
+shutdown_workspace_pool = _C.shutdown_workspace_pool
 
 
 __all__ = [
+    "shutdown_workspace_pool",
     "ANSCompressionType",
     "BatchPlannerBatchReport",
     "BatchPlannerReport",

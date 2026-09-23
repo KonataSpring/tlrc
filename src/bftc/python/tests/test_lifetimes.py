@@ -13,7 +13,7 @@ pytestmark = [pytest.mark.cuda, pytest.mark.skipif(not torch.cuda.is_available()
 
 
 @pytest.mark.parametrize("mode", COMPRESSION_MODES)
-@pytest.mark.parametrize("backend", [bftc.BatchedCodecBackend.LOW_LEVEL, bftc.BatchedCodecBackend.HIGH_LEVEL])
+@pytest.mark.parametrize("backend", [bftc.BatchedCodecBackend.LOW_LEVEL])
 @pytest.mark.parametrize("reuse", [0, 1])
 @pytest.mark.parametrize("location", ["cpu", "cuda"])
 def test_returned_storage_survives_input_result_and_package_destruction(mode, backend, reuse, location):

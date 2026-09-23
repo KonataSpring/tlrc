@@ -42,6 +42,10 @@ void release_workspace_reuse_buffer(
 bool try_release_workspace_reuse_buffer(
     DeviceBuffer& buf,
     cudaStream_t stream = nullptr) noexcept;
+std::size_t workspace_allocation_capacity(int device, const void* ptr, std::size_t fallback);
+// Transfer a live allocation out of the reuse pool without copying or waiting.
+// The caller becomes its sole long-lived owner and must eventually cudaFree it.
+DeviceBuffer detach_workspace_reuse_buffer(DeviceBuffer buffer, int device);
 WorkspaceReusePoolStats get_workspace_reuse_pool_stats(int device = -1);
 void trim_workspace_reuse_pool(int device = -1);
 void trim_workspace_reuse_pool_for_allocation(

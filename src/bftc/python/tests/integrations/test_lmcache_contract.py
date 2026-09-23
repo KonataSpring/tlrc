@@ -21,6 +21,8 @@ def test_factory_only_in_new_module():
 @pytest.mark.parametrize("kwargs", [
     {"compression_mode": "none"}, {"unknown": 1}, {"chunk_size": 0},
     {"batch_memory_fraction": 0}, {"workspace_reuse": 2}, {"gpu": -1},
+    {"input_staging_window_bytes": 0}, {"input_staging_window_bytes": 32 * 1024**2},
+    {"input_staging_window_bytes": "67108864"},
 ])
 def test_invalid_options(kwargs):
     with pytest.raises(ValueError):
@@ -30,6 +32,14 @@ def test_invalid_options(kwargs):
 @pytest.mark.parametrize("mode", ["exp", "sm", "both", "direct"])
 def test_supported_mode_construction(mode):
     create_bftc_blob_codec({"gpu": 0, "compression_mode": mode})
+
+
+def test_adapter_preserves_fixed_window_on_external_stream():
+    from bftc.integrations.lmcache.options import _make_options, _scheduler_with_external_stream
+    assert _make_options({}).scheduler.input_staging_window_bytes == 128 * 1024**2
+    options = _make_options({"input_staging_window_bytes": 256 * 1024**2})
+    cloned = _scheduler_with_external_stream(options.scheduler, 1234)
+    assert cloned.input_staging_window_bytes == 256 * 1024**2
 
 
 def test_parts_owner_and_exact_capacity():
@@ -84,10 +94,10 @@ def test_group_roundtrip_and_stream_completion(mode, reports):
 
 
 @pytest.mark.cuda
-def test_mixed_mode_and_backend_blobs_restore_in_original_order():
+def test_mixed_mode_blobs_restore_in_original_order():
     stream = torch.cuda.Stream()
     blobs, inputs, signatures = [], [], set()
-    for backend in ("low_level", "high_level"):
+    for backend in ("low_level",):
         for mode in ("exp", "sm", "both", "direct"):
             codec = create_bftc_blob_codec({"gpu": 0, "compression_mode": mode,
                                           "batched_codec_backend": backend})
@@ -101,7 +111,7 @@ def test_mixed_mode_and_backend_blobs_restore_in_original_order():
             signatures.add(_blob_merge_signature(_parse_blob_views(blob.tensor)[0]))
             blobs.append(blob)
             inputs.append([value])
-    assert len(signatures) == 8
+    assert len(signatures) == 4
     outputs = [[torch.empty_like(group[0])] for group in inputs]
     create_bftc_blob_codec({"gpu": 0}).decompress_blobs_to_tensor_groups(
         blobs, outputs, external_stream=stream.cuda_stream)

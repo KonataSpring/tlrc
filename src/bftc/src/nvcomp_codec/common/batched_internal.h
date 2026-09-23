@@ -11,10 +11,6 @@
 
 namespace bftc::nvcomp_codec {
 
-namespace high_level {
-class HighLevelManagerSession;
-} // namespace high_level
-using HighLevelManagerSession = high_level::HighLevelManagerSession;
 namespace low_level {
 class LowLevelBatchedSession;
 } // namespace low_level
@@ -29,9 +25,8 @@ struct BatchedCodecOptions {
 
   // Internal execution hint. A backend may place all exact-size tensor
   // outputs for one codec batch in a single owning allocation while exposing
-  // non-owning per-tensor views through device_chunks. SINGLE_STREAM enables
-  // this, as do batched representation workers. The default EXP MULTI_STREAM
-  // path and SEQUENTIAL keep their native ownership models.
+  // non-owning per-tensor views through device_chunks. MULTI_STREAM enables
+  // this for all schedulers; scheduling and codec allocation are independent.
   int aggregate_compressed_outputs = 0;
 };
 
@@ -69,7 +64,7 @@ struct BatchedCompressedBuffer {
   // When non-empty, these allocations own the storage referenced by
   // device_chunks. An OOM-retry result can contain more than one allocation.
   // When empty, each non-null device_chunks entry owns its allocation for
-  // HIGH_LEVEL and non-aggregate LOW_LEVEL paths.
+  // non-aggregate codec paths.
   std::vector<BatchedOwnedDeviceAllocation> owned_device_allocations;
 };
 
@@ -106,7 +101,6 @@ PendingBatchedCompression launch_compress_device_buffers_batched(
     const std::vector<BatchedInputBufferView>& inputs,
     const BatchedCodecOptions& opts,
     cudaStream_t stream,
-    HighLevelManagerSession* high_level_session = nullptr,
     LowLevelBatchedSession* low_level_session = nullptr);
 
 BatchedCodecResult finalize_compress_device_buffers_batched(
@@ -119,7 +113,6 @@ BatchedCodecResult compress_device_buffers_batched_with_oom_retry(
     const BatchedCodecOptions& opts,
     cudaStream_t stream,
     BatchedCodecRetryStats* retry_stats,
-    HighLevelManagerSession* high_level_session = nullptr,
     LowLevelBatchedSession* low_level_session = nullptr);
 
 PendingBatchedDecompression launch_decompress_device_buffers_batched(
@@ -128,7 +121,6 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched(
     const std::vector<std::size_t>& uncompressed_bytes,
     const BatchedCodecOptions& opts,
     cudaStream_t stream,
-    HighLevelManagerSession* high_level_session = nullptr,
     LowLevelBatchedSession* low_level_session = nullptr);
 
 ScratchStats finalize_decompress_device_buffers_batched(
@@ -143,7 +135,6 @@ void decompress_device_buffers_batched_with_oom_retry(
     const BatchedCodecOptions& opts,
     cudaStream_t stream,
     BatchedCodecRetryStats* retry_stats,
-    HighLevelManagerSession* high_level_session = nullptr,
     LowLevelBatchedSession* low_level_session = nullptr);
 
 void free_batched_compressed_buffer(

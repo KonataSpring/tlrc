@@ -1,4 +1,6 @@
 #include "top/execution/copy_only.h"
+#include "top/execution/memory_budget.h"
+#include "common/host_memory.h"
 #include "common/memory.h"
 #include <cstring>
 #include "top/package/buffers.h"
@@ -50,6 +52,13 @@ CompressTensorViewsResult compress_copy_only(const CompressTensorViewsRequest& r
                                                     req.output_location, main.stream,
                                                     req.split_merge_opts.gpu, true);
   };
+  if (req.output_location == MemoryLocation::DEVICE && !req.package_buffer_allocator) {
+    MemoryBudget memory(req.split_merge_opts.gpu);
+    const auto available = memory.reclaim(pkg.meta.exp_payload_bytes, memory.free_bytes());
+    memory.require(pkg.meta.exp_payload_bytes, available, "NONE raw payload allocation");
+  }
+  if (req.output_location == MemoryLocation::HOST && !req.package_buffer_allocator)
+    common::require_host_memory(pkg.meta.exp_payload_bytes, "NONE CPU output");
   pkg.exp_payload = allocate(PackagePayloadKind::EXP, pkg.meta.exp_payload_bytes);
   // The empty section is still an allocator/ownership boundary (not scratch).
   // In particular, the Python bridge retains both allocator-returned tensors.

@@ -79,7 +79,7 @@ def test_synthetic_checkpoint_raw_and_bftc_weight_flows(tmp_path, mode):
     assert raw.status == "ok", raw.error
     encoded = weight.run_one_bftc_flow(
         **common, algorithm_name="ans", chunk_size_override=65536,
-        execution_mode="single_stream", batched_codec_backend="low_level", package_loader="cpp_mmap",
+        execution_mode="multi_stream", batched_codec_backend="low_level", package_loader="cpp_mmap",
     )
     assert len(encoded) == 1
     assert encoded[0].status == "ok", encoded[0].error

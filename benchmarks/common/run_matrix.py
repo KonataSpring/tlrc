@@ -95,7 +95,7 @@ def expand(config: dict, groups: list[str], models: list[str] | None) -> list[di
                                 if representation == "bftc":
                                     case.update(compression_mode=micro["compression_mode"], algorithm=micro["algorithm"],
                                                 codec_chunk_size=micro["codec_chunk_size"], backend="low_level",
-                                                execution_mode="single_stream", workspace_reuse=micro["workspace_reuse"])
+                                                execution_mode="multi_stream", workspace_reuse=micro["workspace_reuse"])
                                 add(group, case)
                 continue
             concurrencies = [e2e["concurrency"]]

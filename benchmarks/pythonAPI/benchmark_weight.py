@@ -65,7 +65,6 @@ PLANNER_SUMMARY_FIELDS = (
 )
 
 BATCHED_CODEC_BACKEND_BY_NAME = {
-    "high_level": bftc.BatchedCodecBackend.HIGH_LEVEL,
     "low_level": bftc.BatchedCodecBackend.LOW_LEVEL,
 }
 
@@ -743,8 +742,6 @@ def make_scheduler(
     scheduler = bftc.SchedulerOptions()
     scheduler.execution_mode = cm.EXECUTION_MODE_BY_NAME[execution_mode]
     scheduler.batched_codec_backend = BATCHED_CODEC_BACKEND_BY_NAME[batched_codec_backend]
-    if args.max_concurrent_streams is not None:
-        scheduler.max_concurrent_streams = int(args.max_concurrent_streams)
     if args.batch_memory_fraction is not None:
         scheduler.batch_memory_fraction = float(args.batch_memory_fraction)
     scheduler.workspace_reuse = int(args.workspace_reuse)
@@ -760,8 +757,6 @@ def make_decompress_scheduler(
     scheduler = bftc.SchedulerOptions()
     scheduler.execution_mode = cm.EXECUTION_MODE_BY_NAME[execution_mode]
     scheduler.batched_codec_backend = BATCHED_CODEC_BACKEND_BY_NAME[batched_codec_backend]
-    if args.max_concurrent_streams is not None:
-        scheduler.max_concurrent_streams = int(args.max_concurrent_streams)
     if args.batch_memory_fraction is not None:
         scheduler.batch_memory_fraction = float(args.batch_memory_fraction)
     scheduler.workspace_reuse = int(args.workspace_reuse)
@@ -1629,12 +1624,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--execution-modes",
         type=cm.lower_token,
         nargs="+",
-        default=["single_stream"],
+        default=["multi_stream"],
         choices=sorted(cm.EXECUTION_MODE_BY_NAME),
         help="Scheduler execution-mode dimension.",
     )
     parser.add_argument("--workspace-reuse", type=zero_or_one_int, default=1)
-    parser.add_argument("--max-concurrent-streams", type=cm.non_negative_int, default=None)
     parser.add_argument("--batch-memory-fraction", type=cm.batch_memory_fraction_float, default=None)
     parser.add_argument(
         "--package-loader",

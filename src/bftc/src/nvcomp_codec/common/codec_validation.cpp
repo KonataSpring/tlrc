@@ -39,17 +39,15 @@ void validate_codec_options(const CodecOptions& opts) {
   }
   switch (opts.checksum_mode) {
     case ChecksumPolicy::NO_CHECKSUM:
-    case ChecksumPolicy::COMPUTE_AND_VERIFY:
       break;
     default:
-      common::throw_invalid("codec_opts.checksum_mode is invalid");
+      common::throw_invalid("nvCOMP LOW_LEVEL supports only checksum_mode=NO_CHECKSUM");
   }
   switch (opts.bitstream_mode) {
     case BitstreamKind::NVCOMP_NATIVE:
-    case BitstreamKind::RAW:
       break;
     default:
-      common::throw_invalid("codec_opts.bitstream_mode is invalid");
+      common::throw_invalid("nvCOMP LOW_LEVEL requires bitstream_mode=NVCOMP_NATIVE");
   }
   if (opts.chunk_size == 0) {
     common::throw_invalid("codec_opts.chunk_size must be > 0");
@@ -80,11 +78,11 @@ void validate_codec_options(const CodecOptions& opts) {
   }
   const std::string backend = common::lower_ascii(opts.decompress_backend);
   if (!(backend.empty() || backend == "default" || backend == "cuda" || backend == "gpu" ||
-        backend == "hardware" || backend == "hw" || backend == "de" ||
-        backend == "cpu" || backend == "hybrid")) {
+        backend == "hardware" || backend == "hw" || backend == "de" || backend == "cpu" ||
+        backend == "hybrid")) {
     common::throw_invalid(
         "codec_opts.decompress_backend must be one of: default/cuda/gpu/hardware/hw/de/cpu/hybrid");
   }
 }
 
-}
+}  // namespace bftc::nvcomp_codec

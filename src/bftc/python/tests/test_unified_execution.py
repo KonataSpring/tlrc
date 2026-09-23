@@ -25,11 +25,10 @@ def small_inputs():
 
 @pytest.mark.parametrize("mode", ["exp", "sm", "both", "direct"])
 @pytest.mark.parametrize("execution", [
-    bftc.ExecutionMode.SEQUENTIAL, bftc.ExecutionMode.SINGLE_STREAM,
-    bftc.ExecutionMode.MULTI_STREAM,
+    bftc.ExecutionMode.SEQUENTIAL, bftc.ExecutionMode.MULTI_STREAM,
 ])
 @pytest.mark.parametrize("backend", [
-    bftc.BatchedCodecBackend.LOW_LEVEL, bftc.BatchedCodecBackend.HIGH_LEVEL,
+    bftc.BatchedCodecBackend.LOW_LEVEL,
 ])
 def test_encoded_matrix(mode, execution, backend):
     source = small_inputs()
@@ -45,7 +44,7 @@ def test_encoded_matrix(mode, execution, backend):
     for report in (result.report, restored.report):
         assert report.batch_planner.task_count == expected_tasks
         planner = report.batch_planner
-        assert planner.stream_count == (2 if execution == bftc.ExecutionMode.MULTI_STREAM else 1)
+        assert planner.stream_count == 1  # GPU-resident inputs need no transfer stream.
         batches = planner.planned_batches
         assert all(0 <= batch.stream_index < planner.stream_count for batch in batches)
         assert sorted(index for batch in batches for index in batch.tensor_indices) == [
@@ -108,7 +107,7 @@ def test_both_selection_union_and_output_order():
 
 
 @pytest.mark.parametrize("reports", [False, True])
-@pytest.mark.parametrize("backend", [bftc.BatchedCodecBackend.LOW_LEVEL, bftc.BatchedCodecBackend.HIGH_LEVEL])
+@pytest.mark.parametrize("backend", [bftc.BatchedCodecBackend.LOW_LEVEL])
 def test_external_stream_reports_and_owner_lifetime(reports, backend):
     stream = torch.cuda.Stream()
     scheduler = make_scheduler(backend=backend, execution=bftc.ExecutionMode.MULTI_STREAM)
@@ -155,7 +154,7 @@ def test_phase_reports_and_global_round_budget(mode):
 
 
 @pytest.mark.parametrize("backend", [
-    bftc.BatchedCodecBackend.LOW_LEVEL, bftc.BatchedCodecBackend.HIGH_LEVEL])
+    bftc.BatchedCodecBackend.LOW_LEVEL])
 def test_direct_mixed_alignment_with_reused_outputs(backend):
     base = make_bit_tensor(torch.float16, 193, "cuda")
     source = {"aligned": base[:64], "offset": base[1:65], "tail": base[3:68]}
@@ -170,7 +169,7 @@ def test_direct_mixed_alignment_with_reused_outputs(backend):
 
 
 @pytest.mark.parametrize("backend", [
-    bftc.BatchedCodecBackend.LOW_LEVEL, bftc.BatchedCodecBackend.HIGH_LEVEL])
+    bftc.BatchedCodecBackend.LOW_LEVEL])
 def test_payload_padding_is_zero_after_gather(backend):
     source = small_inputs()
     scheduler = make_scheduler(backend=backend, execution=bftc.ExecutionMode.MULTI_STREAM)

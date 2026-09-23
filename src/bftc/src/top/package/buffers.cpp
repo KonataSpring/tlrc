@@ -1,7 +1,41 @@
 #include "top/package/buffers.h"
 #include "common/memory.h"
+#include "common/host_memory.h"
+#include "common/workspace_pool.h"
 #include <utility>
+#include <algorithm>
+#include <cstring>
 namespace bftc::top::package {
+void copy_payload_to_host(const std::vector<PayloadCopy>& copies, OwnedBuffer& output,
+                           cudaStream_t stream) {
+  auto ordered = copies;
+  std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.offset < b.offset; });
+  std::vector<PayloadCopy> runs;
+  for (const auto& copy : ordered) {
+    if (!copy.bytes) continue;
+    common::validate_range_within(copy.offset, copy.bytes, output.bytes, "HOST payload copy");
+    if (!runs.empty()) {
+      auto& last = runs.back();
+      if (copy.offset < last.offset + last.bytes) common::throw_invalid("overlapping HOST payload copies");
+      if (last.allocation && copy.allocation == last.allocation &&
+          copy.source == last.source + (copy.offset - last.offset)) {
+        last.bytes = common::checked_add(copy.offset - last.offset, copy.bytes, "HOST copy run");
+        continue;
+      }
+    }
+    runs.push_back(copy);
+  }
+  auto* destination = static_cast<std::uint8_t*>(output.ptr);
+  std::size_t end = 0;
+  for (const auto& run : runs) {
+    if (run.offset > end) std::memset(destination + end, 0, run.offset - end);
+    end = run.offset + run.bytes;
+  }
+  if (end < output.bytes) std::memset(destination + end, 0, output.bytes - end);
+  for (const auto& run : runs)
+    common::copy_buffer_to_host_async(destination + run.offset, run.source, run.bytes,
+                                      stream, "package payload direct D2H");
+}
 namespace {
 void validate_external_package_buffer(
     const OwnedBuffer& buf,
@@ -35,68 +69,6 @@ void validate_external_package_buffer(
   }
 }
 
-}
-CompressionPackage move_compression_package_to_location(
-    CompressionPackage&& pkg,
-    MemoryLocation dst_location,
-    cudaStream_t stream,
-    bool pinned_host,
-    bool collect_metrics,
-    double& write_ms_accumulator) {
-  if (dst_location == MemoryLocation::DEVICE) {
-    return std::move(pkg);
-  }
-
-  CompressionPackageOwner src_owner(std::move(pkg));
-  CompressionPackageOwner out_owner;
-  auto& src = src_owner.get();
-  auto& out = out_owner.get();
-
-  out.meta = std::move(src.meta);
-  out.exp_payload = common::allocate_host_buffer(src.exp_payload.bytes, pinned_host);
-  out.sm_payload = common::allocate_host_buffer(src.sm_payload.bytes, pinned_host);
-
-  const bool copy_exp = src.exp_payload.bytes != 0;
-  const bool copy_sm = src.sm_payload.bytes != 0;
-  const bool need_sync = copy_exp || copy_sm;
-  const auto copy_t0 = (collect_metrics && need_sync)
-                           ? std::chrono::steady_clock::now()
-                           : std::chrono::steady_clock::time_point{};
-  bool pending_copy = false;
-  try {
-    if (copy_exp) {
-      common::copy_buffer_to_host_async(
-          out.exp_payload.ptr,
-          src.exp_payload.ptr,
-          src.exp_payload.bytes,
-          stream,
-          "cudaMemcpyAsync D2H exp payload staging failed");
-      pending_copy = true;
-    }
-    if (copy_sm) {
-      common::copy_buffer_to_host_async(
-          out.sm_payload.ptr,
-          src.sm_payload.ptr,
-          src.sm_payload.bytes,
-          stream,
-          "cudaMemcpyAsync D2H sm payload staging failed");
-      pending_copy = true;
-    }
-    if (need_sync) {
-      common::check_cuda(cudaStreamSynchronize(stream), "compression package D2H staging sync failed");
-      pending_copy = false;
-      if (collect_metrics) {
-        const auto copy_t1 = std::chrono::steady_clock::now();
-        write_ms_accumulator += common::wall_elapsed_ms(copy_t0, copy_t1);
-      }
-    }
-  } catch (...) {
-    if (pending_copy && cudaStreamSynchronize(stream) != cudaSuccess) {
-      cudaGetLastError();
-    }
-    throw;
-  }
-  return out_owner.release();
 }
 
 OwnedBuffer allocate_package_device_buffer(
@@ -148,6 +120,27 @@ OwnedBuffer allocate_package_payload_buffer(
     return common::allocate_host_buffer(bytes, false);
   }
   common::throw_invalid("unsupported package payload buffer location");
+}
+
+OwnedBuffer adopt_package_device_buffer(DeviceBuffer& allocation, std::size_t logical_bytes, int gpu) {
+  if (logical_bytes > allocation.bytes || (logical_bytes && !allocation.ptr))
+    common::throw_invalid("adopted package payload exceeds its allocation");
+  auto holder = std::make_shared<common::DeviceBufferOwner>();
+  // Allocate the host owner before detaching; allocation failure leaves the
+  // original codec/pool ownership unchanged. No GPU allocation or copy follows.
+  const auto detached = common::detach_workspace_reuse_buffer(allocation, gpu);
+  holder->ptr = detached.ptr;
+  holder->bytes = detached.bytes;
+  holder->device = gpu;
+  OwnedBuffer out;
+  out.ptr = detached.ptr;
+  out.bytes = logical_bytes;
+  out.location = MemoryLocation::DEVICE;
+  out.ownership = BufferOwnership::LIBRARY;
+  out.device = gpu;
+  out.owner = std::move(holder);
+  allocation = {};
+  return out;
 }
 
 }

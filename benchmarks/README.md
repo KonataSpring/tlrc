@@ -373,7 +373,7 @@ Run the five categories separately in this order:
 There is one shell entrypoint per category; there is no top-level launcher.
 Individual matrices still automate their own cases, logging and resume.
 Settings live in [configs/matrix_config.json](configs/matrix_config.json). The measured BFTC
-system path remains EXP, ANS 64 KiB, LOW_LEVEL + SINGLE_STREAM, workspace reuse,
+system path remains EXP, ANS 64 KiB, LOW_LEVEL + MULTI_STREAM, workspace reuse,
 byte verification and no core report collection.
 
 ### Inputs and Counts

@@ -287,8 +287,8 @@ Options:
 | `deflate_algorithm` | `0`, `1`, `2`, `3`, `4`, `5` | `1` | Deflate compression level from highest-throughput / entropy-only (`0`) to lowest-throughput / highest-compression (`5`). |
 | `gdeflate_algorithm` | `0`, `1`, `2`, `3`, `4`, `5` | `1` | GDeflate compression level from highest-throughput / entropy-only (`0`) to lowest-throughput / highest-compression (`5`). |
 | `ans_scheme` | `AUTO`, `RANS` | `RANS` | Selects the ANS scheme when `algorithm=ANS`. |
-| `checksum_mode` | `NO_CHECKSUM`, `COMPUTE_AND_VERIFY` | `NO_CHECKSUM` | Controls checksum generation and verification. |
-| `bitstream_mode` | `NVCOMP_NATIVE`, `RAW` | `NVCOMP_NATIVE` | Controls whether nvCOMP writes its native wrapped bitstream or the raw algorithm stream. |
+| `checksum_mode` | `NO_CHECKSUM`, `COMPUTE_AND_VERIFY` | `NO_CHECKSUM` | Reserved codec contract; current LOW_LEVEL accepts only NO_CHECKSUM. |
+| `bitstream_mode` | `NVCOMP_NATIVE`, `RAW` | `NVCOMP_NATIVE` | Current LOW_LEVEL accepts only NVCOMP_NATIVE; payloads use explicit sidecars, not HLIF self-description. |
 | `decompress_backend` | `default`, `cuda`, `gpu`, `hardware`, `hw`, `de` | `"cuda"` | `cuda`/`gpu` explicitly select CUDA SM execution; `default` allows nvCOMP to choose; `hardware`/`hw`/`de` require a supported algorithm and decompression engine. |
 | `sort_before_hw_decompress` | `0`, `1` | `0` | Enables pre-sort optimization for hardware decompression paths where supported. |
 
@@ -296,17 +296,19 @@ Options:
 
 | Field | Values | Default | Purpose |
 | --- | --- | --- | --- |
-| `execution_mode` | `SEQUENTIAL`, `SINGLE_STREAM`, `MULTI_STREAM` | `SINGLE_STREAM` | Chooses the top-level scheduling strategy. |
-| `max_concurrent_streams` | Non-negative integer count (`>= 0`) | `0` | Caps stream concurrency in multistream execution; `0` means implementation default. |
+| `execution_mode` | `SEQUENTIAL`, `MULTI_STREAM` | `MULTI_STREAM` | Chooses per-tensor or greedy batched execution. |
+| `enable_input_prefetch` | `0`, `1` | `1` | In MULTI_STREAM, disables/enables one-batch lookahead; 0 retains greedy batching and the same pinned staging path on the compute stream. |
+| `pinned_memory_fraction` | Floating-point value in `(0, 1]` | `0.90` | CPU available-memory fraction reserved for the two pinned staging windows; not a final CPU output size limit. |
+| `input_staging_window_bytes` | 64/128/256/512 MiB in bytes | `134217728` | Per CPU pinned window; manual selection, independent of GPU input-slot capacity. |
 | `batch_memory_fraction` | Floating-point value in `(0, 1]` | `0.90` | Fraction of current free GPU memory considered usable for automatic byte-aware batching. |
-| `batched_codec_backend` | `HIGH_LEVEL`, `LOW_LEVEL` | `LOW_LEVEL` | Chooses the batched codec backend. `LOW_LEVEL` uses nvCOMP batched low-level APIs with explicit `codec_opts.chunk_size` sub-chunking and backend-aware metadata. `HIGH_LEVEL` uses nvCOMP high-level batched managers. Both require `bitstream_mode=NVCOMP_NATIVE` for batched package semantics. |
+| `batched_codec_backend` | `LOW_LEVEL` | `LOW_LEVEL` | Retained backend selection boundary. LOW_LEVEL uses nvCOMP C batched APIs with explicit subchunk sidecars; retired backend values are rejected. |
 | `workspace_reuse` | `0`, `1` | `0` | Reuses internal stream-ordered workspaces across batches. Final package payloads never enter the workspace pool. |
 | `pinned_host_outputs` | `0`, `1` | `0` | Uses pinned host memory for library-owned HOST compression package payloads where applicable. |
 | `use_default_stream` | `0`, `1` | `0` | Forces use of the CUDA default stream instead of a caller-provided external stream. |
 | `external_stream` | CUDA stream handle or `None` | `None` | Lets callers bind work to a non-default CUDA stream. |
 
 When reports are enabled, `LibraryRunReport.batch_planner` records byte-aware
-planning and retry observability for `SINGLE_STREAM` and `MULTI_STREAM`.
+planning and retry observability for `SEQUENTIAL` and `MULTI_STREAM`.
 It includes budget provenance (`budget_source`, CUDA free/total memory,
 fraction, and usable bytes), planned and executed batch lists,
 per-batch timing, estimated memory breakdown (`estimated_split_phase_bytes`,
@@ -318,7 +320,7 @@ nvCOMP manager work, compression global-peak estimates
 `estimated_final_sm_payload_bytes`, `estimated_package_assembly_peak_bytes`,
 `max_estimated_round_global_bytes`, `max_estimated_global_memory_bytes`, and
 `estimated_global_peak_exceeds_budget`), real EXP/SM/stored byte totals, task indices, public tensor
-indices, names, layer names, and multistream stream/round planned-load
+indices, names, layer names, and compute-step planned-load
 summaries. Internal nvCOMP workspace estimates still participate in byte-aware
 batch planning, while public reports now prioritize Actual scratch
 observability when reports are enabled.
@@ -456,7 +458,7 @@ Coverage includes:
 
 - default options and bytewise assertion checks (NaN payloads, signed zero,
   missing/duplicate outputs);
-- NONE/DIRECT/EXP/SM/BOTH across all three execution modes and both backends,
+- NONE/DIRECT/EXP/SM/BOTH across all three execution modes and the LOW_LEVEL backend,
   CPU/CUDA packages, mixed precision, and algorithm-specific DIRECT datatypes;
 - FP16/FP8 cluster tails, unaligned views and noncontiguous layouts, including
   independent CPU bit-packing references and exhaustive 8/16-bit encodings;
@@ -637,9 +639,9 @@ Per-mode behavior:
 import bftc
 
 scheduler = bftc.SchedulerOptions()
-scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
+scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
 # SEQUENTIAL: per-tensor split/merge path
-# SINGLE_STREAM and MULTI_STREAM: byte-budget batched path
+# MULTI_STREAM: one compute stream plus bounded CPU-input prefetch
 ```
 
 ## Advanced Options
@@ -668,7 +670,7 @@ It does not accept a separate `ReportOptions` object.
 ### Interpreting Byte-Aware Scheduling
 
 Byte-aware scheduling changes internal batch grouping and retry behavior for
-`SINGLE_STREAM` and `MULTI_STREAM`. It does **not** change package format,
+`SEQUENTIAL` and `MULTI_STREAM`. It does **not** change package format,
 tensor metadata layout, serialized metadata schema, or output correctness.
 
 Use `result.report.batch_planner` / `restored.report.batch_planner` to inspect:
@@ -678,7 +680,7 @@ Use `result.report.batch_planner` / `restored.report.batch_planner` to inspect:
 - per-batch timing, estimated split/codec phase memory breakdown, bound source, and real byte totals
 - compression global-peak estimates for retained compressed chunks, final package payloads, and package assembly overlap
 - task indices, public tensor indices, tensor names, and layer names
-- multistream stream/round planned-load summaries
+- compute-step planned-load summaries
 - OOM retry counters (`oom_retry_count`, `oom_retry_split_count`, `oom_retry_max_depth`)
 
 Host/device staging in the C++ core uses stream-ordered async copies while the
@@ -754,3 +756,182 @@ They contain one element, not zero elements. A scalar does not become a
 one-element vector in metadata or returned tensors. Native layouts accept ranks
 0..8; old BFTC builds that reject rank 0 must be upgraded before reading packages
 containing scalars.
+
+## Backend retirement and memory admission
+
+The nvCOMP HLIF implementation and its `HIGH_LEVEL` / `high_level` selection
+have been removed, not aliased. Persisted backend value 0 is rejected;
+`LOW_LEVEL=1` and existing LOW_LEVEL metadata v6 payloads retain their meaning.
+The algorithm/backend boundary remains available for future codec implementations.
+The C++ single-buffer compressor still returns `CodecResult`; the decompressor
+now takes `const CompressedBuffer&` (including subchunk sidecars), rather than a
+bare pointer plus compressed size. There is no self-describing HLIF bitstream
+reader or new container format.
+
+Compression planning now precedes owned CPU-input staging. CPU inputs are staged
+only for admitted complete tensor groups, then retired after their last reader.
+GPU inputs remain borrowed. Admission uses current free memory and actual retained
+allocation capacities; BOTH views sharing an owning slab are charged once.
+A single group may exceed the soft memory fraction, but is rejected before data
+allocation if its reservation cannot fit physical free memory after safe recovery.
+
+Before final payload allocation, execution enqueues device workspace/staging
+retirement on the owning streams and checks actual field sizes plus assembly
+scratch. Host descriptor owners remain alive through terminal completion. A host
+wait before assembly is needed only under memory pressure, to complete retirement
+and safely reclaim unused capacity; the normal path uses stream dependencies.
+Only inactive caches may be reclaimed; returning a buffer to a pool is not treated
+as driver-free memory. Report collection is independent of these checks.
+Caller-provided package allocators may return preallocated buffers already reflected
+in free memory: their allocation contract remains authoritative, while failures
+are annotated with phase and requested byte counts instead of silently falling back.
+Metadata stays on CPU. DEVICE output assembles GPU payloads. HOST output copies
+encoded batch results directly into their final CPU layout, without a final encoded
+GPU gather/allocation. Raw split fields still use a GPU temporary until their D2H.
+All paths retain their sources through one terminal completion wait.
+No hidden CPU spill, re-encoding or input aliasing is introduced.
+
+`staging_peak_bytes`, `staging_bytes_at_assembly`, `retired_session_bytes`,
+`retained_output_capacity_bytes`, `assembly_required_additional_bytes` and
+`memory_admission_replans` describe the runtime lifecycle when reports are enabled.
+`staging_bytes_at_assembly` conservatively includes enqueued frees whose completion
+events are not ready; it does not imply an active staging owner. Allocation totals
+are maintained incrementally, retirement events are reused within the operation,
+and each admission decision shares one free-memory snapshot (not cached across
+rounds). Original planned batches and executed batches may differ after admission.
+A bound-only estimated assembly peak does not prove actual allocation feasibility.
+
+## Bounded input-prefetch scheduler
+
+All encoded modes use one ordered compute chain. BOTH's fields stay paired,
+with one normal split/merge per tensor. Storage clusters are layouts, not tasks.
+Codec runs group effective configuration/input types; DIRECT can have multiple
+runs, but never multiple compute workers.
+
+Only SEQUENTIAL and MULTI_STREAM are supported. SEQUENTIAL processes one complete
+tensor per batch. MULTI_STREAM (default) uses byte-budget batches and, for CPU
+inputs, one nonblocking transfer stream to prefetch at most the next batch while
+the current batch computes. GPU-resident inputs are borrowed on the compute
+stream, with no transfer stream or extra copy. SINGLE_STREAM (including enum
+value 1) and max_concurrent_streams were removed; old names/configs are rejected.
+There is no cost-to-worker assignment, worker pool or cross-worker round barrier.
+
+Compression stages source tensors; restoration stages only selected stored fields.
+`input_staging_window_bytes` selects a fixed 64/128/256/512 MiB CPU pinned window
+(default 128 MiB), with two reusable windows and no automatic performance selection.
+The 90% CPU-memory fraction remains a safety ceiling, including visible cgroup
+limits. Small tasks and memory pressure may reduce actual capacity; requested,
+planned and effective sizes and limitation reasons are reported. Allocation failure
+retries a smaller pair during initialization, never growing with each batch.
+Already-pinned inputs copy directly; GPU inputs remain borrowed.
+
+Small pageable tensors are packed whole, in execution order. If the next tensor
+will not fit, submit the partially filled window without splitting that tensor.
+Large tensors use dedicated fragments, including their tail. Transfer only valid
+data plus required internal alignment gaps, not unused window capacity. Pageable
+bytes receive one CPU memcpy and no extra GPU scatter. Window fragmentation does
+not split a tensor's codec/transform task or reduce its full GPU-input requirement.
+
+EXP/SM/BOTH reuse one physical GPU input slot: record the last-input-reader event
+after split, then let transfer overwrite the slot with the next batch while compute
+encodes independent fields. DIRECT and restore can use two slots when admitted;
+DIRECT retains its input through finalize/retry. Restore releases after successful
+decode/finalize/retry when no staged RAW field remains, or after merge otherwise. Resident
+suffix leases from an OOM split prohibit overwriting the entire slot. Capacity stays
+charged while reusable and is retired explicitly before assembly. Input-slot capacity
+is independent of the CPU window size. Current compression finalization is pumped
+between window submissions, rather than waiting for the entire next batch upload.
+This is not disk prefetch and does not pin an entire checkpoint.
+
+Current execution reservations plus any additional physical input slot must fit both the
+soft budget and current free memory before prefetch is submitted. There is at
+most one lookahead batch, not a queue of future codec workspaces. If lookahead
+does not fit, it is deferred; optional prefetch OOM retires its partial allocations
+and the next batch follows normal admission/retry. No mode or representation is
+silently changed. Single indivisible groups can exceed the soft target, never
+knowingly the physical free space. Final output assembly still accounts for
+retained compressed results plus the final payload.
+
+Allocation retry splits only at complete tensor-group boundaries. NONE bypasses
+codec and prefetch resources and makes independent copies. Per-tensor output
+order, metadata v6, cluster packing and the synchronous public return are unchanged.
+Reports use stream index 0 for all compute batches; stream_count is 2 only when
+a CPU-input transfer stream exists. Existing round report fields describe serial
+compute steps, not simultaneous workers. prefetched_batch_count,
+prefetch_deferred_count and pinned_staging_peak_bytes expose the bounded pipeline.
+
+### Joint-budget planning and ablation
+
+The planner queries GPU free memory, available CPU RAM and DMA engine capability.
+Pinned RAM is not inferred from GPU free bytes. Existing input residency is already
+reflected in the resource snapshots; CPU final outputs are checked at their own
+allocation phase, after input staging has retired. Opaque caller allocators remain
+authoritative for preallocated outputs.
+
+Greedy admission uses binary search over complete tensor-group prefixes, with
+actual retained capacities and mode-specific persistent input-slot accounting. Static forecasts use
+codec bounds; runtime may merge forecast batches when real outputs are smaller.
+Before prefetch, the next batch is also checked against a forecast of the next
+execution phase. If an already-staged batch must be split, its GPU allocation
+owners and readiness event are partitioned/shared, not re-uploaded. Hard physical
+pressure can still cancel lookahead safely. Minimum-group infeasibility short-circuits
+larger-prefix searches; retries never merge previously bisected OOM batches.
+
+Reports include CPU headroom, planned window/budget, DMA engine count, H2D call
+count, pageable copy bytes, pin allocation/retry counts, and runtime planning/query
+time. GPU interval timings may overlap and include host submission gaps; do not
+sum them to infer end-to-end latency. Bound-only peak estimates are not measured
+GPU allocation peaks.
+
+Python exposes the existing native `shutdown_workspace_pool()` operation for
+explicit cache cleanup at a quiescent boundary. Normal tensor operations do not
+call it implicitly. The local-checkpoint ablation runner uses it outside timing
+for both variants; it must not be called concurrently with application work.
+
+The transfer stream inherits prior producer work on the supplied compute stream
+through a device event. This includes asynchronous D2H into already-pinned CPU
+inputs. Pageable CPU inputs must be ready for host access before the call, since
+the bounce path reads them with CPU memcpy.
+
+Packed input arenas use 256-byte-aligned per-span offsets. Admission includes
+alignment padding; only padding is zero-filled during CPU packing. Valid input
+bytes are copied once, without an extra GPU scatter. Prefetch slices share the
+arena owner and ready event; its full physical capacity remains charged until
+the allocation is actually retired (not merely made reusable). input_h2d_bytes and input_staging_padding_bytes distinguish
+transferred padding from pageable_staging_copy_bytes (valid source bytes).
+The 90% CPU setting is a ceiling, not an eager allocation or a throughput promise.
+
+### Execution and output optimizations
+
+- DIRECT budgets only actual alignment arenas; already-aligned inputs/outputs do
+  not reserve an unused split arena. HOST restore output staging is charged per
+  admitted complete-group batch, not allocated for the entire selection up front.
+- Pinned-window reuse waits for its own H2D only. Codec finalization is checked
+  without blocking between transfers; the window pump never waits for codec readiness.
+- Final GPU gather divides large outputs into 64 KiB byte tiles, with guarded
+  16-byte/8-byte vector copies and scalar tails. No stored alignment or format changes.
+- A single native codec slab may become the DEVICE package payload when its full
+  layout matches and no external allocator is supplied. Its ownership leaves the
+  workspace pool; it never aliases user input. PyTorch DEVICE allocation callbacks
+  and other external allocators remain authoritative and bypass this fast path.
+- CPU restore copies only written ranges (or the raw span for DIRECT), preserving
+  caller-owned prefixes, holes and excess capacity without a preservation H2D.
+- Per-operation indexed statistics and range estimates remove repeated task scans;
+  prepared-decompression fingerprints and LRU behavior are unchanged.
+- `adopted_payload_bytes`, `assembly_device_copy_bytes`, and
+  `output_staging_peak_bytes` expose these paths. HOST assembly timing includes
+  terminal D2H completion; phase timings can overlap and are not additive.
+
+Restore uses the same per-window progress mechanism as compression: while the
+next input is uploading, query current decode/status readiness without blocking,
+then submit finalize, merge and output copies exactly once. BOTH/DIRECT input
+leases can retire before merge/output D2H; EXP/SM retain staged raw fields through
+merge. Raw fields already on DEVICE remain borrowed and need not hold the CPU
+input slot. Codec retry completes before release, and resident suffix leases still
+prevent overwriting a slot. Completion failures propagate rather than becoming
+optional-prefetch failures. `restore_progress_completions`,
+`restore_decode_lease_release_count` and `restore_merge_lease_release_count` report
+batch progress and lease-release phases (not a guarantee of hardware overlap).
+Python packages still require both sections on the same memory location. Mixed
+section locations are covered at the native API boundary, not enabled implicitly
+by the Python adapter.

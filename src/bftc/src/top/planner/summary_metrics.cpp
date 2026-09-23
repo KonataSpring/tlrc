@@ -151,7 +151,7 @@ BatchPlannerBatchReport project_batch(const ExecutionPlan& plan, const BatchPlan
   BatchPlannerBatchReport row;
   const auto& range = batch.range;
   const auto& m = range.breakdown;
-  row.stream_index = batch.worker;
+  row.stream_index = 0;
   row.begin = range.begin;
   row.end = range.end;
   row.tensor_count = batch.groups.size();
@@ -314,18 +314,28 @@ void describe_execution_plan(LibraryRunReport& report, const ExecutionPlan& plan
   auto& r = report.batch_planner;
   r.enabled = 1;
   r.execution_mode = scheduler.execution_mode;
-  r.stream_count = plan.workers;
+  r.stream_count = (plan.prefetch ? 2 : 1);
   r.resolved_byte_budget = r.usable_memory_bytes = plan.budget;
   r.batch_memory_fraction = scheduler.batch_memory_fraction;
   r.cuda_free_mem_bytes = plan.free_bytes;
   r.cuda_total_mem_bytes = plan.total_bytes;
+  r.host_available_bytes = plan.host_memory.available_bytes;
+  r.host_cgroup_limited = plan.host_memory.cgroup_limited;
+  r.host_staging_budget_bytes = plan.host_staging_budget;
+  r.planned_pinned_window_bytes = plan.pinned_window_bytes;
+  r.requested_pinned_window_bytes = scheduler.input_staging_window_bytes;
+  if (plan.pinned_window_bytes && plan.pinned_window_bytes < scheduler.input_staging_window_bytes)
+    r.pinned_window_limit_reason = plan.host_staging_budget / 2 < scheduler.input_staging_window_bytes
+                                      ? "host_budget" : "small_task";
+  r.lookahead_reserve_bytes = plan.lookahead_reserve_bytes;
+  r.dma_async_engine_count = plan.dma_async_engine_count;
   r.batch_memory_fraction_scaled_bytes = plan.budget;
-  r.stream_planned_batch_counts.resize(plan.workers);
-  r.stream_planned_tensor_counts.resize(plan.workers);
-  r.stream_planned_variable_bytes.resize(plan.workers);
-  r.stream_planned_total_bytes.resize(plan.workers);
+  r.stream_planned_batch_counts.resize((plan.prefetch ? 2 : 1));
+  r.stream_planned_tensor_counts.resize((plan.prefetch ? 2 : 1));
+  r.stream_planned_variable_bytes.resize((plan.prefetch ? 2 : 1));
+  r.stream_planned_total_bytes.resize((plan.prefetch ? 2 : 1));
   r.budget_source =
-      "post-staging free GPU bytes; complete groups; global rounds and assembly overlap";
+      "pre-staging free GPU bytes; one compute chain; bounded next-batch prefetch";
   r.max_rounds = plan.rounds.size();
   r.estimated_final_sm_payload_bytes = plan.final_section_bounds[1];
   r.estimated_final_exp_payload_bytes = plan.final_section_bounds[0];
@@ -352,10 +362,10 @@ void describe_execution_plan(LibraryRunReport& report, const ExecutionPlan& plan
       auto row = project_batch(plan, batch);
       row.batch_index = r.planned_batches.size();
       row.round_index = i;
-      ++r.stream_planned_batch_counts[batch.worker];
-      r.stream_planned_tensor_counts[batch.worker] += batch.groups.size();
-      r.stream_planned_variable_bytes[batch.worker] += batch.range.breakdown.variable_bytes;
-      r.stream_planned_total_bytes[batch.worker] += row.estimated_total_bytes;
+      ++r.stream_planned_batch_counts[0];
+      r.stream_planned_tensor_counts[0] += batch.groups.size();
+      r.stream_planned_variable_bytes[0] += batch.range.breakdown.variable_bytes;
+      r.stream_planned_total_bytes[0] += row.estimated_total_bytes;
       r.max_estimated_batch_bytes =
           std::max(r.max_estimated_batch_bytes, row.estimated_total_bytes);
       r.planned_batches.push_back(row);

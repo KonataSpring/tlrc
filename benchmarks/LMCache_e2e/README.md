@@ -57,7 +57,7 @@ working-set-ratio argument is used.
 All four configured models participate in the main group:
 Qwen3.5-4B/9B, Gemma-4-E4B-it/12B-it. Sensitivity groups use Qwen3.5-4B and
 Gemma-4-E4B-it. The default engine is vLLM. BFTC uses EXP, ANS, 64 KiB,
-LOW_LEVEL + SINGLE_STREAM, workspace reuse, and no core report collection.
+LOW_LEVEL + MULTI_STREAM, workspace reuse, and no core report collection.
 The E2E total context ceiling is 128K (131,072 tokens), with up to 256 output tokens
 and request concurrency 4. There are no context-length or concurrency sweep
 groups. Multi-round schedules characterize request ordering and history reuse,

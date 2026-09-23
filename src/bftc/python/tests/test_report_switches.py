@@ -17,7 +17,7 @@ pytestmark = [pytest.mark.cuda, pytest.mark.skipif(
 def test_generate_report_false_keeps_compute_report_disabled(mode) -> None:
     source = make_sample_tensors("cuda")
     scheduler = bftc.SchedulerOptions()
-    scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
+    scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
     scheduler.batched_codec_backend = bftc.BatchedCodecBackend.LOW_LEVEL
     scheduler.workspace_reuse = 1
 
@@ -44,7 +44,7 @@ def test_generate_report_false_keeps_compute_report_disabled(mode) -> None:
 def test_generate_report_true_populates_planner_and_scratch_fields(mode) -> None:
     source = make_sample_tensors("cuda")
     scheduler = bftc.SchedulerOptions()
-    scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
+    scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
     scheduler.batched_codec_backend = bftc.BatchedCodecBackend.LOW_LEVEL
     scheduler.workspace_reuse = 1
 

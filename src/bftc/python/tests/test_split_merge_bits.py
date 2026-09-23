@@ -37,7 +37,7 @@ def reference_fields(tensor):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float8_e4m3fn, torch.float8_e5m2])
-@pytest.mark.parametrize("execution", [bftc.ExecutionMode.SEQUENTIAL, bftc.ExecutionMode.SINGLE_STREAM,
+@pytest.mark.parametrize("execution", [bftc.ExecutionMode.SEQUENTIAL, bftc.ExecutionMode.MULTI_STREAM,
                                        bftc.ExecutionMode.MULTI_STREAM])
 def test_cluster_boundaries_and_scalar_fallback_against_bit_reference(dtype, execution):
     source = {}

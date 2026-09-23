@@ -52,7 +52,7 @@ def run_codec_cases(
         torch.cuda.set_device(args.gpu)
         device = torch.device("cuda", args.gpu)
         scheduler = bftc.SchedulerOptions()
-        scheduler.execution_mode = bftc.ExecutionMode.SINGLE_STREAM
+        scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
         scheduler.batched_codec_backend = bftc.BatchedCodecBackend.LOW_LEVEL
         scheduler.workspace_reuse = 1
         configs = list(dict.fromkeys(configs))

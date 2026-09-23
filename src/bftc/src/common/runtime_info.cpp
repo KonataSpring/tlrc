@@ -55,21 +55,11 @@ std::string codec_runtime_info_to_json(const CodecRuntimeInfo& info) {
   return oss.str();
 }
 
-CodecRuntimeInfo make_codec_runtime_info_for_serial(
-    const CodecOptions& opts,
-    BatchedCodecBackend requested_backend) {
-  const bool uses_low_level_backend =
-      requested_backend == BatchedCodecBackend::LOW_LEVEL;
-  CodecRuntimeInfo info = make_default_codec_runtime_info(
-      opts,
-      uses_low_level_backend ? CodecExecutionKind::BATCHED
-                             : CodecExecutionKind::SINGLE_BUFFER,
-      requested_backend);
-  info.effective_batched_backend = requested_backend;
-  info.used_batched_codec = uses_low_level_backend ? 1 : 0;
-  info.note = uses_low_level_backend
-      ? "sequential path uses nvCOMP low-level batched API one tensor at a time"
-      : "sequential path uses nvCOMP high-level single-buffer codec primitives";
+CodecRuntimeInfo make_codec_runtime_info_for_serial(const CodecOptions& opts, BatchedCodecBackend backend) {
+  auto info = make_default_codec_runtime_info(opts, CodecExecutionKind::BATCHED, backend);
+  info.effective_batched_backend = backend;
+  info.used_batched_codec = 1;
+  info.note = "sequential scheduling uses one complete tensor group per codec batch";
   return info;
 }
 
@@ -83,9 +73,6 @@ CodecRuntimeInfo make_codec_runtime_info_for_batched(
   info.used_batched_codec = 1;
 
   switch (effective_backend) {
-    case BatchedCodecBackend::HIGH_LEVEL:
-      info.note = "batched adapter used nvCOMP high-level manager batched path";
-      break;
     case BatchedCodecBackend::LOW_LEVEL:
       info.note = "batched adapter used nvCOMP low-level batched API";
       break;

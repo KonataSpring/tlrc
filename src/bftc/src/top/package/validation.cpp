@@ -121,7 +121,7 @@ void validate_compression_package_meta(const CompressionPackageMeta& meta) {
     }
     const auto validate_part = [&](StoredPartKind kind, BatchedCodecBackend backend,
         std::size_t logical, std::size_t stored, const std::vector<std::uint32_t>& sizes) {
-      if (backend != BatchedCodecBackend::HIGH_LEVEL && backend != BatchedCodecBackend::LOW_LEVEL) {
+      if (backend != BatchedCodecBackend::LOW_LEVEL) {
         common::throw_invalid("invalid part codec backend");
       }
       if (kind == StoredPartKind::RAW) {
@@ -135,14 +135,9 @@ void validate_compression_package_meta(const CompressionPackageMeta& meta) {
       if (stored == 0) common::throw_invalid("empty compressed storage for nonempty part");
       if (!have_exp_backend) { package_exp_backend = backend; have_exp_backend = true; }
       else if (package_exp_backend != backend) common::throw_invalid("package requires a uniform codec backend");
-      if (backend == BatchedCodecBackend::HIGH_LEVEL) {
-        if (!sizes.empty()) common::throw_invalid("HIGH_LEVEL part must not contain LOW_LEVEL sidecar");
-      } else {
-        if (sizes.size() != expected_low_level_subchunk_count(logical, meta.codec_opts.chunk_size) ||
-            stored != low_level_packed_bytes_from_sizes(sizes)) {
-          common::throw_invalid("LOW_LEVEL part sidecar does not match logical/stored bytes");
-        }
-      }
+      if (sizes.size() != expected_low_level_subchunk_count(logical, meta.codec_opts.chunk_size) ||
+          stored != low_level_packed_bytes_from_sizes(sizes))
+        common::throw_invalid("LOW_LEVEL part sidecar does not match logical/stored bytes");
     };
     validate_part(t.exp_storage_kind, t.exp_codec_backend, t.exp_logical_bytes,
         t.exp_stored_bytes, t.exp_low_level_subchunk_compressed_sizes);

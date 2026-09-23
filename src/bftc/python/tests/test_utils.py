@@ -166,10 +166,8 @@ def make_mixed_bit_tensors(device: str | torch.device) -> dict[str, torch.Tensor
 def make_scheduler(backend=None, execution=None, reuse: int = 1):
     scheduler = bftc.SchedulerOptions()
     scheduler.batched_codec_backend = backend if backend is not None else bftc.BatchedCodecBackend.LOW_LEVEL
-    scheduler.execution_mode = execution if execution is not None else bftc.ExecutionMode.SINGLE_STREAM
+    scheduler.execution_mode = execution if execution is not None else bftc.ExecutionMode.MULTI_STREAM
     scheduler.workspace_reuse = reuse
-    if scheduler.execution_mode == bftc.ExecutionMode.MULTI_STREAM:
-        scheduler.max_concurrent_streams = 2
     return scheduler
 
 
