@@ -23,7 +23,10 @@ python benchmarks/LMCache_e2e/benchmark_adapter.py \
 
 The two profiles are an attention-only `[2, 8, 256, 1024]` BF16 group (8 MiB/key)
 and mixed BF16/FP16 groups (1.25 MiB/key). Store batches contain 1/4/16 keys;
-restore batches contain at most four objects. Shapes, strides, seed, dtype and
+restore batches use the same BFTC staging capacity, up to 16 keys subject to the
+byte budget. This is independent of the four-object paged-kernel limit; the
+workload's per-object gather/scatter calls remain within that limit.
+Shapes, strides, seed, dtype and
 environment identity are recorded. Data is seeded skewed integers or uniform
 bit patterns, not a model-derived KV distribution. `--mode` selects EXP/SM/BOTH/DIRECT.
 This is a stage-isolated controller microbenchmark, not the MP task batch policy:

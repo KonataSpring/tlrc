@@ -129,7 +129,11 @@ class SyntheticPagedKV:
         self.context.close()
 
 
-def iteration(manager, engine: SyntheticPagedKV, repeat: int, restore_batch: int) -> dict:
+def iteration(manager, engine: SyntheticPagedKV, repeat: int, restore_batch: int | None = None) -> dict:
+    if restore_batch is None:
+        restore_batch = engine.context.bftc_staging_capacity
+    if not 0 < restore_batch <= engine.context.bftc_staging_capacity:
+        raise ValueError("restore batch exceeds the configured BFTC staging capacity")
     keys = [ObjectKey(chunk_hash=ObjectKey.IntHash2Bytes(repeat * 100 + i),
                       model_name="synthetic-paged-kv", kv_rank=0) for i in range(engine.keys)]
     engine.reset_engine()
@@ -159,7 +163,7 @@ def iteration(manager, engine: SyntheticPagedKV, repeat: int, restore_batch: int
             handle = manager.submit_prefetch_task(PrefetchRequestSpec(batch, {0: engine.layout}))
             wait_for(lambda: (r := manager.query_prefetch_status(handle)) is not None
                      and r.count_leading_ones() == len(batch))
-            groups = [[engine.context.get_temp_kernel_group_buffer(i, kg) for kg in engine.kernel_ids]
+            groups = [[engine.context.get_bftc_kernel_group_buffer(i, kg) for kg in engine.kernel_ids]
                       for i in range(len(batch))]
             start = time.perf_counter()
             with manager.read_prefetched_results(batch) as objects:
@@ -237,7 +241,7 @@ def main() -> None:
                                              "stride": list(t.stride())} for t in engine.groups[0]])
                     for repeat in range(args.warmup + args.repeats):
                         print(f"case={profile}/{distribution}/{count} iteration={repeat}", file=sys.stderr, flush=True)
-                        row = iteration(manager, engine, repeat + 1, min(4, count))
+                        row = iteration(manager, engine, repeat + 1)
                         row.update(profile=profile, distribution=distribution, mode=args.mode,
                                    iteration=repeat, warmup=repeat < args.warmup, geometry=geometry,
                                    gpu=torch.cuda.get_device_name(), torch_version=torch.__version__,

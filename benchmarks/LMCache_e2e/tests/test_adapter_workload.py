@@ -17,8 +17,9 @@ pytestmark = [pytest.mark.cuda, pytest.mark.skipif(not torch.cuda.is_available()
 
 @pytest.mark.parametrize("mode", ["exp", "sm", "both", "direct"])
 @pytest.mark.parametrize("reports", [False, True])
-def test_mixed_paged_groups_and_offset_slots(mode, reports):
-    engine = SyntheticPagedKV("mixed_groups", 4, "skewed")
+@pytest.mark.parametrize("keys", [4, 16])
+def test_mixed_paged_groups_and_offset_slots(mode, reports, keys):
+    engine = SyntheticPagedKV("mixed_groups", keys, "skewed")
     manager = None
     try:
         manager = StorageManager(StorageManagerConfig(
@@ -31,9 +32,10 @@ def test_mixed_paged_groups_and_offset_slots(mode, reports):
         assert len(engine.groups[0]) == 2
         assert engine.groups[1][0].storage_offset() > 0
         row = iteration(manager, engine, 1, 1)
-        assert row["verified"] and row["admitted_keys"] == 4
-        row = iteration(manager, engine, 2, 4)
+        assert row["verified"] and row["admitted_keys"] == keys
+        row = iteration(manager, engine, 2)
         assert row["verified"] and row["status"] == "ok"
+        assert row["restore_batch"] == engine.context.bftc_staging_capacity == keys
         if reports:
             assert row["store_adapter_d2h_calls_sum"] == 0
             assert row["store_core_assembly_device_copy_bytes_sum"] == 0
