@@ -8,7 +8,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmark_adapter import SyntheticPagedKV, iteration
 from lmcache.v1.distributed.config import (
-    BftcModeConfig, EvictionConfig, L1ManagerConfig, L1MemoryManagerConfig, StorageManagerConfig,
+    TlrcModeConfig, EvictionConfig, L1ManagerConfig, L1MemoryManagerConfig, StorageManagerConfig,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
 
@@ -26,7 +26,7 @@ def test_mixed_paged_groups_and_offset_slots(mode, reports, keys):
             l1_manager_config=L1ManagerConfig(memory_config=L1MemoryManagerConfig(
                 size_in_bytes=32 << 20, use_lazy=True, init_size_in_bytes=16 << 20)),
             eviction_config=EvictionConfig(eviction_policy="LRU"),
-            bftc_mode=BftcModeConfig.from_dict({"compression_mode": mode, "gpu": 0,
+            tlrc_mode=TlrcModeConfig.from_dict({"compression_mode": mode, "gpu": 0,
                                                "generate_report": reports}),
         ))
         assert len(engine.groups[0]) == 2
@@ -35,7 +35,7 @@ def test_mixed_paged_groups_and_offset_slots(mode, reports, keys):
         assert row["verified"] and row["admitted_keys"] == keys
         row = iteration(manager, engine, 2)
         assert row["verified"] and row["status"] == "ok"
-        assert row["restore_batch"] == engine.context.bftc_staging_capacity == keys
+        assert row["restore_batch"] == engine.context.tlrc_staging_capacity == keys
         if reports:
             assert row["store_adapter_d2h_calls_sum"] == 0
             assert row["store_core_assembly_device_copy_bytes_sum"] == 0

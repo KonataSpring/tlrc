@@ -544,7 +544,7 @@ class L1Manager:
         )
         return ret
 
-    # ------------------for lmcache+bftc------------------
+    # ------------------for lmcache+tlrc------------------
     @l1_mgr_synchronized
     def reserve_write_new_with_layouts(
         self,
@@ -617,7 +617,7 @@ class L1Manager:
         self._notify_l1_keys_reserved_write(successful_keys)
         return ret
 
-    # ------------------for lmcache+bftc------------------
+    # ------------------for lmcache+tlrc------------------
 
     @l1_mgr_synchronized
     def finish_write(
@@ -1086,7 +1086,7 @@ class L1Manager:
             self._memory_manager.free(need_to_free)
         return discarded_keys
 
-    # ------------------for lmcache+bftc------------------
+    # ------------------for lmcache+tlrc------------------
     @l1_mgr_synchronized
     def replace_write_locked_object(
         self,
@@ -1106,7 +1106,7 @@ class L1Manager:
         entry.memory_obj = replacement_obj
         return True
 
-    # ------------------for lmcache+bftc------------------
+    # ------------------for lmcache+tlrc------------------
 
     def get_memory_usage(self) -> tuple[int, int]:
         """Get the current memory usage of L1 cache.

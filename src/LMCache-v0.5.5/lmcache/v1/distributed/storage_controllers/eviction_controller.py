@@ -107,34 +107,34 @@ class L1EvictionController(EvictionController):
         self._listener = L1EvictionPolicy(self._eviction_policy)
         self._l1_manager.register_listener(self._listener)
         self._event_bus = get_event_bus()
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         # Cumulative controller outcomes make capacity pressure comparable
         # between raw and compressed L1 without adding work to the request path.
         self._status_metrics_lock = threading.Lock()
         self._trigger_count = 0
         self._evicted_keys_total = 0
         self._failed_keys_total = 0
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         self._last_extra_log = time.monotonic()
 
     def report_status(self) -> dict:
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         with self._status_metrics_lock:
             trigger_count = self._trigger_count
             evicted_keys_total = self._evicted_keys_total
             failed_keys_total = self._failed_keys_total
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         return {
             "is_healthy": self._thread.is_alive(),
             "thread_alive": self._thread.is_alive(),
             "eviction_policy": self._eviction_config.eviction_policy,
             "trigger_watermark": self._eviction_config.trigger_watermark,
             "eviction_ratio": self._eviction_config.eviction_ratio,
-            # ------------------for lmcache+bftc------------------
+            # ------------------for lmcache+tlrc------------------
             "trigger_count": trigger_count,
             "evicted_keys_total": evicted_keys_total,
             "failed_keys_total": failed_keys_total,
-            # ------------------for lmcache+bftc------------------
+            # ------------------for lmcache+tlrc------------------
         }
 
     def _publish_skipped(self, usage: float, watermark: float) -> None:
@@ -205,10 +205,10 @@ class L1EvictionController(EvictionController):
                 eviction_ratio,
                 key_eligible_filter=self._l1_manager.is_key_evictable,
             )
-            # ------------------for lmcache+bftc------------------
+            # ------------------for lmcache+tlrc------------------
             with self._status_metrics_lock:
                 self._trigger_count += 1
-            # ------------------for lmcache+bftc------------------
+            # ------------------for lmcache+tlrc------------------
             for action in actions:
                 self.execute_eviction_action(action)
             self._publish_triggered(usage, watermark)
@@ -218,12 +218,12 @@ class L1EvictionController(EvictionController):
             logger.error("Unsupported eviction destination: %s", action.destination)
             logger.error("Treating it as DISCARD.")
         results = self._l1_manager.delete(action.keys)
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         evicted = sum(result == L1Error.SUCCESS for result in results.values())
         with self._status_metrics_lock:
             self._evicted_keys_total += evicted
             self._failed_keys_total += len(results) - evicted
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
 
 
 class L2AdapterEvictionState:

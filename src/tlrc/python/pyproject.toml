@@ -1,0 +1,31 @@
+[build-system]
+requires = [
+  "scikit-build-core>=0.10",
+]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "tlrc"
+version = "0.3.0"
+description = "PyTorch bindings for the tlrc CUDA compression library."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+test = [
+  "pytest>=8",
+]
+
+[tool.scikit-build]
+cmake.source-dir = "."
+cmake.build-type = "Release"
+wheel.packages = ["src/tlrc"]
+build-dir = "build/{wheel_tag}"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "cuda: requires a working CUDA GPU; excluded from CPU-only image build validation",
+]
+

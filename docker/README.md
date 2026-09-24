@@ -2,13 +2,13 @@
 
 This directory uses one project-owned deployment image:
 
-- `docker/Dockerfile.bftc_e2e`
+- `docker/Dockerfile.tlrc_e2e`
 
 The image contains two isolated uv-managed Python environments in the same
 container:
 
-- `/opt/venvs/vllm`: vLLM + LMCache + BFTC
-- `/opt/venvs/sglang`: SGLang + LMCache + BFTC
+- `/opt/venvs/vllm`: vLLM + LMCache + TLRC
+- `/opt/venvs/sglang`: SGLang + LMCache + TLRC
 
 Do not use upstream vLLM/SGLang Dockerfiles for this deployment path. The
 reproducible build entry point is the workspace-level Dockerfile above.
@@ -41,7 +41,7 @@ This Dockerfile uses:
 - fixed nvCOMP archive URLs and SHA-256 values selected by Docker
   `TARGETARCH`;
 - released vLLM and SGLang wheels installed from Python package indexes;
-- local LMCache and BFTC source trees copied from this workspace;
+- local LMCache and TLRC source trees copied from this workspace;
 - explicit source-tree version override for LMCache.
 
 Local CUDA/C++ packages are built independently in each environment with the
@@ -55,10 +55,10 @@ The expected source layout is:
 ```text
 src/
   LMCache-v0.5.5/
-  bftc/
+  tlrc/
 ```
 
-Only `src/LMCache-v0.5.5` and `src/bftc` are copied into the
+Only `src/LMCache-v0.5.5` and `src/tlrc` are copied into the
 image. The root `.dockerignore` excludes `model/`, `dataset/`, `benchmarks/`,
 and generated outputs so the build context stays small and reproducible.
 
@@ -68,9 +68,9 @@ Run from the repository root, referred to as `<workspace>` in this documentation
 
 ```bash
 DOCKER_BUILDKIT=1 docker build \
-  -t bftc_e2e:local \
-  -f docker/Dockerfile.bftc_e2e \
-  --build-arg BFTC_CUDA_ARCHS="86" \
+  -t tlrc_e2e:local \
+  -f docker/Dockerfile.tlrc_e2e \
+  --build-arg TLRC_CUDA_ARCHS="86" \
   .
 ```
 
@@ -87,9 +87,9 @@ uses Hopper SM 90:
 ```bash
 DOCKER_BUILDKIT=1 docker build \
   --platform linux/arm64 \
-  -t bftc_e2e:arm64 \
-  -f docker/Dockerfile.bftc_e2e \
-  --build-arg BFTC_CUDA_ARCHS="90" \
+  -t tlrc_e2e:arm64 \
+  -f docker/Dockerfile.tlrc_e2e \
+  --build-arg TLRC_CUDA_ARCHS="90" \
   .
 ```
 
@@ -105,9 +105,9 @@ For multi-GPU fleets, pass the architecture list explicitly:
 
 ```bash
 DOCKER_BUILDKIT=1 docker build \
-  -t bftc_e2e:local \
-  -f docker/Dockerfile.bftc_e2e \
-  --build-arg BFTC_CUDA_ARCHS="80;86;89;90" \
+  -t tlrc_e2e:local \
+  -f docker/Dockerfile.tlrc_e2e \
+  --build-arg TLRC_CUDA_ARCHS="80;86;89;90" \
   .
 ```
 
@@ -128,7 +128,7 @@ aiohttp
 ```
 
 This Dockerfile installs vLLM and SGLang from Python package indexes and builds
-LMCache and BFTC from this workspace.
+LMCache and TLRC from this workspace.
 
 SGLang 0.5.20 requires `flash-attn-4>=4.0.0b18` and `cuda-tile==1.6.0rc5`.
 Both are direct requirements to opt into these prereleases without globally
@@ -138,18 +138,18 @@ the PyPI sdist is only a downloader stub. FlashInfer cubins are installed from
 
 Each serving framework is resolved together with LMCache's build and runtime
 requirements. Both stacks use Torch 2.13.0, but their other pins differ, so keep
-the two environments separate. LMCache and BFTC are compiled against the Torch
+the two environments separate. LMCache and TLRC are compiled against the Torch
 already installed in each environment. All dependency-install steps use the
 BuildKit uv cache; a failed network download does not discard previously cached
 wheels. GPU indexes are never exported globally to venv creation.
 
-Keep `LMCACHE_TORCH_CUDA_ARCH_LIST` and `BFTC_CUDA_ARCHS` aligned with
+Keep `LMCACHE_TORCH_CUDA_ARCH_LIST` and `TLRC_CUDA_ARCHS` aligned with
 the same deployment GPU target. `LMCACHE_TORCH_CUDA_ARCH_LIST` is also exported
-as `TORCH_CUDA_ARCH_LIST` while building BFTC, because PyTorch's CMake
+as `TORCH_CUDA_ARCH_LIST` while building TLRC, because PyTorch's CMake
 files otherwise try to autodetect GPU architectures during Docker build and may
 add unsupported targets such as `compute_50` on CUDA 13. For example, use
-`LMCACHE_TORCH_CUDA_ARCH_LIST="8.6"` with `BFTC_CUDA_ARCHS="86"`, or
-`LMCACHE_TORCH_CUDA_ARCH_LIST="9.0"` with `BFTC_CUDA_ARCHS="90"`.
+`LMCACHE_TORCH_CUDA_ARCH_LIST="8.6"` with `TLRC_CUDA_ARCHS="86"`, or
+`LMCACHE_TORCH_CUDA_ARCH_LIST="9.0"` with `TLRC_CUDA_ARCHS="90"`.
 
 If `apt-get update` times out on `archive.ubuntu.com`,
 `security.ubuntu.com`, or `developer.download.nvidia.com`, the build machine
@@ -158,9 +158,9 @@ Use reachable mirrors explicitly. For example:
 
 ```bash
 DOCKER_BUILDKIT=1 docker build \
-  -t bftc_e2e:local \
-  -f docker/Dockerfile.bftc_e2e \
-  --build-arg BFTC_CUDA_ARCHS="86" \
+  -t tlrc_e2e:local \
+  -f docker/Dockerfile.tlrc_e2e \
+  --build-arg TLRC_CUDA_ARCHS="86" \
   --build-arg UBUNTU_APT_MIRROR="https://mirrors.tuna.tsinghua.edu.cn/ubuntu" \
   --build-arg PYPI_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple" \
   --build-arg NVIDIA_DOWNLOAD_BASE_URL="https://developer.download.nvidia.cn" \
@@ -186,9 +186,9 @@ If downloading the nvCOMP archive from NVIDIA CDN times out during the
 
 ```bash
 DOCKER_BUILDKIT=1 docker build --network=host \
-  -t bftc_e2e:local \
-  -f docker/Dockerfile.bftc_e2e \
-  --build-arg BFTC_CUDA_ARCHS="86" \
+  -t tlrc_e2e:local \
+  -f docker/Dockerfile.tlrc_e2e \
+  --build-arg TLRC_CUDA_ARCHS="86" \
   --build-arg NVIDIA_DOWNLOAD_BASE_URL="https://developer.download.nvidia.cn" \
   .
 ```
@@ -229,7 +229,7 @@ docker run --rm -it --gpus all --ipc=host \
   -v "$PWD/dataset":/workspace/dataset \
   -v "$PWD/benchmarks":/workspace/benchmarks \
   -v "$PWD/BM_results":/workspace/BM_results \
-  bftc_e2e:local
+  tlrc_e2e:local
 ```
 
 The `BM_results` bind mount persists all benchmark result files and logs after
@@ -238,13 +238,13 @@ the disposable container exits.
 Inside the container, run commands through the environment wrappers:
 
 ```bash
-bftc-vllm python -c \
-  "import vllm, lmcache, bftc; print('vllm env ok')"
+tlrc-vllm python -c \
+  "import vllm, lmcache, tlrc; print('vllm env ok')"
 ```
 
 ```bash
-bftc-sglang python -c \
-  "import sglang, lmcache, bftc; print('sglang env ok')"
+tlrc-sglang python -c \
+  "import sglang, lmcache, tlrc; print('sglang env ok')"
 ```
 
 The wrappers set `VIRTUAL_ENV` and `PATH` only for the launched command. Direct
@@ -255,25 +255,25 @@ For an interactive shell whose unqualified `python`, `vllm`, and related
 commands come from one environment:
 
 ```bash
-bftc-vllm bash
+tlrc-vllm bash
 ```
 
 or:
 
 ```bash
-bftc-sglang bash
+tlrc-sglang bash
 ```
 
 ## Example Entrypoints
 
 The import checks above only prove that the packages are installed. To route KV
-cache traffic through LMCache and BFTC, run an LMCache MP server with
-`--bftc-mode` and point the serving framework at that server.
+cache traffic through LMCache and TLRC, run an LMCache MP server with
+`--tlrc-mode` and point the serving framework at that server.
 
 Minimal LMCache config:
 
 ```bash
-cat >/workspace/lmcache_bftc.yaml <<'YAML'
+cat >/workspace/lmcache_tlrc.yaml <<'YAML'
 mp_host: 127.0.0.1
 mp_port: 6555
 chunk_size: 256
@@ -283,14 +283,14 @@ max_local_cpu_size: 20
 YAML
 ```
 
-`chunk_size` is LMCache's token chunk size. BFTC codec options are
-passed to the MP server with `--bftc-mode`.
+`chunk_size` is LMCache's token chunk size. TLRC codec options are
+passed to the MP server with `--tlrc-mode`.
 
 Start the LMCache MP server:
 
 ```bash
-export LMCACHE_CONFIG_FILE=/workspace/lmcache_bftc.yaml
-bftc-vllm python -m lmcache.v1.multiprocess.http_server \
+export LMCACHE_CONFIG_FILE=/workspace/lmcache_tlrc.yaml
+tlrc-vllm python -m lmcache.v1.multiprocess.http_server \
   --http-host 127.0.0.1 \
   --http-port 8080 \
   --host 127.0.0.1 \
@@ -299,13 +299,13 @@ bftc-vllm python -m lmcache.v1.multiprocess.http_server \
   --l1-size-gb 20 \
   --l1-init-size-gb 20 \
   --l2-adapter '{"type":"fs","base_path":"/tmp/lmcache_l2_fs"}' \
-  --bftc-mode '{"type":"bftc","algorithm":"ans","execution_mode":"multi_stream","batched_codec_backend":"low_level","codec_chunk_size":65536,"workspace_reuse":true,"generate_report":false,"retain_prefetched":false}' &
+  --tlrc-mode '{"type":"tlrc","algorithm":"ans","execution_mode":"multi_stream","batched_codec_backend":"low_level","codec_chunk_size":65536,"workspace_reuse":true,"generate_report":false,"retain_prefetched":false}' &
 ```
 
-vLLM with LMCache + BFTC:
+vLLM with LMCache + TLRC:
 
 ```bash
-bftc-vllm vllm serve /workspace/model/Qwen/Qwen3-4B-Instruct-2507 \
+tlrc-vllm vllm serve /workspace/model/Qwen/Qwen3-4B-Instruct-2507 \
   --kv-transfer-config '{"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"lmcache.mp.host":"tcp://127.0.0.1","lmcache.mp.port":6555,"lmcache.mp.mq_timeout":300.0}}'
 ```
 
@@ -314,26 +314,26 @@ with our LMCache 0.5.5 runtime instead of vLLM's bundled connector. The runtime
 uses upstream's isolated-IPC/event backend. This is runtime `v0.5.5`, not the
 Kubernetes `operator-v0.5.5` release.
 
-SGLang with LMCache + BFTC uses SGLang's LMCache MP connector. Reuse
+SGLang with LMCache + TLRC uses SGLang's LMCache MP connector. Reuse
 the LMCache MP server above, then point SGLang at the same YAML file:
 
 ```bash
-bftc-sglang python -m sglang.launch_server \
+tlrc-sglang python -m sglang.launch_server \
   --model-path /workspace/model/Qwen/Qwen3-4B-Instruct-2507 \
   --enable-lmcache \
-  --lmcache-config-file /workspace/lmcache_bftc.yaml \
+  --lmcache-config-file /workspace/lmcache_tlrc.yaml \
   --page-size 32
 ```
 
 This Dockerfile installs released vLLM/SGLang wheels. The custom behavior comes
-from the locally built LMCache and BFTC packages.
+from the locally built LMCache and TLRC packages.
 
 ## Core Pytest Validation
 
 Core pytest is self-contained: no model weights, datasets, benchmark snapshots,
 Transformers model construction, serving processes, or external downloads are
 needed. Inputs are small synthetic tensors/bit patterns; file-I/O cases generate
-their own temporary BFTC containers. The larger source is 65,537 FP32 elements
+their own temporary TLR containers. The larger source is 65,537 FP32 elements
 (256 KiB + 4 bytes), and allocator-churn cases use a 1 MiB scratch tensor.
 CUDA/nvCOMP workspace and context memory are additional; these input sizes are
 not a claim about total GPU memory or runtime. No model-scale stress or performance
@@ -343,7 +343,7 @@ All pytest RUN steps use `--network=none`, including the optional GPU validation
 image. Only dependency installation/download stages use the network. Model and
 dataset mounts are not needed to run core pytest.
 
-The normal deployment image build installs pytest and runs the BFTC **CPU
+The normal deployment image build installs pytest and runs the TLRC **CPU
 test subset in both uv environments** after dependency/import checks. Test
 failures fail the build. CUDA is hidden for this step, GPU tests are explicitly
 deselected with `-m "not cuda"`, and third-party pytest plugin autoload is disabled.
@@ -351,11 +351,11 @@ Build success therefore does **not** mean the CUDA regression suite passed.
 JUnit reports are saved inside the image at:
 
 ```text
-/opt/bftc/test-results/cpu-vllm.xml
-/opt/bftc/test-results/cpu-sglang.xml
+/opt/tlrc/test-results/cpu-vllm.xml
+/opt/tlrc/test-results/cpu-sglang.xml
 ```
 
-The standalone `src/bftc/Dockerfile` also runs its CPU subset, using the NGC
+The standalone `src/tlrc/Dockerfile` also runs its CPU subset, using the NGC
 image's Python, and saves `cpu-core.xml` in the same results directory.
 
 For a normal GPU-enabled container, run the installed core's matching frozen tests:
@@ -363,16 +363,16 @@ For a normal GPU-enabled container, run the installed core's matching frozen tes
 ```bash
 docker run --rm --gpus all --ipc=host \
   -e PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-  bftc_e2e:local bftc-vllm python -m pytest -q -x -ra --require-cuda \
-  -c /opt/bftc/bftc/python/pyproject.toml /opt/bftc/bftc/python/tests
+  tlrc_e2e:local tlrc-vllm python -m pytest -q -x -ra --require-cuda \
+  -c /opt/tlrc/tlrc/python/pyproject.toml /opt/tlrc/tlrc/python/tests
 ```
 
-Use `bftc-sglang` to validate the other environment. `--require-cuda` fails when
+Use `tlrc-sglang` to validate the other environment. `--require-cuda` fails when
 CUDA is unavailable or no CUDA tests are selected, rather than accepting a
 CPU-only result. A single-GPU run still skips the explicitly two-device test;
 read the skip summary. These are core regression tests, not serving E2E tests.
 
-An optional [GPU validation Dockerfile](Dockerfile.bftc_gpu_tests) runs the full
+An optional [GPU validation Dockerfile](Dockerfile.tlrc_gpu_tests) runs the full
 suite in both environments as a build step and fails if either run fails. It
 uses Dockerfile frontend 1.27 and `RUN --device`; the ordinary Dockerfile remains
 on 1.7 and does not require this feature. Prerequisites are a GPU/CDI-enabled
@@ -384,16 +384,16 @@ and [CDI setup](https://docs.docker.com/build/building/cdi/).
 ```bash
 # TEST_IMAGE must be visible to the selected builder. A separate docker-container
 # builder may need a registry image, not just a tag in the local Docker daemon.
-TEST_IMAGE=bftc_e2e:local
+TEST_IMAGE=tlrc_e2e:local
 docker buildx build --builder gpu-builder --allow device --no-cache \
   --build-arg TEST_IMAGE="$TEST_IMAGE" \
-  -f docker/Dockerfile.bftc_gpu_tests -t bftc_e2e:gpu-tested --load .
+  -f docker/Dockerfile.tlrc_gpu_tests -t tlrc_e2e:gpu-tested --load .
 ```
 
 Replace `gpu-builder` with your configured builder. `--no-cache` is intentional:
 cached RUN layers are not fresh validation on the current GPU. Build architectures
 must include the validation GPU. Reports are `cuda-vllm.xml` and `cuda-sglang.xml`
-under `/opt/bftc/test-results/` in the validated image. No Docker build or GPU test
+under `/opt/tlrc/test-results/` in the validated image. No Docker build or GPU test
 was run during the local, static-only implementation of this change.
 
 ## Build Arguments
@@ -420,15 +420,15 @@ was run during the local, static-only implementation of this change.
 | `FSSPEC_VERSION` | `2026.2.0` | `fsspec` version pinned to satisfy `datasets` while preventing later dependency installs from upgrading it. |
 | `PYTEST_VERSION` | `8.4.2` | Pytest installed in both uv environments for build-time CPU checks and GPU regression runs. |
 | `LMCACHE_TORCH_CUDA_ARCH_LIST` | `8.6` | CUDA architectures compiled by LMCache, using PyTorch format such as `8.6` or `8.0;8.6;9.0`. |
-| `BFTC_CUDA_ARCHS` | `86` | CUDA architectures for BFTC. |
+| `TLRC_CUDA_ARCHS` | `86` | CUDA architectures for TLRC. |
 | `NVCOMP_VERSION` | `5.3.0.16` | Official archive version for nvCOMP release 5.3.0, CUDA 13. |
 | `NVCOMP_SHA256_AMD64` | pinned digest | Verifies nvCOMP `linux-x86_64` archive. |
 | `NVCOMP_SHA256_ARM64` | pinned digest | Verifies nvCOMP `linux-sbsa` archive. |
-| `LMCACHE_VERSION_OVERRIDE` | `0.5.5+bftc.local` | Source-tree version for copied LMCache checkout. |
+| `LMCACHE_VERSION_OVERRIDE` | `0.5.5+tlrc.local` | Source-tree version for copied LMCache checkout. |
 
 ## Notes
 
-- Both this deployment image and `src/bftc/Dockerfile` pin nvCOMP 5.3.0.
+- Both this deployment image and `src/tlrc/Dockerfile` pin nvCOMP 5.3.0.
   NVIDIA's [release manifest](https://developer.download.nvidia.com/compute/nvcomp/redist/redistrib_5.3.0.json)
   maps it to archive version `5.3.0.16`. The CUDA 13 SHA-256 values are
   `2c36f5af63c37e4afe13d14f912e84130e6a05f07b066547b3e028c4ca54c866`
@@ -444,11 +444,11 @@ was run during the local, static-only implementation of this change.
   from the SDK enums: `cuda` explicitly uses CUDA SMs, while `default` permits
   nvCOMP's automatic choice. Scratch-size queries and launches use identical
   options. Enum constants are not detected with preprocessor `#ifdef` checks.
-- The Python distribution is `bitfaith-tensor-compress`, imported as `bftc`.
-  LMCache enables compression through `--bftc-mode`. Packages and cache blobs
-  use `BFTCPK01` containers with `BFTCMTA1` metadata version 6.
+- The Python distribution is `tlrc`, imported as `tlrc`.
+  LMCache enables compression through `--tlrc-mode`. Packages and cache blobs
+  use `TLRPK001` containers with `TLRMTA01` metadata version 6.
 
-- BFTC is built once inside each uv-managed environment so the extension
+- TLRC is built once inside each uv-managed environment so the extension
   links against that environment's exact Torch installation.
 - LMCache is likewise rebuilt for each environment, then `uv pip check` and
   import smoke checks validate both dependency stacks during the image build.
@@ -457,11 +457,11 @@ was run during the local, static-only implementation of this change.
   import `lmcache_native`, `cuda_ops`, `device_ops`, and each serving connector,
   and print the installed LMCache path. Missing native extensions remain fatal;
   LMCache's CLI-only fallback is not accepted as a successful installation.
-  BFTC's CPU pytest subset is then run in each environment; CUDA coverage is separate.
+  TLRC's CPU pytest subset is then run in each environment; CUDA coverage is separate.
 - uv, managed Python, and nvCOMP downloads support `linux/amd64` and
   `linux/arm64`. The full vLLM/SGLang dependency stack may still contain
   third-party wheels that are less available on arm64; if an arm64 build fails,
-  check the failing Python wheel before changing BFTC.
+  check the failing Python wheel before changing TLRC.
 - LMCache dependencies are co-resolved with each serving framework before the
   extensions are built. Source installation uses `--no-deps` so it does not
   replace the selected Torch afterward.

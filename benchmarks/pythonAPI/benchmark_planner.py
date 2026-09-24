@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any, Mapping
 
-import bftc
+import tlrc
 import torch
 from safetensors import safe_open
 
@@ -60,7 +60,7 @@ class Samples:
         self.thread.join()
 
 
-def summarize_planner(result: bftc.CompressionResult) -> dict[str, Any]:
+def summarize_planner(result: tlrc.EncodeResult) -> dict[str, Any]:
     planner = result.report.batch_planner
     keys = ["runtime_planning_ms", "resource_query_ms", "batch_estimate_evaluations", "resolved_byte_budget", "host_available_bytes", "host_staging_budget_bytes",
         "planned_pinned_window_bytes", "requested_pinned_window_bytes", "effective_pinned_window_bytes",
@@ -86,11 +86,11 @@ def summarize_planner(result: bftc.CompressionResult) -> dict[str, Any]:
     return row
 
 
-def verify(package: bftc.CompressionPackage, source: Mapping[str, torch.Tensor],
-           scheduler: bftc.SchedulerOptions) -> None:
+def verify(package: tlrc.TlrPackage, source: Mapping[str, torch.Tensor],
+           scheduler: tlrc.SchedulerOptions) -> None:
     # One selected tensor at a time avoids allocating a second complete model on GPU.
     for name, expected in source.items():
-        restored = bftc.tensors_decompress_merge(package,
+        restored = tlrc.decode(package,
             selection={"tensor_names": [name], "decompress_all": False},
             scheduler=scheduler, generate_report=False)
         entry = restored.entries[0]
@@ -159,10 +159,10 @@ def main() -> int:
             if key in failed:
                 continue
             gc.collect()
-            bftc.shutdown_workspace_pool()
+            tlrc.shutdown_workspace_pool()
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
-            scheduler = bftc.SchedulerOptions()
+            scheduler = tlrc.SchedulerOptions()
             scheduler.workspace_reuse = 1
             scheduler.batch_memory_fraction = fraction
             scheduler.enable_input_prefetch = enabled
@@ -174,7 +174,7 @@ def main() -> int:
                        "window_mib": window_mib, "prefetch": enabled, "iteration": iteration}
             begin = time.perf_counter()
             try:
-                result = bftc.tensors_split_compress(source, scheduler=scheduler,
+                result = tlrc.encode(source, scheduler=scheduler,
                     output_location=output, compression_mode=mode, generate_report=True)
                 elapsed_ms = (time.perf_counter() - begin) * 1000
             except Exception as error:

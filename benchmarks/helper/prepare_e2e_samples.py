@@ -14,7 +14,7 @@ sys.path.insert(0, str(BENCHMARKS))
 sys.path.insert(0, str(BENCHMARKS / "LMCache_e2e"))
 from common.experiment_utils import workspace_path, write_json
 from common.run_matrix import expand, e2e_command
-import benchmark_lmcache_bftc_common as serving
+import benchmark_lmcache_tlrc_common as serving
 
 
 def main() -> int:

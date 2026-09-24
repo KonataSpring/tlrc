@@ -15,6 +15,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.experiment_utils import MATRIX_MANIFEST_SCHEMA_VERSION, validate_matrix_manifest, ROOT, append_jsonl, case_id, cool_gpu, device_monitor, fatal_gpu_error, runtime_info, snapshot_is_complete, workspace_path, write_json
+from common.experiment_utils import REPRESENTATION_CHOICES
 
 GROUPS = ("weight", "kv", "kv-context", "kv-chunk", "e2e",
           "e2e-retention")
@@ -57,6 +58,10 @@ def input_inventory(cases: list[dict]) -> list[dict]:
 def expand(config: dict, groups: list[str], models: list[str] | None) -> list[dict]:
     cases: dict[str, dict] = {}
     micro, e2e = config["micro"], config["e2e"]
+    if not micro["representations"] or any(
+        value not in REPRESENTATION_CHOICES for value in micro["representations"]
+    ):
+        raise ValueError("micro.representations must contain only raw or tlr")
     known = {model["id"] for model in config["models"]}
     if models and not set(models) <= known:
         raise ValueError(f"Unknown model(s): {set(models) - known}")
@@ -92,7 +97,7 @@ def expand(config: dict, groups: list[str], models: list[str] | None) -> list[di
                                     case.update(context_tokens=context, chunk_tokens=chunk, sample_limit=micro["sample_limit"],
                                                 selection_context_tokens=max(micro["contexts"]),
                                                 prefill_chunk_tokens=micro["prefill_chunk_tokens"])
-                                if representation == "bftc":
+                                if representation == "tlr":
                                     case.update(compression_mode=micro["compression_mode"], algorithm=micro["algorithm"],
                                                 codec_chunk_size=micro["codec_chunk_size"], backend="low_level",
                                                 execution_mode="multi_stream", workspace_reuse=micro["workspace_reuse"])
@@ -117,7 +122,7 @@ def expand(config: dict, groups: list[str], models: list[str] | None) -> list[di
                                 schedules = e2e["schedules"] if workload == "multi-round-chat" else [None]
                                 for schedule in schedules:
                                     for retain in ([False, True] if group == "e2e-retention" else [False]):
-                                        variants = ["baseline", "bftc"]
+                                        variants = ["baseline", "tlrc"]
                                         if repeat % 2:
                                             variants.reverse()
                                         for variant in variants:
@@ -146,7 +151,7 @@ def expand(config: dict, groups: list[str], models: list[str] | None) -> list[di
 
 
 def e2e_command(case: dict, directory: Path, python: str) -> list[str]:
-    command = [python, str(ROOT / f"benchmarks/LMCache_e2e/benchmark_{case['engine']}_lmcache_bftc.py"),
+    command = [python, str(ROOT / f"benchmarks/LMCache_e2e/benchmark_{case['engine']}_lmcache_tlrc.py"),
                "--model-name", case["model"], "--data-source", case["source"], "--workload", case["workload"],
                "--scenarios", case["scenario"], "--token-pairs", f"({case['context_tokens']},{case['output_tokens']})",
                "--request-concurrency", str(case["concurrency"]), "--sample-limit", str(case["sample_limit"]),

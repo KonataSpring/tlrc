@@ -230,7 +230,7 @@ class MemoryObj(metaclass=abc.ABCMeta):
     def __init__(self, metadata: MemoryObjMetadata):
         self.meta = metadata
 
-    # ------------------for lmcache+bftc------------------
+    # ------------------for lmcache+tlrc------------------
     def allocator_owned_obj(self) -> "MemoryObj":
         """Return the concrete object that must be returned to its allocator.
 
@@ -252,7 +252,7 @@ class MemoryObj(metaclass=abc.ABCMeta):
         allocator = owner.parent()
         return allocator.host_transfer_spec(owner.metadata.address) if allocator is not None else (0, 0)
 
-    # ------------------for lmcache+bftc------------------
+    # ------------------for lmcache+tlrc------------------
 
     @abc.abstractmethod
     def invalidate(self):

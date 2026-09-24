@@ -30,7 +30,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
     get_configured_capacity_bytes,
     validate_storage_manager_config,
-    validate_bftc_l2_adapter_config,
+    validate_tlrc_l2_adapter_config,
 )
 from lmcache.v1.distributed.error import L1Error, strerror
 from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2AdapterListener
@@ -86,9 +86,9 @@ class StorageManager:
         # size is a pure function of it.
         self._l1_config = config.l1_manager_config
         self._event_bus = get_event_bus()
-        self._bftc_controller = (
-            L1CompressionController(self._l1_manager, config.bftc_mode)
-            if config.bftc_mode is not None
+        self._tlrc_controller = (
+            L1CompressionController(self._l1_manager, config.tlrc_mode)
+            if config.tlrc_mode is not None
             else None
         )
         self._prefetch_metrics_lock = threading.Lock()
@@ -105,13 +105,13 @@ class StorageManager:
             "completion_elapsed_ms_total": 0.0,
             "completion_max_elapsed_ms": 0.0,
         }
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         # Count only capacity-driven L1 store admission failures. Existing-key
         # and lock conflicts are different semantics and remain excluded.
         self._l1_admission_metrics_lock = threading.Lock()
         self._l1_store_oom_rejection_event_count = 0
         self._l1_store_oom_rejected_keys_total = 0
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
 
         # L1 eviction controller
         self._eviction_controller = L1EvictionController(
@@ -195,7 +195,7 @@ class StorageManager:
             adapter_descriptors=list(self._adapter_descriptors.values()),
             policy=create_prefetch_policy(config.prefetch_policy),
             max_in_flight=config.prefetch_max_in_flight,
-            bftc_controller=self._bftc_controller,
+            tlrc_controller=self._tlrc_controller,
         )
         self._prefetch_controller.start()
 
@@ -212,7 +212,7 @@ class StorageManager:
         )
 
     # Internal observability helpers
-    # ------------------for lmcache+bftc------------------
+    # ------------------for lmcache+tlrc------------------
     def _publish_l1_allocation_failed(
         self,
         *,
@@ -244,35 +244,35 @@ class StorageManager:
                 ),
             }
 
-    # ------------------for lmcache+bftc------------------
+    # ------------------for lmcache+tlrc------------------
 
     # External APIs for serving engine integration code to call
     @property
-    def bftc_mode_enabled(self) -> bool:
-        return self._bftc_controller is not None
+    def tlrc_mode_enabled(self) -> bool:
+        return self._tlrc_controller is not None
 
     @property
     def store_compress_batch_chunks(self) -> int:
-        controller = self._bftc_controller
+        controller = self._tlrc_controller
         return 0 if controller is None else controller.store_batch_chunks
 
     @property
-    def bftc_batch_bytes(self) -> int:
-        controller = self._bftc_controller
+    def tlrc_batch_bytes(self) -> int:
+        controller = self._tlrc_controller
         return 0 if controller is None else controller.batch_bytes
 
     def should_store_gpu_staging(self, key: ObjectKey) -> bool:
-        controller = self._bftc_controller
+        controller = self._tlrc_controller
         return controller is not None and controller.should_store_gpu_staging(key)
 
-    def record_bftc_store_gather(
+    def record_tlrc_store_gather(
         self,
         *,
         batch_size: int,
         gather_ms: float,
         gather_enqueue_ms: float,
     ) -> None:
-        controller = self._bftc_controller
+        controller = self._tlrc_controller
         if controller is not None:
             controller.record_store_gather(
                 batch_size=batch_size,
@@ -289,9 +289,9 @@ class StorageManager:
         external_stream: int,
     ) -> list[tuple[ObjectKey, int | None]]:
         """Store gathered GPU chunks as ready compressed L1 blobs."""
-        controller = self._bftc_controller
+        controller = self._tlrc_controller
         if controller is None:
-            raise RuntimeError("L1 bftc compression is disabled")
+            raise RuntimeError("L1 tlrc compression is disabled")
         keys = [key for key, _ in items]
         try:
             results, alloc_failed_keys = controller.store_gpu_staging_batch(
@@ -345,7 +345,7 @@ class StorageManager:
             try:
                 self._l1_manager.discard_unpublished_writes(succeeded_keys)
             except Exception:
-                logger.exception("Failed to roll back bftc writes after event failure")
+                logger.exception("Failed to roll back tlrc writes after event failure")
             raise
         return results
 
@@ -357,7 +357,7 @@ class StorageManager:
         external_stream: int,
     ) -> list[bool]:
         """Restore compressed blobs in-place into target contiguous CUDA views."""
-        controller = self._bftc_controller
+        controller = self._tlrc_controller
         if controller is None:
             return [False] * len(memory_objs)
         return controller.restore_gpu_staging_batch(
@@ -406,9 +406,9 @@ class StorageManager:
                 reserved memory objects. Note that not all requested keys could be
                 reserved (e.g., out of memory or write conflict)
         """
-        if self._bftc_controller is not None:
+        if self._tlrc_controller is not None:
             raise RuntimeError(
-                "L1 bftc mode accepts GPU staging writes only; "
+                "L1 tlrc mode accepts GPU staging writes only; "
                 "raw CPU reserve_write staging is disabled"
             )
         reserve_result = self._l1_manager.reserve_write(
@@ -1337,8 +1337,8 @@ class StorageManager:
         self._store_controller.stop()
         self._eviction_controller.stop()
         self._l2_eviction_controller.stop()
-        if self._bftc_controller is not None:
-            self._bftc_controller.close()
+        if self._tlrc_controller is not None:
+            self._tlrc_controller.close()
 
         PeriodicEventNotifier.shutdown()
 
@@ -1355,26 +1355,26 @@ class StorageManager:
         l1_eviction = self._eviction_controller.report_status()
         l2_eviction = self._l2_eviction_controller.report_status()
         adapters = [a.report_status() for _id, _desc, a in self._snapshot_adapters()]
-        bftc = (
-            self._bftc_controller.report_status()
-            if self._bftc_controller is not None
+        tlrc = (
+            self._tlrc_controller.report_status()
+            if self._tlrc_controller is not None
             else None
         )
         children = [l1, store, prefetch, l1_eviction, l2_eviction] + adapters
-        if bftc is not None:
-            children.append(bftc)
+        if tlrc is not None:
+            children.append(tlrc)
         return {
             "is_healthy": all(c["is_healthy"] for c in children),
             "l1_manager": l1,
             "store_controller": store,
             "prefetch_controller": prefetch,
             "prefetch_metrics": self._prefetch_metrics_snapshot(),
-            # ------------------for lmcache+bftc------------------
+            # ------------------for lmcache+tlrc------------------
             "l1_admission_metrics": self._l1_admission_metrics_snapshot(),
-            # ------------------for lmcache+bftc------------------
+            # ------------------for lmcache+tlrc------------------
             "l1_eviction_controller": l1_eviction,
             "l2_eviction_controller": l2_eviction,
-            "bftc_controller": bftc,
+            "tlrc_controller": tlrc,
             "l2_adapters": adapters,
             "num_l2_adapters": len(adapters),
         }
@@ -1483,8 +1483,8 @@ class StorageManager:
             the freshly allocated stable id, ``adapter`` is the new adapter
             instance, and ``descriptor`` is its descriptor carrying that id.
         """
-        if self._bftc_controller is not None:
-            validate_bftc_l2_adapter_config(config)
+        if self._tlrc_controller is not None:
+            validate_tlrc_l2_adapter_config(config)
 
         adapter_id = self._next_adapter_id
         self._next_adapter_id += 1

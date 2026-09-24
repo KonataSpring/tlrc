@@ -1,0 +1,41 @@
+#pragma once
+
+#include "tlrc/nvcomp_codec.h"
+
+#include <cstddef>
+
+#include <cuda_runtime.h>
+
+namespace tlrc::nvcomp_codec {
+
+struct CodecDeviceBufferOwner {
+  DeviceBuffer buf{};
+  cudaStream_t stream = nullptr;
+  bool async_alloc = false;
+  int device = -1;
+
+  CodecDeviceBufferOwner() = default;
+  CodecDeviceBufferOwner(std::size_t bytes, cudaStream_t alloc_stream, bool use_async_alloc);
+  ~CodecDeviceBufferOwner();
+  CodecDeviceBufferOwner(const CodecDeviceBufferOwner&) = delete;
+  CodecDeviceBufferOwner& operator=(const CodecDeviceBufferOwner&) = delete;
+  CodecDeviceBufferOwner(CodecDeviceBufferOwner&& o) noexcept;
+  CodecDeviceBufferOwner& operator=(CodecDeviceBufferOwner&& o) noexcept;
+
+  void reset() noexcept;
+};
+
+struct PinnedByteBuffer {
+  void* ptr = nullptr;
+  std::size_t bytes = 0;
+
+  PinnedByteBuffer() = default;
+  explicit PinnedByteBuffer(std::size_t nbytes);
+  ~PinnedByteBuffer();
+  PinnedByteBuffer(const PinnedByteBuffer&) = delete;
+  PinnedByteBuffer& operator=(const PinnedByteBuffer&) = delete;
+  PinnedByteBuffer(PinnedByteBuffer&& other) noexcept;
+  PinnedByteBuffer& operator=(PinnedByteBuffer&& other) noexcept;
+};
+
+} // namespace tlrc::nvcomp_codec

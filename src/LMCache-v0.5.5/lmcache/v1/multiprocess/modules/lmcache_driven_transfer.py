@@ -539,10 +539,10 @@ def transfer_kv_per_object_group(
 
     codec_restore = is_h2d and restore_batch_callback is not None
     if codec_restore:
-        if batch_size > cache_context.bftc_staging_capacity:
-            raise ValueError("restore batch exceeds configured BFTC staging capacity")
-        kernel_buffer = cache_context.get_bftc_kernel_group_buffer
-        object_buffer = cache_context.get_bftc_object_group_buffer
+        if batch_size > cache_context.tlrc_staging_capacity:
+            raise ValueError("restore batch exceeds configured TLRC staging capacity")
+        kernel_buffer = cache_context.get_tlrc_kernel_group_buffer
+        object_buffer = cache_context.get_tlrc_object_group_buffer
     else:
         kernel_buffer = cache_context.get_temp_kernel_group_buffer
         object_buffer = cache_context.get_temp_object_group_buffer
@@ -1225,12 +1225,12 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
             all_dict: dict[ObjectKey, MemoryObj] = {}
             total_bytes: int = 0
             store_succeeded = False
-            bftc_enabled = self._ctx.storage_manager.bftc_mode_enabled
+            tlrc_enabled = self._ctx.storage_manager.tlrc_mode_enabled
             direct_successful_keys: list[ObjectKey] = []
             direct_stored_count = 0
             try:
-                if bftc_enabled:
-                    direct_stored_count, total_bytes = self._store_bftc_gpu_staging(
+                if tlrc_enabled:
+                    direct_stored_count, total_bytes = self._store_tlrc_gpu_staging(
                         cache_context,
                         block_ids_per_group_gpu,
                         obj_keys_per_obj_group,
@@ -1244,7 +1244,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                     )
                     if len(published) != len(set(direct_successful_keys)):
                         raise RuntimeError(
-                            "BFTC could not atomically publish the prefix"
+                            "TLRC could not atomically publish the prefix"
                         )
                 else:
                     for obj_group_id in range(num_object_groups):
@@ -1288,7 +1288,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
 
                 store_succeeded = True
             except Exception:
-                if bftc_enabled and direct_successful_keys:
+                if tlrc_enabled and direct_successful_keys:
                     self._ctx.storage_manager.discard_unpublished_writes(
                         direct_successful_keys
                     )
@@ -1296,7 +1296,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
             finally:
                 event_backend.record_event(event, cache_context.stream)
                 stored_count = (
-                    (direct_stored_count if bftc_enabled else len(all_dict))
+                    (direct_stored_count if tlrc_enabled else len(all_dict))
                     if store_succeeded
                     else 0
                 )
@@ -1338,7 +1338,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
             store_succeeded,
         )
 
-    def _store_bftc_gpu_staging(
+    def _store_tlrc_gpu_staging(
         self,
         cache_context: BaseCacheContext,
         block_ids_per_group_gpu: list,
@@ -1347,20 +1347,20 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
         direct_successful_keys: list[ObjectKey],
         skipped_chunks: list[list[bool]],
     ) -> tuple[int, int]:
-        """Gather GPU chunks and store them as bftc compressed blobs."""
+        """Gather GPU chunks and store them as tlrc compressed blobs."""
         if cache_context.device.type != "cuda":
-            raise RuntimeError("bftc_mode requires CUDA GPU staging in MP store")
-        if not hasattr(cache_context, "configure_bftc_staging"):
+            raise RuntimeError("tlrc_mode requires CUDA GPU staging in MP store")
+        if not hasattr(cache_context, "configure_tlrc_staging"):
             raise RuntimeError(
-                "bftc_mode requires store-compress GPU staging "
+                "tlrc_mode requires store-compress GPU staging "
                 "support in the registered cache context"
             )
-        compress_batch_capacity = cache_context.configure_bftc_staging(
+        compress_batch_capacity = cache_context.configure_tlrc_staging(
             self._ctx.storage_manager.store_compress_batch_chunks,
-            self._ctx.storage_manager.bftc_batch_bytes,
+            self._ctx.storage_manager.tlrc_batch_bytes,
         )
         if compress_batch_capacity <= 0:
-            raise RuntimeError("invalid bftc store batch capacity")
+            raise RuntimeError("invalid tlrc store batch capacity")
 
         direct_stored_count = 0
         total_bytes = 0
@@ -1434,14 +1434,14 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                         )
                     )
                     try:
-                        self._ctx.storage_manager.record_bftc_store_gather(
+                        self._ctx.storage_manager.record_tlrc_store_gather(
                             batch_size=batch_size,
                             gather_ms=0.0,
                             gather_enqueue_ms=pending_gather_enqueue_ms,
                         )
                     except Exception:
                         logger.debug(
-                            "Failed to record bftc gather metrics",
+                            "Failed to record tlrc gather metrics",
                             exc_info=True,
                         )
                 finally:
@@ -1463,7 +1463,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                 if pending_gather and chunk_idx != pending_gather[-1][0] + 1:
                     _flush_gather()
                 tmp_buffers = [
-                    cache_context.get_bftc_kernel_group_buffer(
+                    cache_context.get_tlrc_kernel_group_buffer(
                         len(pending_compress_batch), kg
                     )
                     for kg in kernel_group_ids
@@ -1664,10 +1664,10 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
 
                         manager = self._ctx.storage_manager
                         transfer_batch_size = cache_context.max_batch_size
-                        if manager.bftc_mode_enabled:
-                            transfer_batch_size = cache_context.configure_bftc_staging(
+                        if manager.tlrc_mode_enabled:
+                            transfer_batch_size = cache_context.configure_tlrc_staging(
                                 manager.store_compress_batch_chunks,
-                                manager.bftc_batch_bytes,
+                                manager.tlrc_batch_bytes,
                             )
                         transfer_kv_per_object_group(
                             cache_context,
@@ -1689,7 +1689,7 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                                     )
                                 )
                             )
-                            if manager.bftc_mode_enabled
+                            if manager.tlrc_mode_enabled
                             else None,
                         )
                         # Extend only after the copy is enqueued: on exception,

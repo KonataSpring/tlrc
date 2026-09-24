@@ -27,8 +27,8 @@ logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
-class BftcModeConfig:
-    """Optional bftc compressed-at-rest mode for LMCache objects."""
+class TlrcModeConfig:
+    """Optional tlrc compressed-at-rest mode for LMCache objects."""
 
     type: str
     kwargs: dict[str, object] = field(default_factory=dict)
@@ -36,51 +36,51 @@ class BftcModeConfig:
     retain_prefetched: bool = False
 
     @staticmethod
-    def from_dict(raw: dict[str, object]) -> "BftcModeConfig":
+    def from_dict(raw: dict[str, object]) -> "TlrcModeConfig":
         mode = str(raw.get("compression_mode", "exp")).strip().lower()
         if mode == "none":
             raise ValueError(
                 "compression_mode=none uses the native LMCache raw path; "
-                "disable bftc_mode instead of wrapping raw objects in containers"
+                "disable tlrc_mode instead of wrapping raw objects in containers"
             )
         if mode not in {"exp", "sm", "both", "direct"}:
             raise ValueError("compression_mode must be exp/sm/both/direct")
-        mode_type = raw.get("type", "bftc")
-        if mode_type != "bftc":
-            raise ValueError(f"bftc mode type must be 'bftc', got {mode_type!r}")
+        mode_type = raw.get("type", "tlrc")
+        if mode_type != "tlrc":
+            raise ValueError(f"tlrc mode type must be 'tlrc', got {mode_type!r}")
         store_batch_chunks = raw.get("store_batch_chunks", 16)
         if isinstance(store_batch_chunks, bool) or not isinstance(
             store_batch_chunks, int
         ):
-            raise ValueError("bftc mode store_batch_chunks must be an integer")
+            raise ValueError("tlrc mode store_batch_chunks must be an integer")
         if store_batch_chunks <= 0:
-            raise ValueError("bftc mode store_batch_chunks must be positive")
+            raise ValueError("tlrc mode store_batch_chunks must be positive")
         retain_prefetched = raw.get("retain_prefetched", False)
         if not isinstance(retain_prefetched, bool):
-            raise ValueError("bftc mode retain_prefetched must be a boolean")
+            raise ValueError("tlrc mode retain_prefetched must be a boolean")
         kwargs = {
             str(key): value
             for key, value in raw.items()
             if key not in {"type", "store_batch_chunks", "retain_prefetched"}
         }
-        return BftcModeConfig(
-            type="bftc",
+        return TlrcModeConfig(
+            type="tlrc",
             kwargs=kwargs,
             store_batch_chunks=store_batch_chunks,
             retain_prefetched=retain_prefetched,
         )
 
 
-def _parse_bftc_mode(raw: str | None) -> BftcModeConfig | None:
+def _parse_tlrc_mode(raw: str | None) -> TlrcModeConfig | None:
     if raw is None or raw == "":
         return None
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON for --bftc-mode: {exc}") from exc
+        raise ValueError(f"Invalid JSON for --tlrc-mode: {exc}") from exc
     if not isinstance(payload, dict):
-        raise ValueError("--bftc-mode must be a JSON object")
-    return BftcModeConfig.from_dict(payload)
+        raise ValueError("--tlrc-mode must be a JSON object")
+    return TlrcModeConfig.from_dict(payload)
 
 
 _HYBRID_L1_SINGLE_REGION_L2_ADAPTERS = {
@@ -88,26 +88,26 @@ _HYBRID_L1_SINGLE_REGION_L2_ADAPTERS = {
     "nixl_store_dynamic",
 }
 
-# ------------------for lmcache+bftc------------------
-_BFTC_EXACT_SIZE_L2_ADAPTERS = {"fs"}
+# ------------------for lmcache+tlrc------------------
+_TLRC_EXACT_SIZE_L2_ADAPTERS = {"fs"}
 
 
-def validate_bftc_l2_adapter_config(
+def validate_tlrc_l2_adapter_config(
     adapter_config: L2AdapterConfigBase,
 ) -> None:
     """Validate one L2 adapter for exact-size compressed-object lookup."""
     type_name = get_type_name_for_config(adapter_config)
     if adapter_config.serde_config is not None:
-        raise ValueError("bftc_mode cannot be combined with per-adapter L2 serde")
-    if type_name not in _BFTC_EXACT_SIZE_L2_ADAPTERS:
-        supported = ", ".join(sorted(_BFTC_EXACT_SIZE_L2_ADAPTERS))
+        raise ValueError("tlrc_mode cannot be combined with per-adapter L2 serde")
+    if type_name not in _TLRC_EXACT_SIZE_L2_ADAPTERS:
+        supported = ", ".join(sorted(_TLRC_EXACT_SIZE_L2_ADAPTERS))
         raise ValueError(
-            "bftc_mode requires an L2 adapter with exact-size lookup "
+            "tlrc_mode requires an L2 adapter with exact-size lookup "
             f"support; got {type_name!r}, supported adapters: {supported}"
         )
 
 
-# ------------------for lmcache+bftc------------------
+# ------------------for lmcache+tlrc------------------
 
 
 def _requires_single_l1_memory_region(
@@ -392,8 +392,8 @@ class StorageManagerConfig:
     periodic_notifier_interval_ms: int = 5
     """ Interval (ms) for the periodic event notifier heartbeat. """
 
-    bftc_mode: BftcModeConfig | None = None
-    """ Optional bftc compressed-at-rest policy for KV objects. """
+    tlrc_mode: TlrcModeConfig | None = None
+    """ Optional tlrc compressed-at-rest policy for KV objects. """
 
     def __post_init__(self) -> None:
         normalize_storage_manager_config(self)
@@ -418,8 +418,8 @@ def normalize_storage_manager_config(config: StorageManagerConfig) -> None:
     memory_config = config.l1_manager_config.memory_config
     _infer_l1_devdax_overflow_from_dax_adapter(memory_config, config.l2_adapter_config)
     if (
-        config.bftc_mode is not None
-        and config.bftc_mode.retain_prefetched
+        config.tlrc_mode is not None
+        and config.tlrc_mode.retain_prefetched
         and config.prefetch_policy == "default"
     ):
         config.prefetch_policy = "retain"
@@ -447,16 +447,16 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     ):
         raise ValueError("gds-l1-path cannot be used with l1-devdax-path")
 
-    # ------------------for lmcache+bftc------------------
-    if config.bftc_mode is not None:
+    # ------------------for lmcache+tlrc------------------
+    if config.tlrc_mode is not None:
         if config.l1_manager_config.gds_l1_config is not None:
             raise ValueError(
-                "bftc_mode requires tensor-backed CPU L1 memory; "
+                "tlrc_mode requires tensor-backed CPU L1 memory; "
                 "GDS L1 is not supported for compressed-at-rest objects"
             )
         for adapter_config in config.l2_adapter_config.adapters:
-            validate_bftc_l2_adapter_config(adapter_config)
-    # ------------------for lmcache+bftc------------------
+            validate_tlrc_l2_adapter_config(adapter_config)
+    # ------------------for lmcache+tlrc------------------
 
     memory_config = config.l1_manager_config.memory_config
     if not (memory_config.devdax_path and memory_config.devdax_size_in_bytes):
@@ -686,17 +686,17 @@ def add_storage_manager_args(
         help="Interval in ms for the periodic event notifier heartbeat. Default is 5.",
     )
 
-    bftc_group = parser.add_argument_group(
-        "bftc Mode", "Optional bftc compressed-at-rest KV policy"
+    tlrc_group = parser.add_argument_group(
+        "tlrc Mode", "Optional tlrc compressed-at-rest KV policy"
     )
-    bftc_group.add_argument(
-        "--bftc-mode",
-        dest="bftc_mode",
+    tlrc_group.add_argument(
+        "--tlrc-mode",
+        dest="tlrc_mode",
         type=str,
         default=None,
         help=(
-            "JSON object for optional bftc compressed-at-rest mode, for "
-            'example \'{"type":"bftc","store_batch_chunks":16,'
+            "JSON object for optional tlrc compressed-at-rest mode, for "
+            'example \'{"type":"tlrc","store_batch_chunks":16,'
             '"algorithm":"ans"}\'. Disabled by default.'
         ),
     )
@@ -736,6 +736,8 @@ def parse_args_to_config(
     Returns:
         StorageManagerConfig: The configuration object.
     """
+    if hasattr(args, "bftc_mode"):
+        raise ValueError("bftc_mode is not accepted; configure tlrc_mode explicitly")
     shm_name = getattr(args, "shm_name", None)
     if shm_name is None:
         memory_config = L1MemoryManagerConfig(
@@ -790,7 +792,7 @@ def parse_args_to_config(
         prefetch_policy=args.l2_prefetch_policy,
         prefetch_max_in_flight=args.l2_prefetch_max_in_flight,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
-        bftc_mode=_parse_bftc_mode(getattr(args, "bftc_mode", None)),
+        tlrc_mode=_parse_tlrc_mode(getattr(args, "tlrc_mode", None)),
     )
     return config
 

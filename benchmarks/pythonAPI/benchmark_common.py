@@ -21,13 +21,14 @@ except Exception as exc:  # pragma: no cover
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.tensor_bytes import assert_tensor_bitwise_equal, logical_tensor_bytes
+from common.experiment_utils import REPRESENTATION_CHOICES
 
 try:
-    import bftc
+    import tlrc
 except Exception as exc:  # pragma: no cover
     raise SystemExit(
-        "Failed to import bftc. Install it first from the sibling repository, for example:\n"
-        "  cd ../../src/bftc/python\n"
+        "Failed to import tlrc. Install it first from the sibling repository, for example:\n"
+        "  cd ../../src/tlrc/python\n"
         "  pip install --no-build-isolation --no-deps ."
     ) from exc
 
@@ -46,31 +47,31 @@ SUPPORTED_DTYPES = {
 }
 
 ALL_ALGORITHMS = [
-    bftc.CodecAlgorithm.ANS,
-    bftc.CodecAlgorithm.BITCOMP,
-    bftc.CodecAlgorithm.CASCADED,
-    bftc.CodecAlgorithm.GDEFLATE,
-    bftc.CodecAlgorithm.DEFLATE,
-    bftc.CodecAlgorithm.LZ4,
-    bftc.CodecAlgorithm.SNAPPY,
-    bftc.CodecAlgorithm.ZSTD,
+    tlrc.CodecAlgorithm.ANS,
+    tlrc.CodecAlgorithm.BITCOMP,
+    tlrc.CodecAlgorithm.CASCADED,
+    tlrc.CodecAlgorithm.GDEFLATE,
+    tlrc.CodecAlgorithm.DEFLATE,
+    tlrc.CodecAlgorithm.LZ4,
+    tlrc.CodecAlgorithm.SNAPPY,
+    tlrc.CodecAlgorithm.ZSTD,
 ]
 
 ALGORITHM_BY_NAME = {str(algo.name).lower(): algo for algo in ALL_ALGORITHMS}
 
 CHECKSUM_POLICY_BY_NAME = {
-    "no_checksum": bftc.ChecksumPolicy.NO_CHECKSUM,
-    "compute_and_verify": bftc.ChecksumPolicy.COMPUTE_AND_VERIFY,
+    "no_checksum": tlrc.ChecksumPolicy.NO_CHECKSUM,
+    "compute_and_verify": tlrc.ChecksumPolicy.COMPUTE_AND_VERIFY,
 }
 
 BITSTREAM_KIND_BY_NAME = {
-    "nvcomp_native": bftc.BitstreamKind.NVCOMP_NATIVE,
-    "raw": bftc.BitstreamKind.RAW,
+    "nvcomp_native": tlrc.BitstreamKind.NVCOMP_NATIVE,
+    "raw": tlrc.BitstreamKind.RAW,
 }
 
 ANS_SCHEME_BY_NAME = {
-    "auto": bftc.ANSCompressionType.AUTO,
-    "rans": bftc.ANSCompressionType.RANS,
+    "auto": tlrc.ANSCompressionType.AUTO,
+    "rans": tlrc.ANSCompressionType.RANS,
 }
 
 DECOMPRESS_BACKEND_CHOICES = [
@@ -83,8 +84,8 @@ DECOMPRESS_BACKEND_CHOICES = [
 ]
 
 EXECUTION_MODE_BY_NAME = {
-    "sequential": bftc.ExecutionMode.SEQUENTIAL,
-    "multi_stream": bftc.ExecutionMode.MULTI_STREAM,
+    "sequential": tlrc.ExecutionMode.SEQUENTIAL,
+    "multi_stream": tlrc.ExecutionMode.MULTI_STREAM,
 }
 
 DEFAULT_EXECUTION_MODE = "multi_stream"
@@ -190,11 +191,11 @@ def _enum_id(value: str, enum_type: Any) -> int:
 
 
 def bitcomp_algorithm_int(value: str) -> int:
-    return _enum_id(value, bftc.BitcompAlgorithm)
+    return _enum_id(value, tlrc.BitcompAlgorithm)
 
 
 def deflate_algorithm_int(value: str) -> int:
-    return _enum_id(value, bftc.DeflateAlgorithm)
+    return _enum_id(value, tlrc.DeflateAlgorithm)
 
 
 def gdeflate_algorithm_int(value: str) -> int:
@@ -203,7 +204,7 @@ def gdeflate_algorithm_int(value: str) -> int:
 
 def cascaded_internal_chunk_bytes_int(value: str) -> int:
     out = int(value)
-    fixed = bftc.CodecOptions().cascaded_internal_chunk_bytes
+    fixed = tlrc.CodecOptions().cascaded_internal_chunk_bytes
     if out != fixed:
         raise argparse.ArgumentTypeError(f"nvCOMP 5.3 fixes cascaded internal chunk bytes at {fixed}")
     return out
@@ -388,7 +389,7 @@ def tensor_part_descriptor_to_dict(desc: Any) -> dict[str, Any]:
     }
 
 
-def compression_package_meta_to_dict(meta: Any) -> dict[str, Any]:
+def tlr_package_meta_to_dict(meta: Any) -> dict[str, Any]:
     payload_holes_size = max(
         0,
         int(meta.exp_payload_bytes) + int(meta.sm_payload_bytes)
@@ -802,7 +803,7 @@ def codec_for_algorithm(
     args: argparse.Namespace | None = None,
     chunk_size_override: int | None = None,
 ) -> Any:
-    codec = bftc.CodecOptions()
+    codec = tlrc.CodecOptions()
     codec.algorithm = algorithm
     if args is None:
         return codec
@@ -818,11 +819,11 @@ def codec_for_algorithm(
     if args.ans_scheme is not None:
         codec.ans_scheme = ANS_SCHEME_BY_NAME[args.ans_scheme]
     if args.bitcomp_algorithm is not None:
-        codec.bitcomp_algorithm = bftc.BitcompAlgorithm(args.bitcomp_algorithm)
+        codec.bitcomp_algorithm = tlrc.BitcompAlgorithm(args.bitcomp_algorithm)
     if args.deflate_algorithm is not None:
-        codec.deflate_algorithm = bftc.DeflateAlgorithm(args.deflate_algorithm)
+        codec.deflate_algorithm = tlrc.DeflateAlgorithm(args.deflate_algorithm)
     if args.gdeflate_algorithm is not None:
-        codec.gdeflate_algorithm = bftc.DeflateAlgorithm(args.gdeflate_algorithm)
+        codec.gdeflate_algorithm = tlrc.DeflateAlgorithm(args.gdeflate_algorithm)
     if args.cascaded_internal_chunk_bytes is not None:
         codec.cascaded_internal_chunk_bytes = int(args.cascaded_internal_chunk_bytes)
     if args.cascaded_rles is not None:
@@ -842,9 +843,9 @@ def scheduler_for_algorithm(
     algorithm: Any,
     args: argparse.Namespace | None = None,
 ) -> Any:
-    scheduler = bftc.SchedulerOptions()
+    scheduler = tlrc.SchedulerOptions()
     if args is None or args.execution_mode is None:
-        scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
+        scheduler.execution_mode = tlrc.ExecutionMode.MULTI_STREAM
     else:
         scheduler.execution_mode = EXECUTION_MODE_BY_NAME[args.execution_mode]
     if args is not None and args.batch_memory_fraction is not None:

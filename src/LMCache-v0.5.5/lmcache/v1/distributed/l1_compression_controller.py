@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""bftc compressed-at-rest controller for LMCache MP mode."""
+"""tlrc compressed-at-rest controller for LMCache MP mode."""
 
-# ------------------for lmcache+bftc------------------
+# ------------------for lmcache+tlrc------------------
 from __future__ import annotations
 
 from importlib import import_module
@@ -18,29 +18,29 @@ from lmcache.v1.distributed.l1_compression_blob import (
     _byte_layout_desc,
     _logical_bytes,
 )
-from lmcache.v1.distributed.l1_compression_metrics import BftcMetrics
+from lmcache.v1.distributed.l1_compression_metrics import TlrcMetrics
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 
 if TYPE_CHECKING:
-    from lmcache.v1.distributed.config import BftcModeConfig
+    from lmcache.v1.distributed.config import TlrcModeConfig
     from lmcache.v1.distributed.l1_manager import L1Manager
 
 logger = init_logger(__name__)
 
 
 class L1CompressionController:
-    """Runs bftc directly from LMCache GPU staging slots."""
+    """Runs tlrc directly from LMCache GPU staging slots."""
 
-    def __init__(self, l1_manager: "L1Manager", config: "BftcModeConfig") -> None:
-        if config.type != "bftc":
-            raise ValueError(f"unsupported bftc mode type: {config.type!r}")
-        module = import_module("bftc.integrations.lmcache.codec")
-        self._codec = module.create_bftc_blob_codec(config.kwargs)
+    def __init__(self, l1_manager: "L1Manager", config: "TlrcModeConfig") -> None:
+        if config.type != "tlrc":
+            raise ValueError(f"unsupported tlrc mode type: {config.type!r}")
+        module = import_module("tlrc.integrations.lmcache.codec")
+        self._codec = module.create_tlrc_blob_codec(config.kwargs)
         self._store_batch_chunks = config.store_batch_chunks
         self._l1_manager = l1_manager
-        self._metrics = BftcMetrics()
+        self._metrics = TlrcMetrics()
         self._event_bus = get_event_bus()
 
     @property
@@ -74,7 +74,7 @@ class L1CompressionController:
             gather_enqueue_ms=gather_enqueue_ms,
         )
         self._publish_metrics_event(
-            EventType.BFTC_STORE_GATHER,
+            EventType.TLRC_STORE_GATHER,
             {
                 "batch_size": int(batch_size),
                 "gather_ms": float(gather_ms),
@@ -115,11 +115,11 @@ class L1CompressionController:
         def allocate(index: int, layout: Any) -> MemoryObj | None:
             nonlocal allocate_ms
             if index < 0 or index >= len(items) or index in visited:
-                raise ValueError("invalid or duplicate BFTC destination index")
+                raise ValueError("invalid or duplicate TLRC destination index")
             visited.add(index)
             size = int(layout.serialized_size)
             if size <= 0:
-                raise ValueError("bftc blob size must be positive")
+                raise ValueError("tlrc blob size must be positive")
             blob_bytes_by_key[index] = size
             if size > raw_bytes:
                 return None  # Admission remains host policy, with no allocation.
@@ -145,14 +145,14 @@ class L1CompressionController:
             report_stats = self._codec.compress_tensor_groups_into(
                 [tensors for _, tensors in items], allocate, external_stream=external_stream)
             if len(visited) != len(items):
-                raise RuntimeError("bftc returned an unexpected blob count")
+                raise RuntimeError("tlrc returned an unexpected blob count")
             # The native call has completed every write and protects destinations
             # through exceptional stream draining. No controller CUDA wait.
             compress_ms = (time.perf_counter() - compress_t0) * 1000
             self._metrics.record_store_report(report_stats)
         except BaseException:
             self._release_untracked_noexcept([obj for obj in staged if obj is not None],
-                                             context="failed direct bftc store")
+                                             context="failed direct tlrc store")
             total_ms = (time.perf_counter() - total_t0) * 1000
             compress_ms = (time.perf_counter() - compress_t0) * 1000
             for index in range(len(keys)):
@@ -202,13 +202,13 @@ class L1CompressionController:
             try:
                 self._l1_manager.discard_unpublished_writes(inserted_keys)
             except Exception:
-                logger.exception("Failed to roll back bftc unpublished L1 writes")
+                logger.exception("Failed to roll back tlrc unpublished L1 writes")
             remaining = [obj for obj in staged if obj is not None]
             if remaining:
                 try:
                     self._l1_manager.free_untracked(remaining)
                 except Exception:
-                    logger.exception("Failed to release bftc staged L1 objects")
+                    logger.exception("Failed to release tlrc staged L1 objects")
             raise
 
         try:
@@ -251,7 +251,7 @@ class L1CompressionController:
                 self._l1_manager.discard_unpublished_writes(inserted_keys)
             except Exception:
                 logger.exception(
-                    "Failed to roll back bftc L1 writes after post-insert failure"
+                    "Failed to roll back tlrc L1 writes after post-insert failure"
                 )
             raise
         return results, alloc_failed_keys
@@ -343,7 +343,7 @@ class L1CompressionController:
         max_size = self.max_serialized_size(raw_layout_desc)
         if serialized_size <= 0 or serialized_size > max_size:
             raise ValueError(
-                "bftc serialized size must be in "
+                "tlrc serialized size must be in "
                 f"[1, {max_size}], got {serialized_size}"
             )
         return _byte_layout_desc(serialized_size)
@@ -394,12 +394,12 @@ class L1CompressionController:
         loaded_size = int(storage.get_size())
         if loaded_size <= 0:
             raise ValueError(
-                f"prefetched bftc blob has a non-positive size: {loaded_size}"
+                f"prefetched tlrc blob has a non-positive size: {loaded_size}"
             )
         declared_size = int(self._codec.declared_blob_size(storage))
         if declared_size != loaded_size:
             raise ValueError(
-                "prefetched bftc blob size mismatch: "
+                "prefetched tlrc blob size mismatch: "
                 f"lookup/load reserved {loaded_size} bytes, container declares "
                 f"{declared_size}"
             )
@@ -423,7 +423,7 @@ class L1CompressionController:
         blob_write_ms: float,
     ) -> None:
         self._publish_metrics_event(
-            EventType.BFTC_STORE,
+            EventType.TLRC_STORE,
             {
                 "attempt_count": int(attempt_count),
                 "success_count": int(success_count),
@@ -451,7 +451,7 @@ class L1CompressionController:
         decompress_ms: float,
     ) -> None:
         self._publish_metrics_event(
-            EventType.BFTC_RETRIEVE,
+            EventType.TLRC_RETRIEVE,
             {
                 "attempt_count": int(attempt_count),
                 "success_count": int(success_count),
@@ -470,4 +470,4 @@ class L1CompressionController:
             self._event_bus.publish(Event(event_type=event_type, metadata=metadata))
 
 
-# ------------------for lmcache+bftc------------------
+# ------------------for lmcache+tlrc------------------

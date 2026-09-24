@@ -56,7 +56,7 @@ def test_raw_container_preserves_scalar_and_empty_shapes(tmp_path):
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("mode", ["none", "exp", "sm", "both", "direct"])
-def test_synthetic_checkpoint_raw_and_bftc_weight_flows(tmp_path, mode):
+def test_synthetic_checkpoint_raw_and_tlrc_weight_flows(tmp_path, mode):
     model_dir = tmp_path / "synthetic_model"
     model_dir.mkdir()
     source = checkpoint_tensors()
@@ -77,7 +77,7 @@ def test_synthetic_checkpoint_raw_and_bftc_weight_flows(tmp_path, mode):
     )
     raw = weight.run_one_raw_flow(model_dir=model_dir, **common)
     assert raw.status == "ok", raw.error
-    encoded = weight.run_one_bftc_flow(
+    encoded = weight.run_one_tlrc_flow(
         **common, algorithm_name="ans", chunk_size_override=65536,
         execution_mode="multi_stream", batched_codec_backend="low_level", package_loader="cpp_mmap",
     )
@@ -85,7 +85,7 @@ def test_synthetic_checkpoint_raw_and_bftc_weight_flows(tmp_path, mode):
     assert encoded[0].status == "ok", encoded[0].error
     assert raw.tensor_count == encoded[0].tensor_count == len(source)
     assert raw.ready_storage_bytes == encoded[0].ready_storage_bytes
-    assert not list(tmp_path.glob("bftc-weight-*"))
+    assert not list(tmp_path.glob("tlrc-weight-*"))
 
 
 def test_snapshot_sampling_includes_scalars_within_byte_cap(tmp_path):

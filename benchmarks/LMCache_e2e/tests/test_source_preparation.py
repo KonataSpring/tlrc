@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import benchmark_lmcache_bftc_common as inputs
+import benchmark_lmcache_tlrc_common as inputs
 
 
 class Tokenizer:

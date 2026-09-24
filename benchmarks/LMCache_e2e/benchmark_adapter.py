@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Engine-free LMCache/BFTC baseline using real paged transfers and pinned L1."""
+"""Engine-free LMCache/TLRC baseline using real paged transfers and pinned L1."""
 from __future__ import annotations
 
 import argparse
@@ -21,7 +21,7 @@ from lmcache import lmcache_native
 from lmcache.utils import EngineType
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, PrefetchRequestSpec
 from lmcache.v1.distributed.config import (
-    BftcModeConfig, EvictionConfig, L1ManagerConfig, L1MemoryManagerConfig, StorageManagerConfig,
+    TlrcModeConfig, EvictionConfig, L1ManagerConfig, L1MemoryManagerConfig, StorageManagerConfig,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.platform.cuda.cache_context import GPUCacheContext
@@ -83,13 +83,13 @@ class SyntheticPagedKV:
         self.expected = [tensor.clone() for tensor in self.layers]
         self.context = GPUCacheContext([LocalEngineTensor(t) for t in self.layers], lmcache_tokens_per_chunk=256,
                                        layout_hints={"kv_layout": "NHD"}, engine_type=EngineType.VLLM)
-        self.context.configure_bftc_staging(keys, 128 << 20)
+        self.context.configure_tlrc_staging(keys, 128 << 20)
         self.context.stream.wait_stream(torch.cuda.current_stream())
         # Nontrivial physical placement exercises real paged gather/scatter.
         self.block_ids = torch.arange(blocks - 1, -1, -1, device="cuda", dtype=torch.int64)
         self.context.stream.wait_stream(torch.cuda.current_stream())
         self.kernel_ids = self.context.kv_layer_groups_manager.object_groups[0].kernel_group_indices
-        self.groups = [[self.context.get_bftc_kernel_group_buffer(i, kg)
+        self.groups = [[self.context.get_tlrc_kernel_group_buffer(i, kg)
                         for kg in self.kernel_ids] for i in range(keys)]
         self.layout = MemoryLayoutDesc(shapes=[t.shape for t in self.groups[0]],
                                        dtypes=[t.dtype for t in self.groups[0]])
@@ -131,9 +131,9 @@ class SyntheticPagedKV:
 
 def iteration(manager, engine: SyntheticPagedKV, repeat: int, restore_batch: int | None = None) -> dict:
     if restore_batch is None:
-        restore_batch = engine.context.bftc_staging_capacity
-    if not 0 < restore_batch <= engine.context.bftc_staging_capacity:
-        raise ValueError("restore batch exceeds the configured BFTC staging capacity")
+        restore_batch = engine.context.tlrc_staging_capacity
+    if not 0 < restore_batch <= engine.context.tlrc_staging_capacity:
+        raise ValueError("restore batch exceeds the configured TLRC staging capacity")
     keys = [ObjectKey(chunk_hash=ObjectKey.IntHash2Bytes(repeat * 100 + i),
                       model_name="synthetic-paged-kv", kv_rank=0) for i in range(engine.keys)]
     engine.reset_engine()
@@ -141,7 +141,7 @@ def iteration(manager, engine: SyntheticPagedKV, repeat: int, restore_batch: int
     torch.cuda.reset_peak_memory_stats()
     gather_ms = engine.transfer(engine.groups, 0, lmcache_native.TransferDirection.D2H)
     before_status = manager.report_status()
-    before = before_status["bftc_controller"]["metrics"]
+    before = before_status["tlrc_controller"]["metrics"]
     start = time.perf_counter()
     results = manager.store_compressed_gpu_staging_batch(
         list(zip(keys, engine.groups)), engine.layout, external_stream=engine.context.stream.cuda_stream)
@@ -163,7 +163,7 @@ def iteration(manager, engine: SyntheticPagedKV, repeat: int, restore_batch: int
             handle = manager.submit_prefetch_task(PrefetchRequestSpec(batch, {0: engine.layout}))
             wait_for(lambda: (r := manager.query_prefetch_status(handle)) is not None
                      and r.count_leading_ones() == len(batch))
-            groups = [[engine.context.get_bftc_kernel_group_buffer(i, kg) for kg in engine.kernel_ids]
+            groups = [[engine.context.get_tlrc_kernel_group_buffer(i, kg) for kg in engine.kernel_ids]
                       for i in range(len(batch))]
             start = time.perf_counter()
             with manager.read_prefetched_results(batch) as objects:
@@ -182,7 +182,7 @@ def iteration(manager, engine: SyntheticPagedKV, repeat: int, restore_batch: int
         # Expanded representations are intentionally not cached; no fabricated restore timing.
         row["status"] = "not_admitted"
     after_status = manager.report_status()
-    after = after_status["bftc_controller"]["metrics"]
+    after = after_status["tlrc_controller"]["metrics"]
     row["allocation_failed_keys"] = (after_status["l1_admission_metrics"]["store_oom_rejected_keys_total"]
                                      - before_status["l1_admission_metrics"]["store_oom_rejected_keys_total"])
     if row["allocation_failed_keys"]:
@@ -221,7 +221,7 @@ def main() -> None:
     if args.output.exists():
         parser.error("output must not exist")
     if not torch.cuda.is_available():
-        raise RuntimeError("A CUDA GPU and installed BFTC/LMCache native extensions are required")
+        raise RuntimeError("A CUDA GPU and installed TLRC/LMCache native extensions are required")
     rows = []
     for profile in args.profiles:
         for distribution in args.distributions:
@@ -233,7 +233,7 @@ def main() -> None:
                         l1_manager_config=L1ManagerConfig(memory_config=L1MemoryManagerConfig(
                             size_in_bytes=256 << 20, use_lazy=True, init_size_in_bytes=64 << 20)),
                         eviction_config=EvictionConfig(eviction_policy="LRU"),
-                        bftc_mode=BftcModeConfig.from_dict({"compression_mode": args.mode, "gpu": 0,
+                        tlrc_mode=TlrcModeConfig.from_dict({"compression_mode": args.mode, "gpu": 0,
                                                            "generate_report": True, "workspace_reuse": True}),
                     )
                     manager = StorageManager(config)
@@ -246,7 +246,7 @@ def main() -> None:
                                    iteration=repeat, warmup=repeat < args.warmup, geometry=geometry,
                                    gpu=torch.cuda.get_device_name(), torch_version=torch.__version__,
                                    python_version=sys.version.split()[0], torch_cuda=torch.version.cuda,
-                                   bftc_version=importlib.metadata.version("bitfaith-tensor-compress"),
+                                   tlrc_version=importlib.metadata.version("tlrc"),
                                    lmcache_version=importlib.metadata.version("lmcache"),
                                    source_revision=args.source_revision,
                                    slot_offsets=json.dumps([[t.storage_offset() for t in group] for group in engine.groups]),

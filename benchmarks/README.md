@@ -1,10 +1,10 @@
-# BFTC Benchmarks
+# TLRC Benchmarks
 
-This directory contains the benchmark suite around BFTC.
+This directory contains the benchmark suite around TLRC.
 
-- [`pythonAPI/`](./pythonAPI/README.md): paired raw/BFTC weight and KV-cache storage-restore benchmarks plus the small TLR entropy characterization.
+- [`pythonAPI/`](./pythonAPI/README.md): paired raw/TLR weight and KV-cache storage-restore benchmarks plus the small TLR entropy characterization.
 - [`helper/`](./helper/README.md): dataset preparation helpers.
-- [`LMCache_e2e/`](./LMCache_e2e/README.md): online vLLM/SGLang + LMCache + BFTC end-to-end serving benchmarks.
+- [`LMCache_e2e/`](./LMCache_e2e/README.md): online vLLM/SGLang + LMCache + TLRC end-to-end serving benchmarks.
 - `common/`: shared matrix scheduling, experiment records and result summaries.
 - `configs/`: shared experiment matrix configuration.
 - `cppAPI/`: reserved for C++ benchmark entrypoints.
@@ -34,7 +34,7 @@ Run commands from a workspace with this sibling layout:
   benchmarks/
   BM_results/
   src/
-    bftc/
+    tlrc/
     LMCache-v0.5.5/
   model/
   dataset/
@@ -78,7 +78,7 @@ For non-Docker runs, install the serving packages with the pinned versions used 
 - `vllm==0.29.0`
 - `sglang[all]==0.5.20`
 - local `LMCache-v0.5.5`
-- local BFTC
+- local TLRC
 
 Using separate environments for vLLM and SGLang is strongly recommended because their dependency stacks are not identical.
 Install the pinned uv release from the
@@ -142,16 +142,16 @@ there is no global prerelease opt-in. Keep these requirements aligned with
 SGLang when upgrading it. Both environments use Torch 2.13.0 but retain their
 own resolved dependencies.
 
-Install BFTC inside each environment that will run benchmarks. Set the architecture values for your GPU; `86` / `8.6` are appropriate for RTX 3090 and RTX A6000:
+Install TLRC inside each environment that will run benchmarks. Set the architecture values for your GPU; `86` / `8.6` are appropriate for RTX 3090 and RTX A6000:
 
 ```bash
-cd <workspace>/src/bftc/python
+cd <workspace>/src/tlrc/python
 for PYTHON in "$VLLM_PYTHON" "$SGLANG_PYTHON"; do
   uv pip install --python "$PYTHON" \
     "cmake>=3.24" ninja "pybind11>=2.12" "scikit-build-core>=0.10"
   TORCH_CUDA_ARCH_LIST="8.6" \
   uv pip install --python "$PYTHON" --no-cache -v --no-build-isolation --no-deps \
-    --config-settings=cmake.define.BFTC_CUDA_ARCHITECTURES="86" \
+    --config-settings=cmake.define.TLRC_CUDA_ARCHITECTURES="86" \
     .
   rm -rf build
 done
@@ -162,8 +162,8 @@ Install the local LMCache tree inside each serving environment:
 ```bash
 cd <workspace>/src/LMCache-v0.5.5
 for PYTHON in "$VLLM_PYTHON" "$SGLANG_PYTHON"; do
-  SETUPTOOLS_SCM_PRETEND_VERSION="0.5.5+bftc.local" \
-  SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="0.5.5+bftc.local" \
+  SETUPTOOLS_SCM_PRETEND_VERSION="0.5.5+tlrc.local" \
+  SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="0.5.5+tlrc.local" \
   TORCH_CUDA_ARCH_LIST="8.6" \
   uv pip install --python "$PYTHON" --no-cache --no-build-isolation --no-deps .
   rm -rf build
@@ -171,8 +171,8 @@ done
 
 uv pip check --python "$VLLM_PYTHON"
 uv pip check --python "$SGLANG_PYTHON"
-"$VLLM_PYTHON" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops, bftc, vllm; from lmcache import device_ops; print(lmcache.__file__)"
-"$SGLANG_PYTHON" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops, sglang, bftc; from lmcache import device_ops; print(lmcache.__file__)"
+"$VLLM_PYTHON" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops, tlrc, vllm; from lmcache import device_ops; print(lmcache.__file__)"
+"$SGLANG_PYTHON" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops, sglang, tlrc; from lmcache import device_ops; print(lmcache.__file__)"
 ```
 
 The explicit interpreter paths keep both installations isolated without shell
@@ -372,7 +372,7 @@ Run the five categories separately in this order:
 
 There is one shell entrypoint per category; there is no top-level launcher.
 Individual matrices still automate their own cases, logging and resume.
-Settings live in [configs/matrix_config.json](configs/matrix_config.json). The measured BFTC
+Settings live in [configs/matrix_config.json](configs/matrix_config.json). The measured TLRC
 system path remains EXP, ANS 64 KiB, LOW_LEVEL + MULTI_STREAM, workspace reuse,
 byte verification and no core report collection.
 
@@ -385,7 +385,7 @@ assume each selected input/case completes successfully.
 | Category | Inputs | Configurations / runs | Measured work |
 | --- | --- | ---: | --- |
 | Dtype | Five synthetic bit-pattern corpora, no model/dataset | 25 dtype/mode pairs | One check per pair; 25 rows |
-| Weight | Four complete model checkpoints, no prompt samples | 8 raw/BFTC cases | Five iterations each; 40 rows |
+| Weight | Four complete model checkpoints, no prompt samples | 8 raw/TLR cases | Five iterations each; 40 rows |
 | KV | Three LongBench-v2 documents per model | 60 deduplicated cases across base/context/chunk groups | Three samples x five iterations each; 900 rows |
 | Ablation | One weight slice + one KV slice from Qwen3.5-4B, each at most 64 MiB | 14 per corpus; 28 total | Five iterations each; 140 rows |
 | E2E default (main + retention) | Twelve SCBench records, otherwise eight documents/sessions; 128K total context ceiling; five CPU L1 capacities | 1,140 deduplicated runs, already including three independent restarts | 3,420 pass-level rows; request counts depend on workload |
@@ -393,7 +393,7 @@ assume each selected input/case completes successfully.
 
 Weight/KV/ablation use one discarded warmup per configuration and input.
 The full KV matrix generates 24 prefills (model x context x sample), then reuses
-them across raw/BFTC, GPU/CPU/SSD and logical block sizes. The three samples per
+them across raw/TLR, GPU/CPU/SSD and logical block sizes. The three samples per
 model are selected from the same eligible source rows across context lengths;
 do not count the same document again as an independent sample.
 
@@ -463,7 +463,7 @@ bash benchmarks/pythonAPI/run_weight_matrix.sh \
   --run-id "${RUN}_weight"
 ```
 
-Four models x raw/BFTC. Each checkpoint is tested as a whole; there is no
+Four models x raw/TLR. Each checkpoint is tested as a whole; there is no
 single-layer matrix. Offline encoding is separate from online restore timing.
 
 ### 3. KV Cache and Small Snapshot Export
@@ -539,7 +539,7 @@ unavailable exact allocation bytes are not inferred from hybrid-model token coun
 Main produces 3,240 pass-level rows: synthetic QA 120 runs, synthetic chat 360,
 SCBench 120, LongBench-v2 120 and ShareGPT 360, each with three measured passes.
 The default adds 60 retain-on synthetic QA runs for Qwen3.5-4B and Gemma E4B,
-giving 3,420 pass-level rows in total. Raw and BFTC are both included; the
+giving 3,420 pass-level rows in total. Raw and TLRC are both included; the
 matching 60 retain-off conditions are shared with main, not repeated.
 For only the two synthetic main workloads, use run_synthetic.sh (480 runs).
 Synthetic QA/chat target 100K full input tokens with a 98K minimum. SCBench uses
@@ -572,7 +572,7 @@ bash benchmarks/LMCache_e2e/run_e2e_matrix.sh \
 The retention-only diagnostic schedules
 120 and overlaps the default completely, so do not run it again as a required step.
 The default already includes all E2E groups in one invocation: 1,140 unique runs
-(3,420 pass-level rows). Raw/BFTC both use temporary
+(3,420 pass-level rows). Raw/TLRC both use temporary
 and retain policies in retention; the main group remains retain-off.
 Do not count repeats as independent samples.
 
@@ -622,7 +622,7 @@ See [Python API experiments](pythonAPI/README.md) and
 
 ## Manifest contracts
 
-Matrix manifests use `schema_version=1`. Resume and summarization validate the
+Matrix manifests use `schema_version=2`. Resume and summarization validate the
 schema; `benchmark_source_digest` is not an accepted field. Resume compares
 configuration, cases, interpreter, input-file size/mtime inventory and snapshot
 settings. Source code is not content-hashed. Configuration changes require a
@@ -646,6 +646,6 @@ sampling includes complete scalars when their dtype width fits the remaining
 byte budget, while retaining leading-row sampling for non-scalar tensors.
 
 `pythonAPI/tests/test_scalar_weight_flow.py` creates only synthetic safetensors
-checkpoints, exercises raw and BFTC weight flows, and checks raw-container byte
+checkpoints, exercises raw and TLRC weight flows, and checks raw-container byte
 I/O. It requires no model downloads or model services. Weight-flow failure logs
 retain the original traceback; byte-comparison errors identify tensor layout.

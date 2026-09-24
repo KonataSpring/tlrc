@@ -16,7 +16,7 @@
     "contexts": [32768, 65536, 102400],
     "logical_chunks": [128, 256],
     "tiers": ["gpu", "cpu", "ssd"],
-    "representations": ["raw", "bftc"],
+    "representations": ["raw", "tlr"],
     "compression_mode": "exp",
     "algorithm": "ans",
     "codec_chunk_size": 65536,

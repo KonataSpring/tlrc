@@ -1,4 +1,4 @@
-# BFTC Serving Experiments
+# TLRC Serving Experiments
 
 The matrix uses LMCache 0.5.5, vLLM 0.29.0 (primary), and SGLang 0.5.20
 (optional). Models, datasets, and results are resolved relative to the workspace.
@@ -9,10 +9,10 @@ standard-library scheduler is [../common/run_matrix.py](../common/run_matrix.py)
 
 ### Engine-free adapter baseline
 
-`benchmark_adapter.py` exercises installed LMCache and BFTC without loading model
+`benchmark_adapter.py` exercises installed LMCache and TLRC without loading model
 weights or starting vLLM/SGLang. Synthetic engine-owned page tensors use real
 LMCache layout discovery, CUDA gather/scatter, pinned L1 allocation, publication,
-prefetch/read locks and the BFTC codec. Registration handles are local ownership
+prefetch/read locks and the TLRC codec. Registration handles are local ownership
 envelopes; this workload does not validate cross-process IPC or an engine scheduler.
 
 ```bash
@@ -23,7 +23,7 @@ python benchmarks/LMCache_e2e/benchmark_adapter.py \
 
 The two profiles are an attention-only `[2, 8, 256, 1024]` BF16 group (8 MiB/key)
 and mixed BF16/FP16 groups (1.25 MiB/key). Store batches contain 1/4/16 keys;
-restore batches use the same BFTC staging capacity, up to 16 keys subject to the
+restore batches use the same TLRC staging capacity, up to 16 keys subject to the
 byte budget. This is independent of the four-object paged-kernel limit; the
 workload's per-object gather/scatter calls remain within that limit.
 Shapes, strides, seed, dtype and
@@ -31,9 +31,9 @@ environment identity are recorded. Data is seeded skewed integers or uniform
 bit patterns, not a model-derived KV distribution. `--mode` selects EXP/SM/BOTH/DIRECT.
 This is a stage-isolated controller microbenchmark, not the MP task batch policy:
 it invokes controller operations directly and times gather/scatter separately.
-The MP transfer path uses shared bounded BFTC staging, grouped gather, and codec
+The MP transfer path uses shared bounded TLRC staging, grouped gather, and codec
 restore batches independent of the four-object scatter width. Its transfer
-contracts are covered by LMCache's `test_bftc_transfer_batching.py`.
+contracts are covered by LMCache's `test_tlrc_transfer_batching.py`.
 
 CSV contains warmup and measured rows separately. Successful rows require full
 paged byte equality after scatter. Non-admitted rows have no restore timing;
@@ -59,7 +59,7 @@ Device payload sizes are logical buffer capacities, while Torch peak allocation
 does not include all native codec allocations. Profiling is enabled for this baseline.
 
 The FS L2 path is validated separately by LMCache's
-`tests/v1/distributed/test_bftc_fs_roundtrip.py`; it is not included in L1 baseline timings.
+`tests/v1/distributed/test_tlrc_fs_roundtrip.py`; it is not included in L1 baseline timings.
 
 ### Serving matrix
 
@@ -112,7 +112,7 @@ working-set-ratio argument is used.
 
 All four configured models participate in the main group:
 Qwen3.5-4B/9B, Gemma-4-E4B-it/12B-it. Sensitivity groups use Qwen3.5-4B and
-Gemma-4-E4B-it. The default engine is vLLM. BFTC uses EXP, ANS, 64 KiB,
+Gemma-4-E4B-it. The default engine is vLLM. TLRC uses EXP, ANS, 64 KiB,
 LOW_LEVEL + MULTI_STREAM, workspace reuse, and no core report collection.
 The E2E total context ceiling is 128K (131,072 tokens), with up to 256 output tokens
 and request concurrency 4. There are no context-length or concurrency sweep
@@ -122,12 +122,12 @@ and logical-chunk experiments.
 
 | Group | Default design | Cases including 3 independent repeats |
 | --- | --- | ---: |
-| e2e | Four models; five peer workloads; five capacities; raw/BFTC | 1,080 |
-| e2e-retention | Synthetic QA; five capacities; raw/BFTC x temporary/retain | 120 |
+| e2e | Four models; five peer workloads; five capacities; raw/TLR | 1,080 |
+| e2e-retention | Synthetic QA; five capacities; raw/TLR x temporary/retain | 120 |
 
 The default main group includes all five workloads at the same level:
 
-| Main workload | Runs across four models, five capacities, raw/BFTC and three restarts |
+| Main workload | Runs across four models, five capacities, raw/TLR and three restarts |
 | --- | ---: |
 | Synthetic long-doc QA | 120 |
 | Synthetic multi-round chat | 360 |
@@ -156,7 +156,7 @@ ShareGPT remains unpadded real interaction data, with actual lengths recorded.
 Use [prepare_e2e_samples.py](../helper/prepare_e2e_samples.py) with local model
 tokenizers before real-data runs. The matrix reads the resulting source manifests
 from source_manifest_root (default BM_results/e2e_inputs_long); it does not resample
-inside each baseline/BFTC/capacity run. Lists are fixed per model/tokenizer, not
+inside each baseline/TLRC/capacity run. Lists are fixed per model/tokenizer, not
 assumed identical across different tokenizers. Changed selection settings require
 a new manifest directory. Missing manifests fail before server startup.
 Source manifests require schema v3. Loading checks tokenizer class, selection
@@ -207,7 +207,7 @@ The default shell entrypoint selects e2e + e2e-retention: 1,140 unique runs and
 3,420 pass-level rows if all runs complete. Main contributes 1,080 retain-off
 runs; retention adds 60 retain-on runs for synthetic QA on Qwen3.5-4B and Gemma
 E4B. Its 60 retain-off cases reuse the main cases through scheduler deduplication.
-Both raw and BFTC receive the same on/off comparison. Real-data workloads remain
+Both raw and TLRC receive the same on/off comparison. Real-data workloads remain
 retain-off; this default change does not double the whole matrix.
 Retention alone gives 120 runs; 60 repeat main synthetic QA/retain-off conditions.
 Main + retention in one invocation therefore give 1,140 unique runs, whereas
@@ -281,8 +281,8 @@ independent restarts and workload-specific passes; these are different units.
   between fill and reuse, and no requested-tier pass/fail rule. L1/L2 lookup,
   eviction and FS I/O counters still report where data was actually retrieved.
   Each variant uses the documented fresh-service setup and post-warmup cleanup.
-- Raw and BFTC use the same native --prefetch-policy default/retain option.
-  BFTC's retain_prefetched is derived from that option. No eviction-policy rewrite.
+- Raw and TLRC use the same native --prefetch-policy default/retain option.
+  TLRC's retain_prefetched is derived from that option. No eviction-policy rewrite.
 
 ## Results and Safety
 

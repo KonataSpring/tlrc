@@ -1,0 +1,23 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+find_dependency(CUDAToolkit REQUIRED)
+find_dependency(nvcomp 5.3.0.16 EXACT CONFIG REQUIRED)
+
+include("${CMAKE_CURRENT_LIST_DIR}/tlrcTargets.cmake")
+set(tlrc_core_FOUND TRUE)
+set(tlrc_split_merge_FOUND TRUE)
+set(tlrc_aten_FOUND FALSE)
+if("aten" IN_LIST tlrc_FIND_COMPONENTS AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/tlrcAtenTargets.cmake")
+  if(tlrc_FIND_REQUIRED_aten)
+    find_dependency(Torch REQUIRED)
+  else()
+    find_package(Torch QUIET)
+  endif()
+  if(Torch_FOUND)
+    include("${CMAKE_CURRENT_LIST_DIR}/tlrcAtenTargets.cmake")
+    set(tlrc_aten_FOUND TRUE)
+  endif()
+endif()
+check_required_components(tlrc)

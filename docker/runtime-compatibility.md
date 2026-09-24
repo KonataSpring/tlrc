@@ -11,9 +11,9 @@ audit, not a CUDA or end-to-end validation result.
 | vLLM | [v0.29.0](https://github.com/vllm-project/vllm/releases/tag/v0.29.0) | `98dff2a81d747d1dba01a47f939f48c3526d4206` |
 | SGLang | [v0.5.20](https://github.com/sgl-project/sglang/releases/tag/v0.5.20) | `94602c9c2b7cbdb8efd5c52802dac6a1c180089e` |
 
-The fork is `src/LMCache-v0.5.5`, built as `0.5.5+bftc.local`.
+The fork is `src/LMCache-v0.5.5`, built as `0.5.5+tlrc.local`.
 The Kubernetes Operator is a separate release track and is not installed.
-The BFTC core API, container format and nvCOMP 5.3.0.16 pin are unchanged by
+The TLRC core API, container format and nvCOMP 5.3.0.16 pin are unchanged by
 this rebase. Both native extensions must be rebuilt against each serving
 environment's Torch; do not reuse extension binaries from the older stack.
 
@@ -58,7 +58,7 @@ Issues fixed during resolution:
 - FlashInfer cubins are distributed through `https://flashinfer.ai/whl`.
   Both environments install them explicitly rather than downloading at first use.
 - Frameworks and LMCache requirements are resolved together before compiling
-  BFTC and LMCache. Separate environments preserve the distinct Numba and
+  TLRC and LMCache. Separate environments preserve the distinct Numba and
   Transformers requirements. All GPU indexes remain command-local; venv seeds
   still use ordinary PyPI. The BuildKit uv cache survives failed build steps.
 
@@ -77,12 +77,12 @@ Issues fixed during resolution:
 - **Transfer:** use 0.5.5 `device_ops`, `lmcache_native.TransferDirection`,
   per-kernel-group formats and the event IPC backend. Preserve null-block
   filtering and upstream window handling. Raw objects retain the native
-  object-group transfer fast path. BFTC objects restore into the existing
+  object-group transfer fast path. TLRC objects restore into the existing
   staging views and skip raw H2D copies.
 - **Ownership:** only completed compressed containers are published to L1;
   rollback frees unpublished allocations. Wrappers return allocator-owned
   objects. Context teardown uses upstream's single stream drain before dropping
-  dedicated BFTC staging and imported mappings.
+  dedicated TLRC staging and imported mappings.
 - **Prefetch:** retain the new L1/L2-union/window/lock state machine. Exact
   stored sizes are filtered before plan selection, reserved per key with the
   correct object-group raw layout, and validated before publication. Invalid
@@ -106,7 +106,7 @@ extensions are retained from v0.5.5 rather than copied from v0.5.0.
 Not performed: Docker build, C++/CUDA compilation, pytest, serving startup,
 GPU correctness, performance, or E2E experiments. No claim of runtime or
 performance equivalence follows from static checks. The remaining server-side
-acceptance is baseline plus BFTC retain-off/retain-on store/retrieve, including
+acceptance is baseline plus TLRC retain-off/retain-on store/retrieve, including
 an actual L2 hit after eviction and clean shutdown.
 
 This follows LMCache's distinction between dependency/ABI, connector loading

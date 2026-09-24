@@ -68,10 +68,10 @@ class EventType(Enum):
     # L2 failure events (LM-291 health monitoring)
     L2_PREFETCH_FAILED = "l2.prefetch.failed"
 
-    # bftc compressed-at-rest events
-    BFTC_STORE = "bftc.store"
-    BFTC_RETRIEVE = "bftc.retrieve"
-    BFTC_STORE_GATHER = "bftc.store_gather"
+    # tlrc compressed-at-rest events
+    TLRC_STORE = "tlrc.store"
+    TLRC_RETRIEVE = "tlrc.retrieve"
+    TLRC_STORE_GATHER = "tlrc.store_gather"
 
     # MP Server request-level events (start/end pairs)
     MP_STORE_START = "mp.store.start"

@@ -294,9 +294,9 @@ class FSL2Adapter(L2AdapterInterface):
         self._next_task_id: L2TaskId = 0
         self._completed_store_tasks: dict[L2TaskId, L2StoreResult] = {}
         self._completed_lookup_tasks: dict[L2TaskId, Bitmap] = {}
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         self._completed_lookup_object_sizes: dict[L2TaskId, tuple[int | None, ...]] = {}
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         self._completed_load_tasks: dict[L2TaskId, Bitmap] = {}
         self._lock = threading.Lock()
 
@@ -384,7 +384,7 @@ class FSL2Adapter(L2AdapterInterface):
                 self._completed_lookup_object_sizes.pop(task_id, None)
             return bitmap
 
-    # ------------------for lmcache+bftc------------------
+    # ------------------for lmcache+tlrc------------------
     def query_lookup_and_lock_result_info(
         self, task_id: L2TaskId
     ) -> L2LookupResult | None:
@@ -396,7 +396,7 @@ class FSL2Adapter(L2AdapterInterface):
             sizes = self._completed_lookup_object_sizes.pop(task_id, None)
         return L2LookupResult(bitmap=bitmap, object_sizes=sizes)
 
-    # ------------------for lmcache+bftc------------------
+    # ------------------for lmcache+tlrc------------------
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         # No-op: the FS adapter tracks no per-key locks — a delete
@@ -523,7 +523,7 @@ class FSL2Adapter(L2AdapterInterface):
     def _key_to_path(self, key: ObjectKey) -> Path:
         return self._base_path / _object_key_to_filename(key)
 
-    # ------------------for lmcache+bftc------------------
+    # ------------------for lmcache+tlrc------------------
     async def _key_size_on_disk(
         self,
         key: ObjectKey,
@@ -543,7 +543,7 @@ class FSL2Adapter(L2AdapterInterface):
             logger.warning("Failed to stat L2 object %s", path, exc_info=True)
             return None
 
-    # ------------------for lmcache+bftc------------------
+    # ------------------for lmcache+tlrc------------------
 
     def _key_to_file_and_tmp_path(self, key: ObjectKey) -> tuple[Path, Path]:
         """Return ``(final_path, tmp_path)``.
@@ -713,23 +713,23 @@ class FSL2Adapter(L2AdapterInterface):
         task_id: L2TaskId,
     ) -> None:
         bitmap = Bitmap(len(keys))
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         object_sizes: list[int | None] = [None] * len(keys)
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         for i, key in enumerate(keys):
             size = await self._key_size_on_disk(key)
             if size is None:
                 continue
             bitmap.set(i)
-            # ------------------for lmcache+bftc------------------
+            # ------------------for lmcache+tlrc------------------
             object_sizes[i] = size
-            # ------------------for lmcache+bftc------------------
+            # ------------------for lmcache+tlrc------------------
 
         with self._lock:
             self._completed_lookup_tasks[task_id] = bitmap
-            # ------------------for lmcache+bftc------------------
+            # ------------------for lmcache+tlrc------------------
             self._completed_lookup_object_sizes[task_id] = tuple(object_sizes)
-            # ------------------for lmcache+bftc------------------
+            # ------------------for lmcache+tlrc------------------
         self._lookup_efd.notify()
 
     # ---- load -----------------------------------------------------------

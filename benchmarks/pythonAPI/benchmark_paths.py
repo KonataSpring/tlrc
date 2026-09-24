@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 
-PAYLOAD_DIRNAME = "bftc"
+PAYLOAD_DIRNAME = "tlr"
 BM_RESULTS_DIRNAME = "BM_results"
 PYTHON_API_DIRNAME = "pythonAPI"
 WEIGHT_RESULT_DIRNAME = "weight"

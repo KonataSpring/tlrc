@@ -2,9 +2,9 @@
 
 - **Upstream release:** [LMCache v0.5.5](https://github.com/LMCache/LMCache/tree/v0.5.5)
 - **Upstream README:** [LMCache v0.5.5 README](https://github.com/LMCache/LMCache/blob/v0.5.5/README.md)
-- **Integration project:** [BFTC](https://github.com/KonataSpring/bitfaith-tensor-compress)
+- **Integration project:** [TLRC](https://github.com/KonataSpring/tlrc)
 
-This directory contains the LMCache v0.5.5 runtime used by the BFTC Docker and
+This directory contains the LMCache v0.5.5 runtime used by the TLRC Docker and
 E2E workflows: its Python package, native extensions, dependency/build manifests,
 and focused regression tests. The links above identify the upstream source and
 documentation; local integration modules and host hooks are described below.
@@ -16,7 +16,7 @@ LMCache-v0.5.5/
   csrc/                 Native C++ and CUDA extension sources
   lmcache/              LMCache runtime Python package
   requirements/         Build and runtime dependency manifests
-  tests/                Focused upstream and BFTC regression suites
+  tests/                Focused upstream and TLRC regression suites
   setup_extensions/     Native extension build profiles
   CMakeLists.txt
   LICENSE
@@ -27,16 +27,16 @@ LMCache-v0.5.5/
 
 The upstream Apache-2.0 license is retained in `LICENSE`.
 
-## BFTC Workflow
+## TLRC Workflow
 
-When `bftc_mode` is disabled, LMCache follows its regular raw-object
+When `tlrc_mode` is disabled, LMCache follows its regular raw-object
 path. When enabled, the MP transfer path gathers KV chunks into a dedicated GPU
-staging area, stores them as compact BFTC blobs in CPU L1 and FS L2,
+staging area, stores them as compact TLRC blobs in CPU L1 and FS L2,
 and restores a hit directly into the target GPU staging views before LMCache
 writes the paged KV layout.
 
-Each independently managed LMCache key stores a canonical BFTC
-`BFTCPK01` container: a 64-byte header followed by binary metadata, EXP, and SM.
+Each independently managed LMCache key stores a canonical TLRC
+`TLRPK001` container: a 64-byte header followed by binary metadata, EXP, and SM.
 The file loader and LMCache therefore share one physical format and one
 validator. LMCache retains its per-key object granularity and writes payloads
 directly into pinned CPU `MemoryObj` storage; it does not invoke package file
@@ -49,20 +49,20 @@ length, so it does not assume an integer EXP/SM byte count per tensor element.
 Core FP8 support requires correctly typed FP8 tensors at the staging boundary;
 it does not reinterpret an engine's opaque `uint8` cache or manage its scales.
 
-The BFTC JSON option `compression_mode` selects `exp` (default), `sm`, `both`,
+The TLRC JSON option `compression_mode` selects `exp` (default), `sm`, `both`,
 or `direct`. The mode and both fields' backend/subchunk descriptors survive
 per-key slicing and batched restore. DIRECT uses the core's algorithm-specific
 datatype dispatch. NONE is intentionally the native LMCache raw path: disable
-`bftc_mode`; configuring a NONE container is rejected explicitly. Encoded modes
+`tlrc_mode`; configuring a NONE container is rejected explicitly. Encoded modes
 use an admission check that skips containers larger than their raw representation.
 
 ```text
 vLLM or SGLang
   -> LMCache MP transfer
   -> GPU staging
-  -> BFTC split/compress
+  -> TLRC split/compress
   -> compressed CPU L1 / FS L2
-  -> BFTC decompress/merge
+  -> TLRC decompress/merge
   -> target GPU KV layout
 ```
 
@@ -79,8 +79,8 @@ that allocator-reported physical usage.
 
 Integration changes follow the existing subsystem ownership:
 
-- The external `bftc.integrations.lmcache.codec` adapter translates tensor
-  groups/options and canonical blobs through public BFTC APIs.
+- The external `tlrc.integrations.lmcache.codec` adapter translates tensor
+  groups/options and canonical blobs through public TLRC APIs.
 - The compression controller coordinates store/restore and rollback. L1 and
   storage managers own reservations, allocator references, pending visibility,
   publication, accounting and shutdown through named host interfaces.
@@ -103,16 +103,16 @@ Shared heartbeat, ping, default timeouts and chunk-size queries live in
 depend on this engine-neutral module for client lifecycle behavior.
 
 Focused tests live in `tests/`: six upstream-derived manager/prefetch/engine modules
-and their support utilities, plus BFTC configuration, allocator-wrapper,
+and their support utilities, plus TLRC configuration, allocator-wrapper,
 publication/rollback and shared-client tests. The minimal fixtures retain real
 native imports without the upstream global allocator substitutes. Tests use the
 installed fork; the reference checkout is not a runtime dependency.
 
-## BFTC Adapter Modules
+## TLRC Adapter Modules
 
-The adapter lives in the BFTC package, outside the LMCache host tree:
-[`bftc.integrations.lmcache`](../bftc/python/src/bftc/integrations/lmcache/).
-These modules translate public BFTC operations into the per-key blob contract.
+The adapter lives in the TLRC package, outside the LMCache host tree:
+[`tlrc.integrations.lmcache`](../tlrc/python/src/tlrc/integrations/lmcache/).
+These modules translate public TLRC operations into the per-key blob contract.
 
 | Adapter module | Capability |
 |---|---|
@@ -121,7 +121,7 @@ These modules translate public BFTC operations into the per-key blob contract.
 | `io.py` | Byte views, canonical container checks, CPU prefixes and destination segment views. |
 | `batching.py` | Whole-key byte admission and bounded immutable geometry reuse. |
 | `reports.py` | Conversion and aggregation of core measurements for host counters. |
-| `codec.py` | `BftcBlobCodec` and `create_bftc_blob_codec`; translates tensor-backed host objects and coordinates store/restore. |
+| `codec.py` | `TlrcBlobCodec` and `create_tlrc_blob_codec`; translates tensor-backed host objects and coordinates store/restore. |
 
 ## LMCache Compression Modules
 
@@ -132,9 +132,9 @@ They keep LMCache allocation, publication and failure handling in the host runti
 |---|---|
 | `lmcache/v1/distributed/l1_compression.py` | Stable aggregation point for the compressed L1 implementation. |
 | `lmcache/v1/distributed/l1_compression_blob.py` | Compressed `MemoryObj` wrapper, original-layout metadata, and allocator ownership bridge. |
-| `lmcache/v1/distributed/l1_compression_controller.py` | Batched store, restore, exact-size prefetch validation, rollback, and BFTC lifecycle orchestration. |
+| `lmcache/v1/distributed/l1_compression_controller.py` | Batched store, restore, exact-size prefetch validation, rollback, and TLRC lifecycle orchestration. |
 | `lmcache/v1/distributed/l1_compression_metrics.py` | Low-overhead in-process counters and status snapshots for the compressed path. |
-| `lmcache/v1/mp_observability/subscribers/metrics/bftc.py` | OpenTelemetry subscriber for BFTC MP events. |
+| `lmcache/v1/mp_observability/subscribers/metrics/tlrc.py` | OpenTelemetry subscriber for TLRC MP events. |
 
 ## Host Integration Hooks and Dependencies
 
@@ -151,10 +151,10 @@ runtime's generated gRPC interfaces.
 | `lmcache/v1/multiprocess/client_lifecycle.py` | Shared heartbeat, ping, timeout and chunk-size queries for both serving engines. |
 | `lmcache/integration/vllm/vllm_multi_process_adapter.py` | vLLM MP request/transfer adaptation and client lifecycle handoff. |
 | `lmcache/integration/sglang/multi_process_adapter.py` | SGLang MP request/transfer adaptation and client lifecycle handoff. |
-| `lmcache/v1/distributed/config.py` | Parses and validates `bftc_mode`; restricts compressed objects to L2 adapters that report exact sizes during lookup. |
+| `lmcache/v1/distributed/config.py` | Parses and validates `tlrc_mode`; restricts compressed objects to L2 adapters that report exact sizes during lookup. |
 | `lmcache/v1/distributed/storage_manager.py` | Owns the compression controller and exposes compressed store, restore, publication, rollback, status, and shutdown hooks; also reports capacity-driven L1 store admission rejections. |
 | `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py` | Selects compressed GPU-staging store/retrieve while preserving the original raw transfer branch. |
-| `lmcache/v1/platform/cuda/cache_context.py` | Owns bounded, stream-ordered GPU staging shared by BFTC store and restore, separate from the regular raw transfer buffer. |
+| `lmcache/v1/platform/cuda/cache_context.py` | Owns bounded, stream-ordered GPU staging shared by TLRC store and restore, separate from the regular raw transfer buffer. |
 | `lmcache/v1/distributed/l1_manager.py` | Provides untracked allocation, exact per-key write reservation, unpublished writes, atomic prefix publication, wrapper replacement, and failure rollback. |
 | `lmcache/v1/memory_management.py` | Provides allocator-owner resolution so logical compressed wrappers return their concrete blocks to the original allocator. |
 | `lmcache/v1/memory_allocators/lazy_memory_allocator.py` | Exposes the host registration granularity for boundary-safe compressed-payload DMA. |
@@ -171,8 +171,8 @@ event and OpenTelemetry infrastructure.
 
 | Host code location | Capability provided |
 |---|---|
-| `lmcache/v1/mp_observability/event.py` | Declares BFTC MP event types. |
-| `lmcache/v1/mp_observability/config.py` | Registers the BFTC metrics subscriber. |
+| `lmcache/v1/mp_observability/event.py` | Declares TLRC MP event types. |
+| `lmcache/v1/mp_observability/config.py` | Registers the TLRC metrics subscriber. |
 | `lmcache/v1/mp_observability/subscribers/metrics/__init__.py` | Exports the subscriber through the standard metrics package. |
 | `lmcache/v1/distributed/storage_controllers/eviction_controller.py` | Reports cumulative trigger, successful-eviction, and failed-eviction outcomes to the existing L1 controller status without changing its policy. |
 | `lmcache/v1/distributed/storage_controllers/store_controller.py` | Reports pending-key and in-flight-task high-watermarks to preserve asynchronous backlog pressure after a drain. |
@@ -196,7 +196,7 @@ subtraction has a well-defined meaning.
 
 Store uses `compress_tensor_groups_into(groups, allocate, external_stream=...)`.
 After compression determines actual sizes, the adapter supplies each key's
-`BftcBlobLayout` to the host allocator callback. LMCache skips expanded objects,
+`TlrcBlobLayout` to the host allocator callback. LMCache skips expanded objects,
 allocates exact logical sizes, and retains candidates until the call finishes.
 The core writes codec slabs directly into these CPU L1 destinations. The adapter
 writes only the CPU prefix. No final encoded GPU package is assembled and no
@@ -217,13 +217,13 @@ constructor and preserve dynamic metadata.
 The 32-entry cache retains at most 4096 tensor descriptions per signature;
 larger requests are normalized without retaining their geometry.
 
-`GPUCacheContext` owns one shared BFTC staging allocation for store and restore.
+`GPUCacheContext` owns one shared TLRC staging allocation for store and restore.
 Whole-key capacity is the smaller of `store_batch_chunks` (default 16) and the
 adapter's validated `batch_bytes` divided by the complete staging slot size.
 A key larger than that byte target gets one slot; physical allocation failure
 remains an error. The regular four-slot buffer and disabled/raw transfer path
-keep their own contracts. The cache context exposes `bftc_staging_capacity` and
-`bftc_staging_bytes` for inspecting the configured allocation.
+keep their own contracts. The cache context exposes `tlrc_staging_capacity` and
+`tlrc_staging_bytes` for inspecting the configured allocation.
 
 In `multiprocess/modules/lmcache_driven_transfer.py`, store gathers contiguous
 logical key runs in groups of up to four, using slices of existing GPU block IDs.
@@ -258,11 +258,11 @@ their read locks and destination buffers stay live until the synchronous call
 returns or throws. The adapter adds no successful-path completion wait. LMCache
 still owns allocator references, read-lock release and publication.
 
-When `generate_report` is enabled, `bftc_controller.metrics` includes `store_adapter_*`
+When `generate_report` is enabled, `tlrc_controller.metrics` includes `store_adapter_*`
 and `retrieve_adapter_*` counters for CPU preparation, native API calls, transfer
 bytes/calls, enqueue intervals and D2H completion waits. `*_sum` values accumulate;
 `*_max` values are high-watermarks. `*_core_*` counters distinguish transfers and
-assembly inside BFTC from copies performed by its adapter. Restore H2D traffic is
+assembly inside TLRC from copies performed by its adapter. Restore H2D traffic is
 reported as `retrieve_core_input_h2d_*`; adapter H2D and device-payload allocation
 counters are zero for this path. Direct store uses `store_core_output_d2h_*`;
 adapter D2H and device-payload allocation counters are zero. Actual transfer bytes
@@ -285,13 +285,13 @@ The project Dockerfile installs this tree in both serving environments. First
 resolve the serving framework together with this tree's requirements, following
 the [benchmark setup guide](../../benchmarks/README.md). Then build against that
 environment's resolved Torch installation. Use this source tree for the
-BFTC-enabled host hooks:
+TLRC-enabled host hooks:
 
 ```bash
 export PYTHON=/path/to/serving-environment/bin/python
 
-SETUPTOOLS_SCM_PRETEND_VERSION=0.5.5+bftc.local \
-SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE=0.5.5+bftc.local \
+SETUPTOOLS_SCM_PRETEND_VERSION=0.5.5+tlrc.local \
+SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE=0.5.5+tlrc.local \
 TORCH_CUDA_ARCH_LIST=8.6 \
   uv pip install --python "$PYTHON" --no-cache \
     --no-build-isolation --no-deps .
@@ -305,11 +305,11 @@ directory: a regular `python -c` would import the local `lmcache/` tree, where
 the wheel's compiled extensions are not present. The printed path should be
 inside the serving environment's `site-packages`.
 
-BFTC must be installed in the same Python environment before enabling
-`bftc_mode`. Replace `TORCH_CUDA_ARCH_LIST=8.6` with the compute
+TLRC must be installed in the same Python environment before enabling
+`tlrc_mode`. Replace `TORCH_CUDA_ARCH_LIST=8.6` with the compute
 capability of the target GPU.
 
-Persisted compressed objects must be canonical `BFTCPK01` containers with
+Persisted compressed objects must be canonical `TLRPK001` containers with
 metadata v6 and valid descriptors. CPU L1 objects have process-local lifetimes.
 
 ## Runtime 0.5.5 Integration

@@ -1,8 +1,8 @@
-# BFTC Python API Experiments
+# TLRC Python API Experiments
 
-The public BFTC API is measured directly. All relative input/output paths start
+The public TLRC API is measured directly. All relative input/output paths start
 at the workspace, not the current shell directory. Use the Docker vLLM Python
-environment or another environment with BFTC, PyTorch, Transformers, datasets,
+environment or another environment with TLRC, PyTorch, Transformers, datasets,
 safetensors and a supported GPU.
 
 ## Experiment Groups
@@ -15,7 +15,7 @@ python benchmarks/pythonAPI/benchmark_restore.py --model /models/qwen2b \
   --summary-csv BM_results/restore_pipeline/summary.csv
 ```
 
-The runner reads local weights, creates a private temporary `weights.bftc`, loads
+The runner reads local weights, creates a private temporary `weights.tlr`, loads
 it using HOST_MMAP, and compares restore with input prefetch disabled/enabled.
 It checks bit-exact values and tensor metadata for each configuration. It deletes
 its generated archive in a `finally` block, including on failure; source weights
@@ -60,10 +60,10 @@ control, not a full-model measurement. No experiment changes the library default
 | --- | --- | ---: |
 | dtype | Five floating-point types x five representations; no model/inference | 25 |
 | ablation | One existing real-data snapshot, capped at 64 MiB; no inference | 14 |
-| weight | Four complete checkpoints x raw/BFTC | 8 |
-| kv | Four models x GPU/CPU/SSD x raw/BFTC, 32K context, 256-token blocks | 24 |
-| kv-context | Two representative models x 32K/64K/100K x tiers x raw/BFTC | 36 |
-| kv-chunk | Two representative models x 128/256-token blocks x tiers x raw/BFTC | 24 |
+| weight | Four complete checkpoints x raw/TLR | 8 |
+| kv | Four models x GPU/CPU/SSD x raw/TLR, 32K context, 256-token blocks | 24 |
+| kv-context | Two representative models x 32K/64K/100K x tiers x raw/TLR | 36 |
+| kv-chunk | Two representative models x 128/256-token blocks x tiers x raw/TLR | 24 |
 
 Selecting weight + all three KV groups deduplicates to **68 cases** (8 weight,
 60 KV). Cases are not iterations: each performance case has one discarded warmup
@@ -121,7 +121,7 @@ CLI arguments select groups, models and the shared matrix configuration.
 ## Dtype Support
 
 This independent entrypoint constructs no model and runs no prefill/decode.
-It needs a GPU to execute the real BFTC codecs and split/merge kernels.
+It needs a GPU to execute the real TLRC codecs and split/merge kernels.
 
 ```bash
 bash benchmarks/pythonAPI/run_dtype_matrix.sh \
@@ -177,7 +177,7 @@ is needed just to collect the size.
 
 ## Weight Workflow
 
-Original safetensors -> CPU tensors -> raw online load or offline BFTC encoding
+Original safetensors -> CPU tensors -> raw online load or offline TLRC encoding
 and temporary package write -> online load/restore -> byte comparison -> cleanup.
 
 The comparison is full-checkpoint weight readiness, not service startup:
@@ -187,7 +187,7 @@ Unsupported checkpoint tensor types fail explicitly instead of silently omitting
 parameters. Original mixed floating-point dtypes are retained.
 
 Both variants restore into the same preallocated target layout. Offline
-compression/write time is separate from online_restore_total_ms. The BFTC package
+compression/write time is separate from online_restore_total_ms. The TLR package
 is removed at the end of each flow, including exceptions. Filesystem page-cache
 state is **uncontrolled**, not claimed to be a cold SSD read; mmap setup is not
 itself a full payload read. Global drop_caches is never invoked.
@@ -195,7 +195,7 @@ itself a full payload read. Global drop_caches is never invoked.
 Direct diagnostic entrypoint (single config, no matrix warmup):
 ```bash
 "$PYTHON_BIN" benchmarks/pythonAPI/benchmark_weight.py \
-  --model-name Qwen/Qwen3.5-4B --scope full_model --representations raw bftc \
+  --model-name Qwen/Qwen3.5-4B --scope full_model --representations raw tlr \
   --algorithms ans --chunk-size 65536 --execution-modes multi_stream \
   --batched-codec-backends low_level --compression-mode exp --verify 1
 ```
@@ -271,13 +271,13 @@ record actual shapes, dtypes, attention/state bytes and empty layer indices.
 This characterizes materialized cache tensors, not a proof of serving-connector
 coverage or an independently restartable inference session.
 
-Raw and BFTC store timing starts with original tensors already on GPU:
+Raw and TLRC store timing starts with original tensors already on GPU:
 GPU -> representation preparation -> chosen medium. CPU/SSD raw store includes
 D2H into pinned host buffers. Fetch starts after the source is resident in its
 tier and after fresh GPU targets are allocated. Verification is outside timing.
 Raw GPU residence is a no-op store; fetching a fresh GPU target still measures
 the copy. Do not interpret its near-zero store time as a codec throughput.
-BFTC store time sums the compression API and optional file-publication wall time,
+TLRC store time sums the compression API and optional file-publication wall time,
 excluding harness GC and result bookkeeping. File write wall time is always
 measured externally; disabled internal I/O timers remain null, not zero-cost I/O.
 Standalone result schemas are weight v3 and KV v6, independently versioned from
@@ -295,7 +295,7 @@ Direct entrypoint:
 "$PYTHON_BIN" benchmarks/pythonAPI/benchmark_kvcache.py \
   --model-name Qwen/Qwen3.5-4B --context-tokens 32768 --sample-limit 3 \
   --prefill-chunk-tokens 2048 \
-  --chunk-tokens 256 --representations raw bftc --tiers l1_gpu l2_cpu l4_ssd \
+  --chunk-tokens 256 --representations raw tlr --tiers l1_gpu l2_cpu l4_ssd \
   --algorithms ans --chunk-size 65536 --execution-modes multi_stream \
   --batched-codec-backends low_level --compression-mode exp --verify 1
 ```
@@ -324,7 +324,7 @@ I/O collection follows generate_report in higher-level measurement wrappers.
 Standalone weight/KV entrypoints retain their BM_results/pythonAPI defaults;
 pass --results-dir/--run-id for an isolated diagnostic. Matrix case identities
 and configs record compression modes explicitly; row labels identify the
-raw/BFTC representation family.
+raw/TLR representation family.
 
 - benchmark_suite.py: shares model/snapshots and calls existing weight/KV flows.
 - benchmark_weight.py / benchmark_kvcache.py: individual measured workflows.

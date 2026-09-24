@@ -10,7 +10,7 @@ import traceback
 from typing import Any, Callable, Iterable, Mapping
 
 import torch
-import bftc
+import tlrc
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.tensor_bytes import assert_tensor_bitwise_equal
@@ -51,9 +51,9 @@ def run_codec_cases(
         corpora, description = build_corpora()
         torch.cuda.set_device(args.gpu)
         device = torch.device("cuda", args.gpu)
-        scheduler = bftc.SchedulerOptions()
-        scheduler.execution_mode = bftc.ExecutionMode.MULTI_STREAM
-        scheduler.batched_codec_backend = bftc.BatchedCodecBackend.LOW_LEVEL
+        scheduler = tlrc.SchedulerOptions()
+        scheduler.execution_mode = tlrc.ExecutionMode.MULTI_STREAM
+        scheduler.batched_codec_backend = tlrc.BatchedCodecBackend.LOW_LEVEL
         scheduler.workspace_reuse = 1
         configs = list(dict.fromkeys(configs))
         manifest = {"args": vars(args), "runtime": runtime_info(), "inference": False,
@@ -81,27 +81,27 @@ def _measure(args, output, corpora, configs, device, scheduler, performance_repr
                 boundary = cool_gpu(args.gpu, args.cooldown_seconds)
                 append_jsonl(output / "boundaries.jsonl", {"dtype": dtype_name, "mode": mode,
                     "algorithm": algorithm, "chunk": chunk, "iteration": iteration + 1, **boundary})
-                codec = bftc.CodecOptions()
-                codec.algorithm = getattr(bftc.CodecAlgorithm, algorithm.upper())
+                codec = tlrc.CodecOptions()
+                codec.algorithm = getattr(tlrc.CodecAlgorithm, algorithm.upper())
                 codec.chunk_size = chunk
                 torch.cuda.synchronize(device)
                 torch.cuda.reset_peak_memory_stats(device)
                 baseline = torch.cuda.memory_allocated(device)
                 start = time.perf_counter()
-                compressed = bftc.tensors_split_compress(
+                compressed = tlrc.encode(
                     gpu, codec=codec, scheduler=scheduler, compression_mode=mode,
                     output_location="cuda", generate_report=False)
                 torch.cuda.synchronize(device)
                 encode_ms = (time.perf_counter() - start) * 1000
                 start = time.perf_counter()
-                restored = bftc.tensors_decompress_merge(compressed.package, outputs=outputs,
+                restored = tlrc.decode(compressed.package, outputs=outputs,
                                                         scheduler=scheduler, generate_report=False)
                 torch.cuda.synchronize(device)
                 decode_ms = (time.perf_counter() - start) * 1000
                 # Byte comparison is intentional: NaN payloads and signed zero matter.
                 for name, source in gpu.items():
                     assert_tensor_bitwise_equal(outputs[name], source, name=name)
-                prefix = bftc.serialize_compression_package_container_prefix(compressed.package.meta)
+                prefix = tlrc.serialize_tlr_package_container_prefix(compressed.package.meta)
                 # The prefix contains header + metadata, not backing payload storage.
                 package_bytes = (len(prefix) + int(compressed.package.meta.exp_payload_bytes)
                                  + int(compressed.package.meta.sm_payload_bytes))

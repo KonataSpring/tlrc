@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compressed bftc L1 blob wrappers and layout helpers."""
+"""Compressed tlrc L1 blob wrappers and layout helpers."""
 
-# ------------------for lmcache+bftc------------------
+# ------------------for lmcache+tlrc------------------
 from __future__ import annotations
 
 import torch
@@ -45,7 +45,7 @@ def _narrow_byte_memory_obj(obj: MemoryObj, size: int) -> None:
 
 
 class CompressedMemoryObj(MemoryObj):
-    """Allocator-owned bftc blob plus its original KV layout."""
+    """Allocator-owned tlrc blob plus its original KV layout."""
 
     def __init__(
         self,
@@ -148,4 +148,4 @@ class CompressedMemoryObj(MemoryObj):
         return self._storage.parent()
 
 
-# ------------------for lmcache+bftc------------------
+# ------------------for lmcache+tlrc------------------

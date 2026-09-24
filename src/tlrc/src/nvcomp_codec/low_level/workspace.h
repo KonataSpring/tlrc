@@ -1,0 +1,151 @@
+#pragma once
+
+#include "common/workspace_pool.h"
+#include "nvcomp_codec/common/alloc_internal.h"
+#include "nvcomp_codec/common/batched_cleanup.h"
+#include "nvcomp_codec/low_level/utils.h"
+#include "nvcomp_codec/low_level/control_buffers.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include <cuda_runtime.h>
+
+namespace tlrc::nvcomp_codec::low_level {
+
+inline void release_low_level_slab_noexcept(
+    DeviceBuffer& slab,
+    bool reusable,
+    int device,
+    cudaStream_t stream,
+    bool synchronize_before_free) noexcept {
+  if (slab.ptr == nullptr) {
+    return;
+  }
+
+  if (reusable) {
+    try {
+      common::release_workspace_reuse_buffer(slab, device, stream);
+    } catch (...) {
+    }
+    return;
+  }
+
+  common::ScopedDeviceNoThrow scoped_device(device);
+  if (!scoped_device.ready()) {
+    return;
+  }
+  if (synchronize_before_free) {
+    // A null cudaStream_t is the default stream. Synchronize that stream
+    // rather than every stream on the device.
+    const cudaError_t sync_status = cudaStreamSynchronize(stream);
+    if (sync_status != cudaSuccess) {
+      cudaGetLastError();
+    }
+  }
+  const cudaError_t free_status = cudaFree(slab.ptr);
+  if (free_status != cudaSuccess) {
+    cudaGetLastError();
+  }
+  slab.ptr = nullptr;
+  slab.bytes = 0;
+}
+
+inline DeviceBuffer allocate_low_level_slab(
+    std::size_t bytes,
+    bool reusable,
+    int device,
+    cudaStream_t stream) {
+  DeviceBuffer slab;
+  if (bytes == 0) {
+    return slab;
+  }
+  if (reusable) {
+    return common::acquire_workspace_reuse_buffer(device, bytes, stream);
+  }
+  slab.bytes = bytes;
+  check_cuda(cudaMalloc(&slab.ptr, bytes), "cudaMalloc failed for LOW_LEVEL chunk output slab");
+  return slab;
+}
+
+inline void rebuild_uniform_slab_views(
+    const DeviceBuffer& slab,
+    std::size_t count,
+    std::size_t stride_bytes,
+    std::size_t bound_bytes,
+    std::vector<DeviceBuffer>& views) {
+  views.resize(count);
+  auto* base = static_cast<std::uint8_t*>(slab.ptr);
+  for (std::size_t i = 0; i < count; ++i) {
+    views[i].ptr = (base == nullptr) ? nullptr : base + checked_size_mul(i, stride_bytes, "LOW_LEVEL slab view offset");
+    views[i].bytes = bound_bytes;
+  }
+}
+
+inline void rebuild_exact_slab_views(
+    const DeviceBuffer& slab,
+    const std::vector<std::size_t>& offsets,
+    const std::vector<std::size_t>& bounds,
+    std::vector<DeviceBuffer>& views) {
+  if (offsets.size() != bounds.size()) {
+    throw_runtime("internal error: LOW_LEVEL slab view metadata size mismatch");
+  }
+  views.resize(offsets.size());
+  auto* base = static_cast<std::uint8_t*>(slab.ptr);
+  for (std::size_t i = 0; i < offsets.size(); ++i) {
+    views[i].ptr = (base == nullptr) ? nullptr : base + offsets[i];
+    views[i].bytes = bounds[i];
+  }
+}
+
+class DeviceBufferCleanupGuard {
+ public:
+  DeviceBufferCleanupGuard() = default;
+
+  DeviceBufferCleanupGuard(
+      DeviceBuffer& buffer,
+      bool reusable,
+      int device,
+      cudaStream_t stream) {
+    reset(buffer, reusable, device, stream);
+  }
+
+  ~DeviceBufferCleanupGuard() {
+    if (!active_ || buffer_ == nullptr || buffer_->ptr == nullptr) {
+      return;
+    }
+    release_low_level_slab_noexcept(
+        *buffer_,
+        reusable_,
+        device_,
+        stream_,
+        /*synchronize_before_free=*/true);
+  }
+
+  DeviceBufferCleanupGuard(const DeviceBufferCleanupGuard&) = delete;
+  DeviceBufferCleanupGuard& operator=(const DeviceBufferCleanupGuard&) = delete;
+
+  void reset(
+      DeviceBuffer& buffer,
+      bool reusable,
+      int device,
+      cudaStream_t stream) {
+    buffer_ = &buffer;
+    reusable_ = reusable;
+    device_ = device;
+    stream_ = stream;
+    active_ = true;
+  }
+
+  void dismiss() { active_ = false; }
+
+ private:
+  DeviceBuffer* buffer_ = nullptr;
+  bool reusable_ = false;
+  int device_ = -1;
+  cudaStream_t stream_ = nullptr;
+  bool active_ = false;
+};
+
+} // namespace tlrc::nvcomp_codec::low_level

@@ -1,0 +1,4877 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable, Literal, Sequence, Mapping
+
+
+SCRIPT_PATH = Path(__file__).resolve()
+SCRIPT_DIR = SCRIPT_PATH.parent
+BENCHMARKS_DIR = SCRIPT_DIR.parent
+PROJECT_ROOT = BENCHMARKS_DIR.parent
+sys.path.insert(0, str(BENCHMARKS_DIR))
+from common.experiment_utils import runtime_info, write_json
+
+DEFAULT_MODEL_DIR = PROJECT_ROOT / "model"
+DEFAULT_DATASET_ROOT = PROJECT_ROOT / "dataset"
+DEFAULT_DATASET_REPO = "THUDM/LongBench-v2"
+DEFAULT_SCBENCH_REPO = "microsoft/SCBench"
+DEFAULT_SCBENCH_SPLIT = "test"
+DEFAULT_SCBENCH_CONFIGS = (
+    "scbench_kv",
+    "scbench_prefix_suffix",
+    "scbench_vt",
+    "scbench_repoqa",
+    "scbench_qa_eng",
+    "scbench_qa_chn",
+    "scbench_choice_eng",
+    "scbench_many_shot",
+    "scbench_summary",
+    "scbench_mf",
+    "scbench_summary_with_needles",
+    "scbench_repoqa_and_kv",
+)
+DEFAULT_SHAREGPT_REPO = "anon8231489123/ShareGPT_Vicuna_unfiltered"
+DEFAULT_SHAREGPT_FILENAME = "ShareGPT_V3_unfiltered_cleaned_split.json"
+DEFAULT_SHAREGPT_RELATIVE_PATH = (
+    Path(DEFAULT_SHAREGPT_REPO) / DEFAULT_SHAREGPT_FILENAME
+)
+DEFAULT_DATASET_SPLIT = "train"
+DEFAULT_MODEL_NAME = "Qwen/Qwen3.5-4B"
+DEFAULT_TOKEN_PAIR_SPECS = ("(32768,256)",)
+DEFAULT_LDQA_DOCUMENT_LENGTH = 10000
+DEFAULT_LDQA_QUESTION_TOKEN_RESERVE = 512
+ENGINE_WARMUP_REQUEST_COUNT = 5
+AUTO_MODEL_LEN_MARGIN_TOKENS = 256
+DEFAULT_CHAT_TEMPLATE_MARGIN_TOKENS = 16
+MODEL_CONTEXT_LIMIT_KEYS = (
+    "max_position_embeddings",
+    "model_max_length",
+    "max_sequence_length",
+    "max_seq_len",
+    "seq_length",
+    "n_positions",
+)
+DATASET_METADATA_FILENAMES = {"dataset_infos.json", "dataset_info.json", "state.json"}
+TOKEN_PAIR_PATTERN = re.compile(r"\(?\s*(\d+)\s*,\s*(\d+)\s*\)?")
+TLRC_NUMERIC_METRIC_KEYS = (
+    "store_attempt_count",
+    "store_success_count",
+    "store_existing_key_count",
+    "store_failure_count",
+    "store_raw_bytes_total",
+    "store_blob_bytes_total",
+    "store_compression_ratio",
+    "store_total_ms_sum",
+    "store_split_compress_api_ms_sum",
+    "store_compact_blob_allocate_ms_sum",
+    "store_compact_blob_write_ms_sum",
+    "store_max_total_ms",
+    "store_gather_batch_count",
+    "store_gather_chunk_count",
+    "store_gather_ms_sum",
+    "store_gather_enqueue_ms_sum",
+    "store_report_count",
+    "store_report_split_ms_sum",
+    "store_report_codec_compress_ms_sum",
+    "store_report_plan_ms_sum",
+    "store_report_package_assembly_ms_sum",
+    "store_report_codec_finalize_sync_ms_sum",
+    "store_report_total_ms_sum",
+    "store_report_planned_batch_count_total",
+    "store_report_executed_batch_count_total",
+    "store_report_max_estimated_batch_bytes",
+    "store_report_max_actual_scratch_peak_bytes",
+    "store_report_total_actual_scratch_allocated_bytes",
+    "store_report_total_actual_scratch_allocation_count",
+    "retrieve_compressed_attempt_count",
+    "retrieve_compressed_success_count",
+    "retrieve_compressed_error_count",
+    "retrieve_raw_fallback_count",
+    "retrieve_raw_fallback_bytes_total",
+    "retrieve_compressed_raw_bytes_total",
+    "retrieve_compressed_blob_bytes_total",
+    "retrieve_compressed_compression_ratio",
+    "retrieve_compressed_total_ms_sum",
+    "retrieve_decompress_merge_api_ms_sum",
+    "retrieve_report_count",
+    "retrieve_report_codec_decompress_ms_sum",
+    "retrieve_report_merge_ms_sum",
+    "retrieve_report_plan_ms_sum",
+    "retrieve_report_total_ms_sum",
+    "retrieve_report_planned_batch_count_total",
+    "retrieve_report_executed_batch_count_total",
+    "retrieve_report_max_estimated_batch_bytes",
+    "retrieve_report_max_actual_scratch_peak_bytes",
+    "retrieve_report_total_actual_scratch_allocated_bytes",
+    "retrieve_report_total_actual_scratch_allocation_count",
+    "retrieve_compressed_max_total_ms",
+    "retrieve_error_tensor_count_mismatch_count",
+    "retrieve_error_shape_mismatch_count",
+    "retrieve_error_dtype_mismatch_count",
+    "retrieve_error_cuda_count",
+    "retrieve_error_nvcomp_count",
+    "retrieve_error_other_count",
+)
+TLRC_TEXT_METRIC_KEYS = (
+    "retrieve_last_error_type",
+    "retrieve_last_error_message",
+)
+TLRC_METRIC_KEYS = (
+    TLRC_NUMERIC_METRIC_KEYS + TLRC_TEXT_METRIC_KEYS
+)
+TLRC_COUNTER_DELTA_KEYS = (
+    "store_attempt_count",
+    "store_success_count",
+    "store_existing_key_count",
+    "store_failure_count",
+    "store_raw_bytes_total",
+    "store_blob_bytes_total",
+    "store_total_ms_sum",
+    "store_split_compress_api_ms_sum",
+    "store_compact_blob_allocate_ms_sum",
+    "store_compact_blob_write_ms_sum",
+    "store_gather_batch_count",
+    "store_gather_chunk_count",
+    "store_gather_ms_sum",
+    "store_gather_enqueue_ms_sum",
+    "store_report_count",
+    "store_report_split_ms_sum",
+    "store_report_codec_compress_ms_sum",
+    "store_report_plan_ms_sum",
+    "store_report_package_assembly_ms_sum",
+    "store_report_codec_finalize_sync_ms_sum",
+    "store_report_total_ms_sum",
+    "store_report_planned_batch_count_total",
+    "store_report_executed_batch_count_total",
+    "store_report_total_actual_scratch_allocated_bytes",
+    "store_report_total_actual_scratch_allocation_count",
+    "retrieve_compressed_attempt_count",
+    "retrieve_compressed_success_count",
+    "retrieve_compressed_error_count",
+    "retrieve_raw_fallback_count",
+    "retrieve_raw_fallback_bytes_total",
+    "retrieve_compressed_raw_bytes_total",
+    "retrieve_compressed_blob_bytes_total",
+    "retrieve_compressed_total_ms_sum",
+    "retrieve_decompress_merge_api_ms_sum",
+    "retrieve_report_count",
+    "retrieve_report_codec_decompress_ms_sum",
+    "retrieve_report_merge_ms_sum",
+    "retrieve_report_plan_ms_sum",
+    "retrieve_report_total_ms_sum",
+    "retrieve_report_planned_batch_count_total",
+    "retrieve_report_executed_batch_count_total",
+    "retrieve_report_total_actual_scratch_allocated_bytes",
+    "retrieve_report_total_actual_scratch_allocation_count",
+    "retrieve_error_tensor_count_mismatch_count",
+    "retrieve_error_shape_mismatch_count",
+    "retrieve_error_dtype_mismatch_count",
+    "retrieve_error_cuda_count",
+    "retrieve_error_nvcomp_count",
+    "retrieve_error_other_count",
+)
+PREFETCH_NUMERIC_METRIC_KEYS = (
+    "submitted_count",
+    "completed_count",
+    "requested_keys_total",
+    "completed_requested_keys_total",
+    "l1_hit_keys_total",
+    "l1_miss_keys_total",
+    "l2_hit_keys_total",
+    "hit_keys_total",
+    "miss_keys_total",
+    "l1_hit_rate",
+    "overall_hit_rate",
+    "completion_elapsed_ms_total",
+    "completion_max_elapsed_ms",
+)
+PREFETCH_COUNTER_DELTA_KEYS = (
+    "submitted_count",
+    "completed_count",
+    "requested_keys_total",
+    "completed_requested_keys_total",
+    "l1_hit_keys_total",
+    "l1_miss_keys_total",
+    "l2_hit_keys_total",
+    "hit_keys_total",
+    "miss_keys_total",
+    "completion_elapsed_ms_total",
+)
+L2_FS_NUMERIC_METRIC_KEYS = (
+    "store_task_count",
+    "store_success_task_count",
+    "store_failure_task_count",
+    "store_requested_keys_total",
+    "store_written_bytes_total",
+    "store_elapsed_ms_total",
+    "store_max_elapsed_ms",
+    "load_task_count",
+    "load_requested_keys_total",
+    "load_hit_keys_total",
+    "load_miss_keys_total",
+    "load_read_bytes_total",
+    "load_elapsed_ms_total",
+    "load_max_elapsed_ms",
+)
+L2_FS_COUNTER_DELTA_KEYS = (
+    "store_task_count",
+    "store_success_task_count",
+    "store_failure_task_count",
+    "store_requested_keys_total",
+    "store_written_bytes_total",
+    "store_elapsed_ms_total",
+    "load_task_count",
+    "load_requested_keys_total",
+    "load_hit_keys_total",
+    "load_miss_keys_total",
+    "load_read_bytes_total",
+    "load_elapsed_ms_total",
+)
+DEFAULT_SCBENCH_TASKS = DEFAULT_SCBENCH_CONFIGS
+L1_CONTROL_COUNTER_DELTA_KEYS = (
+    "eviction_trigger_count",
+    "eviction_evicted_keys_total",
+    "eviction_failed_keys_total",
+    "store_oom_rejection_event_count",
+    "store_oom_rejected_keys_total",
+)
+
+
+Engine = Literal["vllm", "sglang"]
+Scenario = Literal["baseline", "tlrc"]
+Phase = Literal["fill", "reuse", "continuous"]
+StorageMode = Literal["quiescent", "continuous"]
+
+
+@dataclass
+class PromptRecord:
+    prompt_id: str
+    dataset_row_index: int
+    dataset_config: str
+    dataset_split: str
+    prompt: str
+    messages: list[dict[str, str]]
+    input_tokens: int
+    input_preparation: str = "unmodified"
+    source_text_tokens: int | None = None
+    retained_text_tokens: int | None = None
+    previous_request_shared_tokens: int | None = None
+    chunk_aligned_shared_tokens: int | None = None
+    history_turns: int | None = None
+    source_round_index: int | None = None
+
+
+@dataclass(frozen=True)
+class SourceText:
+    source_id: str
+    row_index: int
+    text: str
+    domain: str = ""
+    sub_domain: str = ""
+    difficulty: str = ""
+    length_label: str = ""
+    question: str = ""
+    choice_a: str = ""
+    choice_b: str = ""
+    choice_c: str = ""
+    choice_d: str = ""
+    answer: str = ""
+    queries: tuple[str, ...] = ()
+    conversation: tuple[dict[str, str], ...] = ()
+    task_config: str = ""
+    original_text_tokens: int | None = None
+    retained_text_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class TokenPair:
+    label: str
+    max_input_tokens: int
+    max_tokens: int
+
+
+@dataclass(frozen=True)
+class StorageSettleResult:
+    elapsed_ms: float
+    poll_count: int
+    status: dict[str, Any]
+
+
+@dataclass
+class RequestMetric:
+    scenario: str
+    engine: str
+    workload: str
+    data_source: str
+    token_pair_label: str
+    max_input_tokens: int
+    max_tokens: int
+    max_model_len: int | None
+    phase: str
+    iteration: int
+    request_index: int
+    prompt_id: str
+    input_tokens: int
+    output_tokens: int | None
+    latency_ms: float
+    ttft_ms: float | None
+    ok: int
+    error: str
+    tpot_ms: float | None = None
+    visible_ttft_ms: float | None = None
+    engine_prompt_tokens: int | None = None
+    completion_tokens_source: str = "unavailable"
+    finish_reason: str | None = None
+    input_trace_sha256: str = ""
+    started_at_unix_ns: int | None = None
+    finished_at_unix_ns: int | None = None
+    input_preparation: str = "unmodified"
+    source_text_tokens: int | None = None
+    retained_text_tokens: int | None = None
+    previous_request_shared_tokens: int | None = None
+    chunk_aligned_shared_tokens: int | None = None
+    history_turns: int | None = None
+    source_round_index: int | None = None
+
+
+@dataclass
+class IterationMetric:
+    scenario: str
+    engine: str
+    workload: str
+    data_source: str
+    tlrc_enabled: int
+    token_pair_label: str
+    max_input_tokens: int
+    max_tokens: int
+    max_model_len: int | None
+    phase: str
+    storage_mode: str
+    storage_metric_scope: str
+    iteration: int
+    request_count: int
+    ok_count: int
+    failed_count: int
+    total_input_tokens: int
+    total_output_tokens: int | None
+    wall_ms: float
+    storage_settle_ms: float | None
+    storage_settle_poll_count: int | None
+    committed_request_count: int | None
+    committed_wall_ms: float | None
+    committed_request_throughput_rps: float | None
+    mean_latency_ms: float | None
+    p50_latency_ms: float | None
+    p95_latency_ms: float | None
+    mean_ttft_ms: float | None
+    request_throughput_rps: float | None
+    input_throughput_tokens_s: float | None
+    output_throughput_tokens_s: float | None
+    lmcache_l1_used_bytes: int | None
+    lmcache_l1_total_bytes: int | None
+    lmcache_l1_object_count: int | None
+    lmcache_l1_write_locked_count: int | None
+    lmcache_l1_read_locked_count: int | None
+    lmcache_l1_temporary_count: int | None
+    lmcache_pending_compressed_writes: int | None
+    lmcache_store_pending_keys: int | None
+    lmcache_store_inflight_tasks: int | None
+    lmcache_store_pending_keys_high_watermark: int | None
+    lmcache_store_inflight_tasks_high_watermark: int | None
+    lmcache_prefetch_pending_queue: int | None
+    lmcache_prefetch_inflight_requests: int | None
+    lmcache_prefetch_pending_queue_high_watermark: int | None
+    lmcache_prefetch_inflight_requests_high_watermark: int | None
+    lmcache_prefetch_lookup_phase: int | None
+    lmcache_prefetch_load_phase: int | None
+    lmcache_prefetch_completed_results: int | None
+    lmcache_prefetch_submitted_count: int | float | None
+    lmcache_prefetch_completed_count: int | float | None
+    lmcache_prefetch_requested_keys_total: int | float | None
+    lmcache_prefetch_completed_requested_keys_total: int | float | None
+    lmcache_prefetch_l1_hit_keys_total: int | float | None
+    lmcache_prefetch_l1_miss_keys_total: int | float | None
+    lmcache_prefetch_l2_hit_keys_total: int | float | None
+    lmcache_prefetch_hit_keys_total: int | float | None
+    lmcache_prefetch_miss_keys_total: int | float | None
+    lmcache_prefetch_l1_hit_rate: int | float | None
+    lmcache_prefetch_overall_hit_rate: int | float | None
+    lmcache_prefetch_completion_elapsed_ms_total: int | float | None
+    lmcache_prefetch_completion_max_elapsed_ms: int | float | None
+    lmcache_prefetch_submitted_count_delta: int | float | None
+    lmcache_prefetch_completed_count_delta: int | float | None
+    lmcache_prefetch_requested_keys_delta: int | float | None
+    lmcache_prefetch_completed_requested_keys_delta: int | float | None
+    lmcache_prefetch_l1_hit_keys_delta: int | float | None
+    lmcache_prefetch_l1_miss_keys_delta: int | float | None
+    lmcache_prefetch_l2_hit_keys_delta: int | float | None
+    lmcache_prefetch_hit_keys_delta: int | float | None
+    lmcache_prefetch_miss_keys_delta: int | float | None
+    lmcache_prefetch_l1_hit_rate_delta: int | float | None
+    lmcache_prefetch_overall_hit_rate_delta: int | float | None
+    lmcache_prefetch_completion_elapsed_ms_delta: int | float | None
+    lmcache_l1_eviction_policy: str
+    lmcache_l1_eviction_trigger_watermark: float | None
+    lmcache_l1_eviction_ratio: float | None
+    lmcache_l1_eviction_trigger_count: int | float | None
+    lmcache_l1_eviction_evicted_keys_total: int | float | None
+    lmcache_l1_eviction_failed_keys_total: int | float | None
+    lmcache_l1_store_oom_rejection_event_count: int | float | None
+    lmcache_l1_store_oom_rejected_keys_total: int | float | None
+    lmcache_l1_eviction_trigger_count_delta: int | float | None
+    lmcache_l1_eviction_evicted_keys_delta: int | float | None
+    lmcache_l1_eviction_failed_keys_delta: int | float | None
+    lmcache_l1_store_oom_rejection_event_count_delta: int | float | None
+    lmcache_l1_store_oom_rejected_keys_delta: int | float | None
+    lmcache_l2_eviction_policy: str
+    lmcache_l2_eviction_current_usage: float | None
+    lmcache_l2_eviction_total_bytes_used: int | None
+    lmcache_l2_eviction_total_capacity_bytes: int | None
+    lmcache_l2_fs_store_task_count: int | float | None
+    lmcache_l2_fs_store_success_task_count: int | float | None
+    lmcache_l2_fs_store_failure_task_count: int | float | None
+    lmcache_l2_fs_store_requested_keys_total: int | float | None
+    lmcache_l2_fs_store_written_bytes_total: int | float | None
+    lmcache_l2_fs_store_elapsed_ms_total: int | float | None
+    lmcache_l2_fs_store_max_elapsed_ms: int | float | None
+    lmcache_l2_fs_load_task_count: int | float | None
+    lmcache_l2_fs_load_requested_keys_total: int | float | None
+    lmcache_l2_fs_load_hit_keys_total: int | float | None
+    lmcache_l2_fs_load_miss_keys_total: int | float | None
+    lmcache_l2_fs_load_read_bytes_total: int | float | None
+    lmcache_l2_fs_load_elapsed_ms_total: int | float | None
+    lmcache_l2_fs_load_max_elapsed_ms: int | float | None
+    lmcache_l2_fs_store_task_count_delta: int | float | None
+    lmcache_l2_fs_store_success_task_count_delta: int | float | None
+    lmcache_l2_fs_store_failure_task_count_delta: int | float | None
+    lmcache_l2_fs_store_requested_keys_delta: int | float | None
+    lmcache_l2_fs_store_written_bytes_delta: int | float | None
+    lmcache_l2_fs_store_elapsed_ms_delta: int | float | None
+    lmcache_l2_fs_store_throughput_gbs_delta: int | float | None
+    lmcache_l2_fs_load_task_count_delta: int | float | None
+    lmcache_l2_fs_load_requested_keys_delta: int | float | None
+    lmcache_l2_fs_load_hit_keys_delta: int | float | None
+    lmcache_l2_fs_load_miss_keys_delta: int | float | None
+    lmcache_l2_fs_load_read_bytes_delta: int | float | None
+    lmcache_l2_fs_load_elapsed_ms_delta: int | float | None
+    lmcache_l2_fs_load_throughput_gbs_delta: int | float | None
+    lmcache_tlrc_store_attempt_count: int | float | None
+    lmcache_tlrc_store_success_count: int | float | None
+    lmcache_tlrc_store_existing_key_count: int | float | None
+    lmcache_tlrc_store_failure_count: int | float | None
+    lmcache_tlrc_store_raw_bytes_total: int | float | None
+    lmcache_tlrc_store_blob_bytes_total: int | float | None
+    lmcache_tlrc_store_compression_ratio: int | float | None
+    lmcache_tlrc_store_total_ms_sum: int | float | None
+    lmcache_tlrc_store_split_compress_api_ms_sum: int | float | None
+    lmcache_tlrc_store_compact_blob_allocate_ms_sum: int | float | None
+    lmcache_tlrc_store_compact_blob_write_ms_sum: int | float | None
+    lmcache_tlrc_store_max_total_ms: int | float | None
+    lmcache_tlrc_store_gather_batch_count: int | float | None
+    lmcache_tlrc_store_gather_chunk_count: int | float | None
+    lmcache_tlrc_store_gather_ms_sum: int | float | None
+    lmcache_tlrc_store_gather_enqueue_ms_sum: int | float | None
+    lmcache_tlrc_store_report_count: int | float | None
+    lmcache_tlrc_store_report_split_ms_sum: int | float | None
+    lmcache_tlrc_store_report_codec_compress_ms_sum: int | float | None
+    lmcache_tlrc_store_report_plan_ms_sum: int | float | None
+    lmcache_tlrc_store_report_package_assembly_ms_sum: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_codec_finalize_sync_ms_sum: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_total_ms_sum: int | float | None
+    lmcache_tlrc_store_report_planned_batch_count_total: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_executed_batch_count_total: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_max_estimated_batch_bytes: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_max_actual_scratch_peak_bytes: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_total_actual_scratch_allocated_bytes: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_total_actual_scratch_allocation_count: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_compressed_attempt_count: int | float | None
+    lmcache_tlrc_retrieve_compressed_success_count: int | float | None
+    lmcache_tlrc_retrieve_compressed_error_count: int | float | None
+    lmcache_tlrc_retrieve_raw_fallback_count: int | float | None
+    lmcache_tlrc_retrieve_raw_fallback_bytes_total: int | float | None
+    lmcache_tlrc_retrieve_compressed_raw_bytes_total: int | float | None
+    lmcache_tlrc_retrieve_compressed_blob_bytes_total: int | float | None
+    lmcache_tlrc_retrieve_compressed_compression_ratio: int | float | None
+    lmcache_tlrc_retrieve_compressed_total_ms_sum: int | float | None
+    lmcache_tlrc_retrieve_decompress_merge_api_ms_sum: int | float | None
+    lmcache_tlrc_retrieve_report_count: int | float | None
+    lmcache_tlrc_retrieve_report_codec_decompress_ms_sum: int | float | None
+    lmcache_tlrc_retrieve_report_merge_ms_sum: int | float | None
+    lmcache_tlrc_retrieve_report_plan_ms_sum: int | float | None
+    lmcache_tlrc_retrieve_report_total_ms_sum: int | float | None
+    lmcache_tlrc_retrieve_report_planned_batch_count_total: int | float | None
+    lmcache_tlrc_retrieve_report_executed_batch_count_total: int | float | None
+    lmcache_tlrc_retrieve_report_max_estimated_batch_bytes: int | float | None
+    lmcache_tlrc_retrieve_report_max_actual_scratch_peak_bytes: int | float | None
+    lmcache_tlrc_retrieve_report_total_actual_scratch_allocated_bytes: int | float | None
+    lmcache_tlrc_retrieve_report_total_actual_scratch_allocation_count: int | float | None
+    lmcache_tlrc_retrieve_compressed_max_total_ms: int | float | None
+    lmcache_tlrc_retrieve_error_tensor_count_mismatch_count: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_error_shape_mismatch_count: int | float | None
+    lmcache_tlrc_retrieve_error_dtype_mismatch_count: int | float | None
+    lmcache_tlrc_retrieve_error_cuda_count: int | float | None
+    lmcache_tlrc_retrieve_error_nvcomp_count: int | float | None
+    lmcache_tlrc_retrieve_error_other_count: int | float | None
+    lmcache_tlrc_retrieve_last_error_type: str
+    lmcache_tlrc_retrieve_last_error_message: str
+    lmcache_tlrc_store_attempt_count_delta: int | float | None
+    lmcache_tlrc_store_success_count_delta: int | float | None
+    lmcache_tlrc_store_existing_key_count_delta: int | float | None
+    lmcache_tlrc_store_failure_count_delta: int | float | None
+    lmcache_tlrc_store_raw_bytes_total_delta: int | float | None
+    lmcache_tlrc_store_blob_bytes_total_delta: int | float | None
+    lmcache_tlrc_store_total_ms_sum_delta: int | float | None
+    lmcache_tlrc_store_split_compress_api_ms_sum_delta: int | float | None
+    lmcache_tlrc_store_compact_blob_allocate_ms_sum_delta: int | float | None
+    lmcache_tlrc_store_compact_blob_write_ms_sum_delta: int | float | None
+    lmcache_tlrc_store_gather_batch_count_delta: int | float | None
+    lmcache_tlrc_store_gather_chunk_count_delta: int | float | None
+    lmcache_tlrc_store_gather_ms_sum_delta: int | float | None
+    lmcache_tlrc_store_gather_enqueue_ms_sum_delta: int | float | None
+    lmcache_tlrc_store_report_count_delta: int | float | None
+    lmcache_tlrc_store_report_split_ms_sum_delta: int | float | None
+    lmcache_tlrc_store_report_codec_compress_ms_sum_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_plan_ms_sum_delta: int | float | None
+    lmcache_tlrc_store_report_package_assembly_ms_sum_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_codec_finalize_sync_ms_sum_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_total_ms_sum_delta: int | float | None
+    lmcache_tlrc_store_report_planned_batch_count_total_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_executed_batch_count_total_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_total_actual_scratch_allocated_bytes_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_store_report_total_actual_scratch_allocation_count_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_compressed_attempt_count_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_compressed_success_count_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_compressed_error_count_delta: int | float | None
+    lmcache_tlrc_retrieve_raw_fallback_count_delta: int | float | None
+    lmcache_tlrc_retrieve_raw_fallback_bytes_total_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_compressed_raw_bytes_total_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_compressed_blob_bytes_total_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_compressed_total_ms_sum_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_decompress_merge_api_ms_sum_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_report_count_delta: int | float | None
+    lmcache_tlrc_retrieve_report_codec_decompress_ms_sum_delta: int | float | None
+    lmcache_tlrc_retrieve_report_merge_ms_sum_delta: int | float | None
+    lmcache_tlrc_retrieve_report_plan_ms_sum_delta: int | float | None
+    lmcache_tlrc_retrieve_report_total_ms_sum_delta: int | float | None
+    lmcache_tlrc_retrieve_report_planned_batch_count_total_delta: int | float | None
+    lmcache_tlrc_retrieve_report_executed_batch_count_total_delta: int | float | None
+    lmcache_tlrc_retrieve_report_total_actual_scratch_allocated_bytes_delta: int | float | None
+    lmcache_tlrc_retrieve_report_total_actual_scratch_allocation_count_delta: int | float | None
+    lmcache_tlrc_retrieve_error_tensor_count_mismatch_count_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_error_shape_mismatch_count_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_error_dtype_mismatch_count_delta: (
+        int | float | None
+    )
+    lmcache_tlrc_retrieve_error_cuda_count_delta: int | float | None
+    lmcache_tlrc_retrieve_error_nvcomp_count_delta: int | float | None
+    lmcache_tlrc_retrieve_error_other_count_delta: int | float | None
+    l2_disk_bytes: int | None
+    engine_rss_bytes: int | None
+    lmcache_rss_bytes: int | None
+    notes: str
+    p50_ttft_ms: float | None = None
+    p95_ttft_ms: float | None = None
+    p99_ttft_ms: float | None = None
+    p50_tpot_ms: float | None = None
+    p95_tpot_ms: float | None = None
+    p99_tpot_ms: float | None = None
+    p99_latency_ms: float | None = None
+    lookup_requested_tokens_delta: float | None = None
+    lookup_l1_hit_tokens_delta: float | None = None
+    lookup_l2_hit_tokens_delta: float | None = None
+    lookup_token_hit_rate: float | None = None
+
+
+class ManagedProcess:
+    def __init__(self, name: str, cmd: Sequence[str], env: dict[str, str], log_path: Path):
+        self.name = name
+        self.cmd = list(cmd)
+        self.env = dict(env)
+        self.log_path = log_path
+        self.proc: subprocess.Popen[str] | None = None
+        self._log_fh: Any | None = None
+
+    def start(self) -> None:
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_fh = self.log_path.open("w", encoding="utf-8")
+        self._log_fh.write("$ " + " ".join(self.cmd) + "\n\n")
+        self._log_fh.flush()
+        kwargs: dict[str, Any] = {
+            "stdout": self._log_fh,
+            "stderr": subprocess.STDOUT,
+            "stdin": subprocess.DEVNULL,
+            "text": True,
+            "env": self.env,
+            "cwd": str(PROJECT_ROOT),
+        }
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+        self.proc = subprocess.Popen(self.cmd, **kwargs)
+
+    @property
+    def pid(self) -> int | None:
+        return None if self.proc is None else self.proc.pid
+
+    def poll(self) -> int | None:
+        return None if self.proc is None else self.proc.poll()
+
+    def log_tail(self, max_lines: int = 80) -> str:
+        if self._log_fh is not None:
+            self._log_fh.flush()
+        if not self.log_path.exists():
+            return ""
+        try:
+            lines = self.log_path.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()
+        except OSError:
+            return ""
+        return "\n".join(lines[-max_lines:])
+
+    def stop(self, timeout_s: float = 20.0) -> None:
+        proc = self.proc
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                if os.name != "nt":
+                    os.killpg(proc.pid, signal.SIGTERM)
+                else:
+                    proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                try:
+                    if os.name != "nt":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+        if self._log_fh is not None:
+            self._log_fh.flush()
+            self._log_fh.close()
+            self._log_fh = None
+
+
+def positive_int(value: str) -> int:
+    out = int(value)
+    if out <= 0:
+        raise argparse.ArgumentTypeError("value must be > 0")
+    return out
+
+
+def nonnegative_int(value: str) -> int:
+    out = int(value)
+    if out < 0:
+        raise argparse.ArgumentTypeError("value must be >= 0")
+    return out
+
+
+def positive_float(value: str) -> float:
+    out = float(value)
+    if out <= 0.0:
+        raise argparse.ArgumentTypeError("value must be > 0")
+    return out
+
+
+def path_for_record(path: Path) -> str:
+    resolved = path.expanduser().resolve()
+    try:
+        return resolved.relative_to(PROJECT_ROOT).as_posix()
+    except ValueError:
+        return str(resolved)
+
+
+def resolve_workspace_path(value: str | Path) -> Path:
+    path = Path(value).expanduser()
+    if path.is_absolute():
+        return path.resolve()
+    return (PROJECT_ROOT / path).resolve()
+
+
+def sanitize_path_token(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value)).strip("_") or "default"
+
+
+def default_run_id() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def model_output_path(model_name: str) -> Path:
+    parts = [
+        sanitize_path_token(part)
+        for part in str(model_name).replace("\\", "/").split("/")
+        if part
+    ]
+    return Path(*parts) if parts else Path("model")
+
+
+def default_output_dir(model_name: str, run_id: str, engine: str) -> Path:
+    return (
+        PROJECT_ROOT
+        / "BM_results"
+        / "LMCache_e2e"
+        / "direct"
+        / model_output_path(model_name)
+        / engine
+        / run_id
+    ).resolve()
+
+
+def model_download_message(model_name: str, model_dir: Path) -> str:
+    return (
+        f"Model directory does not exist: {model_dir}\n"
+        "Download it first from the workspace root, for example:\n"
+        f"  hf download {model_name} --local-dir model/{model_name}\n"
+        "If Hugging Face is unreachable, use:\n"
+        f"  HF_ENDPOINT=https://hf-mirror.com hf download {model_name} "
+        f"--local-dir model/{model_name}"
+    )
+
+
+def resolve_model_dir(model_root: Path, model_name: str) -> Path:
+    model_dir = (model_root / Path(model_name)).resolve()
+    if not model_dir.exists():
+        raise FileNotFoundError(model_download_message(model_name, model_dir))
+    if not model_dir.is_dir():
+        raise NotADirectoryError(f"Model path is not a directory: {model_dir}")
+    return model_dir
+
+
+def infer_model_context_limit(model_dir: Path) -> int | None:
+    config_path = model_dir / "config.json"
+    if not config_path.exists():
+        return None
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(config, dict):
+        return None
+
+    def valid_int(value: Any) -> int | None:
+        if not isinstance(value, int) or isinstance(value, bool):
+            return None
+        if value <= 0 or value >= 1_000_000_000:
+            return None
+        return value
+
+    scopes: list[dict[str, Any]] = [config]
+    for key in ("text_config", "llm_config"):
+        nested = config.get(key)
+        if isinstance(nested, dict):
+            scopes.append(nested)
+
+    for key in MODEL_CONTEXT_LIMIT_KEYS:
+        values = [valid_int(scope.get(key)) for scope in scopes]
+        candidates = [value for value in values if value is not None]
+        if candidates:
+            return max(candidates)
+    return None
+
+
+def parse_token_pairs(specs: Sequence[str] | None) -> list[TokenPair]:
+    text = " ".join(specs or DEFAULT_TOKEN_PAIR_SPECS)
+    pairs: list[TokenPair] = []
+    pos = 0
+    for match in TOKEN_PAIR_PATTERN.finditer(text):
+        between = text[pos : match.start()]
+        if between.strip(" ,;"):
+            raise ValueError(
+                "Invalid --token-pairs syntax near "
+                f"{between!r}; expected values like '(32768,512),(8192,256)'."
+            )
+        max_input_tokens = int(match.group(1))
+        max_tokens = int(match.group(2))
+        if max_input_tokens <= 0 or max_tokens <= 0:
+            raise ValueError(
+                f"Invalid --token-pairs entry ({max_input_tokens},{max_tokens}); "
+                "both values must be positive."
+            )
+        label = f"in{max_input_tokens}_out{max_tokens}"
+        pairs.append(
+            TokenPair(
+                label=label,
+                max_input_tokens=max_input_tokens,
+                max_tokens=max_tokens,
+            )
+        )
+        pos = match.end()
+    trailing = text[pos:]
+    if trailing.strip(" ,;"):
+        raise ValueError(
+            "Invalid --token-pairs trailing text "
+            f"{trailing!r}; expected values like '(32768,512),(8192,256)'."
+        )
+    if not pairs:
+        raise ValueError("--token-pairs must contain at least one '(input,output)' pair")
+    seen: set[str] = set()
+    for pair in pairs:
+        if pair.label in seen:
+            raise ValueError(f"Duplicate --token-pairs entry: {pair.label}")
+        seen.add(pair.label)
+    return pairs
+
+
+def resolve_model_length_budget(args: argparse.Namespace, model_dir: Path) -> None:
+    context_limit = infer_model_context_limit(model_dir)
+    context_limit = min(context_limit, args.context_window_limit) if context_limit is not None else args.context_window_limit
+    chat_margin = int(args.chat_template_margin_tokens)
+    if args.max_model_len is None:
+        requested = args.max_input_tokens + max(
+            int(args.max_tokens), AUTO_MODEL_LEN_MARGIN_TOKENS
+        ) + chat_margin
+        if context_limit is not None:
+            requested = min(requested, context_limit)
+        args.max_model_len = requested
+        print(
+            "[config] auto --max-model-len="
+            f"{args.max_model_len} from token pair {args.token_pair_label} "
+            f"({args.max_input_tokens},{args.max_tokens}); "
+            "pass --max-model-len explicitly to override."
+        )
+
+    max_input_allowed = int(args.max_model_len) - int(args.max_tokens) - chat_margin
+    if max_input_allowed <= 0:
+        raise ValueError(
+            "--max-model-len must leave room for output tokens and chat-template "
+            f"margin: max_model_len={args.max_model_len}, "
+            f"max_tokens={args.max_tokens}, margin={chat_margin}"
+        )
+    if args.max_input_tokens > max_input_allowed:
+        raise ValueError(
+            f"Token pair {args.token_pair_label} ({args.max_input_tokens},"
+            f"{args.max_tokens}) leaves no chat-template margin under "
+            f"--max-model-len={args.max_model_len}. Use input <= {max_input_allowed}, "
+            "lower output tokens, lower --chat-template-margin-tokens, or pass a "
+            "larger --max-model-len if the model supports it."
+        )
+
+
+def make_token_pair_args(
+    args: argparse.Namespace, token_pair: TokenPair
+) -> argparse.Namespace:
+    runtime_args = argparse.Namespace(**vars(args))
+    runtime_args.token_pair_label = token_pair.label
+    runtime_args.max_input_tokens = token_pair.max_input_tokens
+    runtime_args.max_tokens = token_pair.max_tokens
+    runtime_args.max_model_len = args.max_model_len
+    return runtime_args
+
+
+def resolve_prepared_length_budget(args: argparse.Namespace, model_dir: Path, records: Sequence[PromptRecord]) -> None:
+    if not records:
+        raise ValueError("Cannot size a serving window without prepared requests")
+    args.selection_input_cap_tokens = args.max_input_tokens
+    peak = max(record.input_tokens for record in records)
+    if peak > args.selection_input_cap_tokens:
+        raise ValueError("Prepared request exceeds the selection input ceiling")
+    args.max_input_tokens = peak
+    args.token_pair_label = f"in{peak}_out{args.max_tokens}"
+    resolve_model_length_budget(args, model_dir)
+    if args.max_model_len > args.context_window_limit:
+        raise ValueError("Explicit max-model-len exceeds context-window-limit")
+
+
+def manifest_arg_value(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, TokenPair):
+        return asdict(value)
+    if isinstance(value, list):
+        return [manifest_arg_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [manifest_arg_value(item) for item in value]
+    return value
+
+
+def prompt_record_for_manifest(prompt: PromptRecord) -> dict[str, Any]:
+    payload = asdict(prompt)
+    payload["prompt"] = ""
+    payload["messages"] = [
+        {"role": message.get("role", ""), "content": ""}
+        for message in prompt.messages
+    ]
+    return payload
+
+
+def dataset_download_message(dataset_repo: str, dataset_dir: Path) -> str:
+    local_dir = path_for_record(dataset_dir)
+    return (
+        f"Dataset directory does not exist: {dataset_dir}\n"
+        "Download it first from the workspace root, for example:\n"
+        f"  hf download {dataset_repo} --repo-type dataset "
+        f"--local-dir {local_dir}\n"
+        "If Hugging Face is unreachable, use:\n"
+        f"  HF_ENDPOINT=https://hf-mirror.com hf download {dataset_repo} "
+        f"--repo-type dataset --local-dir {local_dir}"
+    )
+
+
+def dataset_repo_path(dataset_root: Path, dataset_repo: str) -> Path:
+    parts = [
+        sanitize_path_token(part)
+        for part in str(dataset_repo).replace("\\", "/").split("/")
+        if part
+    ]
+    if not parts:
+        raise ValueError(f"Invalid dataset repo: {dataset_repo!r}")
+    return (dataset_root / Path(*parts)).resolve()
+
+
+def resolve_dataset_dir(dataset_root: Path, dataset_repo: str) -> Path:
+    dataset_dir = dataset_repo_path(dataset_root, dataset_repo)
+    if not dataset_dir.exists():
+        raise FileNotFoundError(dataset_download_message(dataset_repo, dataset_dir))
+    if not dataset_dir.is_dir():
+        raise NotADirectoryError(f"Dataset path is not a directory: {dataset_dir}")
+    return dataset_dir
+
+
+def local_data_files(dataset_dir: Path, split: str) -> tuple[str, list[str]] | None:
+    def usable(path: Path) -> bool:
+        return path.name.lower() not in DATASET_METADATA_FILENAMES
+
+    candidates = [
+        ("parquet", sorted(dataset_dir.rglob("*.parquet"))),
+        (
+            "json",
+            [
+                path
+                for path in sorted(dataset_dir.rglob("*.jsonl"))
+                + sorted(dataset_dir.rglob("*.json"))
+                if usable(path)
+            ],
+        ),
+        ("csv", [path for path in sorted(dataset_dir.rglob("*.csv")) if usable(path)]),
+    ]
+    split_lower = split.lower()
+    for builder, files in candidates:
+        if not files:
+            continue
+        split_files = [
+            path
+            for path in files
+            if split_lower in path.stem.lower() or split_lower in path.parent.name.lower()
+        ]
+        selected = split_files or files
+        return builder, [str(path) for path in selected]
+    return None
+
+
+def load_local_json_dataset(dataset_dir: Path, split: str) -> list[dict[str, Any]] | None:
+    data_files = local_data_files(dataset_dir, split)
+    if data_files is None:
+        return None
+    builder, files = data_files
+    if builder != "json":
+        return None
+
+    rows: list[dict[str, Any]] = []
+    for file_name in files:
+        path = Path(file_name)
+        if path.suffix.lower() == ".jsonl":
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    payload = json.loads(line)
+                    rows.append(payload if isinstance(payload, dict) else {"value": payload})
+            continue
+
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(payload, list):
+            for item in payload:
+                rows.append(item if isinstance(item, dict) else {"value": item})
+        elif isinstance(payload, dict):
+            candidate = payload.get(split)
+            if isinstance(candidate, list):
+                for item in candidate:
+                    rows.append(item if isinstance(item, dict) else {"value": item})
+            else:
+                rows.append(payload)
+    return rows
+
+
+def load_local_dataset(dataset_dir: Path, dataset_config: str | None, split: str) -> Any:
+    if dataset_config is None:
+        json_rows = load_local_json_dataset(dataset_dir, str(split))
+        if json_rows is not None:
+            return json_rows
+
+    try:
+        from datasets import load_dataset
+    except Exception as exc:  # pragma: no cover
+        raise SystemExit(
+            "Missing Python dependency: datasets. Install it first, for example: pip install datasets"
+        ) from exc
+
+    try:
+        return load_dataset(
+            str(dataset_dir),
+            name=None if dataset_config is None else str(dataset_config),
+            split=str(split),
+        )
+    except Exception as first_exc:
+        data_files = local_data_files(dataset_dir, str(split))
+        if data_files is None:
+            raise RuntimeError(
+                f"Could not load local dataset from {dataset_dir}; "
+                "no parquet/json/jsonl/csv files were found."
+            ) from first_exc
+        builder, files = data_files
+        try:
+            return load_dataset(builder, data_files={str(split): files}, split=str(split))
+        except Exception as second_exc:
+            raise RuntimeError(
+                f"Could not load local dataset from {dataset_dir} with datasets.load_dataset()."
+            ) from second_exc
+
+
+def discover_scbench_configs(dataset_dir: Path) -> list[str]:
+    """Return SCBench HF config names from a local dataset checkout."""
+    try:
+        from datasets import load_dataset_builder
+    except Exception:
+        return list(DEFAULT_SCBENCH_CONFIGS)
+
+    try:
+        builder = load_dataset_builder(str(dataset_dir))
+        if builder.builder_configs:
+            return list(builder.builder_configs.keys())
+    except Exception:
+        pass
+
+    configs = [
+        child.name
+        for child in sorted(dataset_dir.iterdir())
+        if child.is_dir() and child.name.startswith("scbench_")
+    ]
+    if configs:
+        return configs
+    return list(DEFAULT_SCBENCH_CONFIGS)
+
+
+def _load_scbench_config_dataset(
+    dataset_dir: Path,
+    config_name: str,
+    split: str,
+) -> Any:
+    from datasets import load_dataset
+
+    errors: list[str] = []
+    for candidate in (split, DEFAULT_SCBENCH_SPLIT, "train", "validation"):
+        if not candidate:
+            continue
+        try:
+            return load_dataset(str(dataset_dir), config_name, split=candidate)
+        except Exception as exc:
+            errors.append(f"{config_name}@{candidate}: {exc}")
+    joined = "; ".join(errors[:3])
+    if len(errors) > 3:
+        joined += f" (+{len(errors) - 3} more)"
+    raise RuntimeError(
+        f"Could not load SCBench config {config_name} from {dataset_dir}. {joined}"
+    )
+
+
+def iter_scbench_rows(
+    dataset_dir: Path,
+    *,
+    dataset_config: str | None,
+    dataset_split: str,
+    task_filter: set[str],
+) -> Any:
+    """Yield SCBench rows config-by-config; never merge incompatible parquet schemas."""
+    if dataset_config:
+        config_names = [dataset_config]
+    elif task_filter:
+        config_names = sorted(task_filter)
+    else:
+        config_names = discover_scbench_configs(dataset_dir)
+
+    loaded_configs = 0
+    row_count = 0
+    for config_name in config_names:
+        if task_filter and config_name not in task_filter:
+            continue
+        dataset = _load_scbench_config_dataset(dataset_dir, config_name, dataset_split)
+        loaded_configs += 1
+        for row in dataset:
+            row_dict = dict(row) if isinstance(row, dict) else dict(row)
+            row_dict.setdefault("task", config_name)
+            row_count += 1
+            yield row_dict
+    if loaded_configs == 0 or row_count == 0:
+        raise RuntimeError(
+            "No SCBench rows were loaded. Check --dataset-config/--scbench-task-filter "
+            f"and that {dataset_dir} contains HF configs such as scbench_qa_eng."
+        )
+
+
+def row_text_value(row: Any, keys: Sequence[str]) -> str:
+    if not isinstance(row, dict):
+        try:
+            row = dict(row)
+        except Exception:
+            return str(row)
+
+    chunks: list[str] = []
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            chunks.append(value.strip())
+        elif isinstance(value, list):
+            text_items = [str(item).strip() for item in value if str(item).strip()]
+            if text_items:
+                chunks.append("\n".join(text_items))
+    if chunks:
+        return "\n\n".join(chunks)
+
+    fallback: list[str] = []
+    for key, value in row.items():
+        if isinstance(value, str) and value.strip():
+            fallback.append(f"{key}: {value.strip()}")
+    if fallback:
+        return "\n\n".join(fallback)
+    return json.dumps(row, ensure_ascii=False)
+
+
+def truncate_prompt(tokenizer: Any, text: str, max_tokens: int | None) -> tuple[str, int]:
+    encoded = tokenizer.encode(text, add_special_tokens=False)
+    if max_tokens is not None and len(encoded) > max_tokens:
+        encoded = encoded[:max_tokens]
+        text = tokenizer.decode(encoded, skip_special_tokens=True)
+    return text, len(encoded)
+
+
+def messages_to_text(messages: Sequence[dict[str, str]]) -> str:
+    return "\n".join(
+        f"{message.get('role', 'user')}: {message.get('content', '')}" for message in messages
+    )
+
+
+def chat_token_ids(tokenizer: Any, messages: Sequence[dict[str, str]], limit: int | None = None) -> list[int]:
+    # Transformers 5 defaults to BatchEncoding, whose len() counts fields, not tokens.
+    bounded = {} if limit is None else {"truncation": True, "max_length": limit}
+    return tokenizer.apply_chat_template(list(messages), tokenize=True, return_dict=False,
+                                         add_generation_prompt=True, enable_thinking=False, **bounded)
+
+
+def count_messages_tokens(tokenizer: Any, messages: Sequence[dict[str, str]]) -> int:
+    return len(chat_token_ids(tokenizer, messages))
+
+
+def synthetic_text_for_tokens(tokenizer: Any, target_tokens: int, seed_text: str) -> str:
+    if target_tokens <= 0:
+        return ""
+    unit = (
+        f"{seed_text} This synthetic benchmark passage is deterministic, "
+        "content-rich enough for tokenization, and intentionally repetitive. "
+    )
+    unit_ids = tokenizer.encode(unit, add_special_tokens=False)
+    if not unit_ids:
+        unit = "benchmark token "
+        unit_ids = tokenizer.encode(unit, add_special_tokens=False)
+    if not unit_ids:
+        raise RuntimeError("Tokenizer produced no tokens for synthetic benchmark text")
+    repeats = target_tokens // len(unit_ids) + 2
+    # Repeating isolated token IDs changes token boundaries after decode and
+    # re-encode. Tokenize the repeated text first, then take a checked prefix.
+    text = unit * repeats
+    actual = len(tokenizer.encode(text, add_special_tokens=False))
+    while actual < target_tokens:
+        repeats = max(repeats + 1, (repeats * target_tokens + max(actual, 1) - 1) // max(actual, 1) + 1)
+        text = unit * repeats
+        actual = len(tokenizer.encode(text, add_special_tokens=False))
+    fitted, _, _ = fit_text_prefix(
+        tokenizer, text, target_tokens,
+        lambda candidate: len(tokenizer.encode(candidate, add_special_tokens=False)) <= target_tokens)
+    return fitted
+
+
+def fit_messages_to_max_input(
+    tokenizer: Any, messages: Sequence[dict[str, str]], max_input_tokens: int
+) -> tuple[list[dict[str, str]], int]:
+    fitted = [dict(message) for message in messages]
+    while count_messages_tokens(tokenizer, fitted) > max_input_tokens:
+        first = 1 if fitted and fitted[0].get("role") == "system" else 0
+        if len(fitted) - first >= 3 and fitted[first]["role"] == "user" and fitted[first + 1]["role"] == "assistant":
+            del fitted[first:first + 2]
+            continue
+        encoded = [tokenizer.encode(message.get("content", ""), add_special_tokens=False) for message in fitted]
+        index = max(range(len(encoded)), key=lambda i: len(encoded[i]))
+        tokens = encoded[index]
+        if not tokens:
+            raise ValueError("Input budget is smaller than the model's empty chat template")
+        lo, hi, best = 0, len(tokens) - 1, ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = tokenizer.decode(tokens[:mid], skip_special_tokens=True)
+            fitted[index]["content"] = candidate
+            if count_messages_tokens(tokenizer, fitted) <= max_input_tokens:
+                best, lo = candidate, mid + 1
+            else:
+                hi = mid - 1
+        fitted[index]["content"] = best
+    return fitted, count_messages_tokens(tokenizer, fitted)
+
+
+def make_single_user_prompt_record(
+    *,
+    prompt_id: str,
+    dataset_row_index: int,
+    dataset_config: str,
+    dataset_split: str,
+    prompt: str,
+    input_tokens: int,
+) -> PromptRecord:
+    return PromptRecord(
+        prompt_id=prompt_id,
+        dataset_row_index=dataset_row_index,
+        dataset_config=dataset_config,
+        dataset_split=dataset_split,
+        prompt=prompt,
+        messages=[{"role": "user", "content": prompt}],
+        input_tokens=input_tokens,
+    )
+
+
+
+def normalize_role(role: str) -> str:
+    role_l = str(role or "").strip().lower()
+    if role_l in {"human", "user", "prompter", "问", "客户"}:
+        return "user"
+    if role_l in {"gpt", "assistant", "bot", "model", "chatgpt", "答"}:
+        return "assistant"
+    if role_l in {"system", "instruction"}:
+        return "system"
+    return "user" if not role_l else role_l
+
+
+def normalize_message(value: Any) -> dict[str, str] | None:
+    if isinstance(value, str):
+        text = value.strip()
+        return {"role": "user", "content": text} if text else None
+    if not isinstance(value, Mapping):
+        return None
+    role = normalize_role(
+        str(
+            value.get("role")
+            or value.get("from")
+            or value.get("speaker")
+            or value.get("author")
+            or "user"
+        )
+    )
+    content = value.get("content")
+    if content is None:
+        content = value.get("value")
+    if content is None:
+        content = value.get("text")
+    if content is None:
+        content = value.get("message")
+    text = str(content or "").strip()
+    if not text:
+        return None
+    return {"role": role, "content": text}
+
+
+def normalize_messages(values: Any) -> tuple[dict[str, str], ...]:
+    if not isinstance(values, list):
+        return ()
+    out: list[dict[str, str]] = []
+    for item in values:
+        msg = normalize_message(item)
+        if msg is not None:
+            out.append(msg)
+    return tuple(out)
+
+
+def row_first_text(row: Mapping[str, Any], keys: Sequence[str]) -> str:
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, list):
+            pieces = [str(item).strip() for item in value if str(item).strip()]
+            if pieces:
+                return "\n".join(pieces)
+    return ""
+
+
+def extract_scbench_queries(row: Mapping[str, Any]) -> tuple[str, ...]:
+    """Use actual questions/options, never task labels or reference answers."""
+    turns = row.get("multi_turns")
+    if not isinstance(turns, list):
+        turns = row.get("queries") or row.get("questions") or []
+    if not turns:
+        turns = [row]
+    queries: list[str] = []
+    for turn in turns:
+        if isinstance(turn, str):
+            question = turn.strip()
+        elif isinstance(turn, Mapping):
+            question = row_first_text(turn, ("input", "question", "query", "prompt"))
+            # A top-level input can be the context in some SCBench tasks.
+            if turn is row:
+                question = row_first_text(turn, ("question", "query", "prompt"))
+            options = turn.get("options") or turn.get("choices")
+            if question and isinstance(options, list):
+                question += "\nChoices:\n" + "\n".join(
+                    f"{chr(65 + i)}. {option}" for i, option in enumerate(options))
+            elif question and isinstance(options, Mapping):
+                question += "\nChoices:\n" + "\n".join(
+                    f"{label}. {option}" for label, option in options.items())
+        else:
+            continue
+        if question and question not in queries:
+            queries.append(question)
+    return tuple(queries)
+
+
+def scbench_context_text(config_name: str, row_dict: Mapping[str, Any]) -> str:
+    """Extract shared context for SCBench rows, including task-specific shapes."""
+    if config_name == "scbench_vt":
+        value = row_dict.get("input")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    context = row_dict.get("context")
+    if config_name == "scbench_mf":
+        if isinstance(context, list):
+            numbers = " ".join(str(item) for item in context)
+        elif isinstance(context, str) and context.strip():
+            numbers = context.strip()
+        else:
+            numbers = ""
+        prefix = ""
+        multi_turns = row_dict.get("multi_turns")
+        if isinstance(multi_turns, list) and multi_turns:
+            first_turn = multi_turns[0]
+            if isinstance(first_turn, Mapping):
+                turn_input = first_turn.get("input")
+                if isinstance(turn_input, str) and turn_input.strip():
+                    prefix = turn_input.strip()
+        parts = [part for part in (prefix, numbers) if part]
+        return "\n\n".join(parts)
+    if isinstance(context, str) and context.strip():
+        return context.strip()
+    if isinstance(context, list):
+        pieces = [str(item).strip() for item in context if str(item).strip()]
+        if pieces:
+            return "\n".join(pieces)
+    return ""
+
+
+def longbench_choice_value(row_dict: Mapping[str, Any], letter: str) -> str:
+    for key in (f"choice_{letter}", f"choice_{letter.upper()}", letter, letter.upper()):
+        value = row_dict.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    choices = row_dict.get("choices") or row_dict.get("options")
+    if isinstance(choices, Mapping):
+        value = choices.get(letter) or choices.get(letter.upper())
+        return str(value or "").strip()
+    if isinstance(choices, list):
+        idx = "abcd".index(letter.lower())
+        if idx < len(choices):
+            return str(choices[idx] or "").strip()
+    return ""
+
+
+def resolve_dataset_repo_for_source(args: argparse.Namespace) -> str:
+    if getattr(args, "dataset_repo_explicit", False):
+        return args.dataset_repo
+    if args.data_source == "scbench":
+        return DEFAULT_SCBENCH_REPO
+    if args.data_source == "longbench":
+        return DEFAULT_DATASET_REPO
+    return args.dataset_repo
+
+
+def resolve_optional_dataset_path(
+    args: argparse.Namespace,
+    *,
+    default_relative_path: Path | None = None,
+) -> Path | None:
+    raw = getattr(args, "dataset_path", None)
+    if raw:
+        return resolve_workspace_path(raw)
+    if default_relative_path:
+        candidate = args.dataset_root / default_relative_path
+        if candidate.exists():
+            return candidate.resolve()
+    return None
+
+
+def ordered_dataset_rows(args: argparse.Namespace, dataset: Any, label: str) -> Any:
+    indices = list(range(args.row_offset, len(dataset)))
+    if not args.disable_dataset_shuffle:
+        random.Random(f"{args.seed}:{label}").shuffle(indices)
+    for index in indices:
+        row = dataset[index]
+        if isinstance(row, Mapping):
+            yield index, dict(row)
+
+
+def select_document_sources(
+    args: argparse.Namespace, tokenizer: Any, candidates: Any, count: int, label: str
+) -> list[SourceText]:
+    selected = []
+    scanned = 0
+    synthetic = args.data_source == "synthetic"
+    shortest_per_task = args.data_source == "scbench"
+    target = args.longbench_target_tokens if args.data_source == "longbench" else None
+
+    def order(source: SourceText) -> tuple:
+        size = source.original_text_tokens
+        return (abs(size - target), size, source.source_id) if target is not None else (size, source.source_id)
+
+    for source in candidates:
+        scanned += 1
+        if scanned % 50 == 0:
+            print(f"[selection] {label}: scanned={scanned}, candidates={len(selected)}", flush=True)
+        if not synthetic:
+            # A bounded body encoding eliminates candidates that cannot beat
+            # the current ranking; retained candidates have exact lengths.
+            bound = None if shortest_per_task else args.max_input_tokens
+            if len(selected) == count:
+                worst = selected[-1].original_text_tokens
+                bound = worst if shortest_per_task else min(bound, target + abs(worst - target) if target is not None else worst)
+            encoding_options = {} if bound is None else {"truncation": True, "max_length": bound + 1}
+            ids = tokenizer.encode(source.text, add_special_tokens=False, **encoding_options)
+            if not ids or (bound is not None and len(ids) > bound):
+                continue
+            source = replace(source, original_text_tokens=len(ids), retained_text_tokens=len(ids))
+            if len(selected) == count and order(source) >= order(selected[-1]):
+                continue
+        prepared = source if shortest_per_task else prepare_ldqa_source(args, tokenizer, source)
+        if prepared is None:
+            continue
+        selected.append(prepared)
+        if synthetic and len(selected) == count:
+            break
+        selected.sort(key=order)
+        del selected[count:]
+    if len(selected) != count:
+        raise RuntimeError(f"{label}: only {len(selected)}/{count} valid sources satisfy the selection policy")
+    if shortest_per_task:
+        for index, source in enumerate(selected):
+            prepared = prepare_ldqa_source(args, tokenizer, source)
+            if prepared is None:
+                raise RuntimeError(
+                    f"{label}: shortest selected source {source.source_id} "
+                    f"has {source.original_text_tokens} body tokens and cannot satisfy "
+                    f"the full-request input ceiling {args.max_input_tokens}; "
+                    "check the SCBench overflow-body budget and preserved questions")
+            selected[index] = prepared
+    print(f"[selection] {label}: scanned={scanned}, ids={[s.source_id for s in selected]}, "
+          f"body_tokens={[s.retained_text_tokens for s in selected]}", flush=True)
+    return selected
+
+
+def load_scbench_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
+    dataset_dir = resolve_dataset_dir(args.dataset_root, resolve_dataset_repo_for_source(args))
+    configs = ([args.dataset_config] if args.dataset_config else
+               list(dict.fromkeys(args.scbench_task_filter or DEFAULT_SCBENCH_TASKS)))
+    cap = args.scbench_samples_per_config
+    if cap and args.sample_limit > cap * len(configs):
+        raise ValueError("sample-limit exceeds SCBench task count x samples-per-config")
+    # Even allocation across explicitly selected tasks, without borrowing a
+    # missing task's quota from a different task.
+    quotas = {name: args.sample_limit // len(configs) + (i < args.sample_limit % len(configs))
+              for i, name in enumerate(configs)}
+    texts = []
+    for config, quota in quotas.items():
+        if not quota:
+            continue
+        dataset = _load_scbench_config_dataset(dataset_dir, config, args.dataset_split)
+
+        def candidates():
+            for index, row in ordered_dataset_rows(args, dataset, config):
+                context = scbench_context_text(config, row)
+                queries = extract_scbench_queries(row)
+                if not context or not queries:
+                    continue
+                yield SourceText(
+                    source_id=f"{config}_{row.get('id', row.get('_id', index))}",
+                    row_index=index, text=context, task_config=config,
+                    domain=str(row.get("category") or config),
+                    sub_domain=str(row.get("sub_domain") or ""),
+                    queries=queries, question=queries[0])
+
+        if args.scbench_source_ids:
+            if len(configs) != 1 or quota != len(args.scbench_source_ids):
+                raise ValueError("Fixed SCBench IDs require one task and sample-limit equal to the ID count")
+            requested = [f"{config}_{identity}" for identity in args.scbench_source_ids]
+            found = {}
+            for source in candidates():
+                if source.source_id not in requested:
+                    continue
+                if source.source_id in found:
+                    raise ValueError(f"Duplicate SCBench source ID: {source.source_id}")
+                prepared = prepare_ldqa_source(args, tokenizer, source)
+                if prepared is None:
+                    raise ValueError(f"Fixed source cannot satisfy the preparation budget: {source.source_id}")
+                found[source.source_id] = prepared
+            if set(found) != set(requested):
+                raise ValueError(f"Missing SCBench IDs: {sorted(set(requested) - set(found))}")
+            texts.extend(found[name] for name in requested)
+        else:
+            texts.extend(select_document_sources(args, tokenizer, candidates(), quota, config))
+    return texts
+
+
+def sharegpt_complete_pairs(conversation: Sequence[dict[str, str]]) -> tuple[list[dict[str, str]], list[list[dict[str, str]]]]:
+    messages = [dict(message) for message in conversation]
+    system = messages[:1] if messages and messages[0]["role"] == "system" else []
+    turns = messages[len(system):]
+    if len(turns) % 2:
+        raise ValueError("ShareGPT conversation has an incomplete user/assistant pair")
+    pairs = [turns[i:i + 2] for i in range(0, len(turns), 2)]
+    if any([m["role"] for m in pair] != ["user", "assistant"] for pair in pairs):
+        raise ValueError("ShareGPT conversation is not an alternating user/assistant trace")
+    return system, pairs
+
+
+def load_sharegpt_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
+    path = resolve_optional_dataset_path(args, default_relative_path=DEFAULT_SHAREGPT_RELATIVE_PATH)
+    if path is None or not path.is_file():
+        raise FileNotFoundError(f"Missing ShareGPT JSON: {path}")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(payload, Mapping):
+        payload = next((payload[key] for key in ("data", "train", "conversations")
+                        if isinstance(payload.get(key), list)), None)
+    if not isinstance(payload, list):
+        raise ValueError(f"Unsupported ShareGPT JSON shape: {path}")
+    needed = max(args.sharegpt_min_turns, args.mrc_min_history_turns + args.mrc_rounds)
+    count = args.mrc_session_count or args.sample_limit
+    ranked, pending = [], []
+
+    def consume() -> None:
+        if not pending:
+            return
+        # Batch CPU tokenization uses the tokenizer's native parallel encoder.
+        # Rank the final measured input, not an unused final reference answer.
+        encoded = tokenizer.apply_chat_template(
+            [requests[-1] for _, requests in pending], tokenize=True, return_dict=False,
+            add_generation_prompt=True, enable_thinking=False, truncation=True,
+            max_length=args.max_input_tokens + 1, tokenizer_kwargs={"return_attention_mask": False})
+        for (source, requests), ids in zip(pending, encoded):
+            score = len(ids)
+            if not args.min_input_tokens <= score <= args.max_input_tokens:
+                continue
+            if len(ranked) == count and (-score, source.source_id) >= (-ranked[-1][0], ranked[-1][1].source_id):
+                continue
+            if any(existing.source_id == source.source_id for _, existing in ranked):
+                continue
+            sizes = [len(chat_token_ids(tokenizer, messages, args.max_input_tokens + 1)) for messages in requests[:-1]]
+            if any(size < args.min_input_tokens or size > args.max_input_tokens for size in sizes):
+                continue
+            ranked.append((score, source))
+            ranked.sort(key=lambda item: (-item[0], item[1].source_id))
+            del ranked[count:]
+        pending.clear()
+
+    for scanned, (index, row) in enumerate(ordered_dataset_rows(args, payload, "sharegpt"), 1):
+        if scanned % 5000 == 0:
+            print(f"[selection] ShareGPT: scanned={scanned}, candidates={len(ranked)}", flush=True)
+        conversation = normalize_messages(row.get("conversations") or row.get("conversation") or row.get("messages"))
+        try:
+            _, pairs = sharegpt_complete_pairs(conversation)
+            if len(pairs) < needed:
+                continue
+            requests = sharegpt_tail_requests(args, conversation)
+        except ValueError:
+            continue
+        source = SourceText(
+            source_id=str(row.get("id") or row.get("conversation_id") or f"sharegpt{index:06d}"),
+            row_index=index, text="", domain="sharegpt", conversation=conversation)
+        pending.append((source, requests))
+        if len(pending) == 32:
+            consume()
+    consume()
+    if len(ranked) != count:
+        raise RuntimeError("Not enough complete ShareGPT conversations fit the input ceiling and requested turns")
+    print(f"[selection] ShareGPT longest final inputs: {[(s.source_id, n) for n, s in ranked]}", flush=True)
+    return [source for _, source in ranked]
+
+
+def load_longbench_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
+    directory = resolve_dataset_dir(args.dataset_root, resolve_dataset_repo_for_source(args))
+    dataset = load_local_dataset(directory, args.dataset_config, args.dataset_split)
+
+    def candidates():
+        for index, row in ordered_dataset_rows(args, dataset, "longbench"):
+            context, question = str(row.get("context") or "").strip(), str(row.get("question") or "").strip()
+            if not context or not question:
+                continue
+            yield SourceText(
+                source_id=str(row.get("_id") or f"row{index:06d}"), row_index=index, text=context,
+                domain=str(row.get("domain") or ""), sub_domain=str(row.get("sub_domain") or ""),
+                difficulty=str(row.get("difficulty") or ""), length_label=str(row.get("length") or ""),
+                question=question, choice_a=longbench_choice_value(row, "a"),
+                choice_b=longbench_choice_value(row, "b"), choice_c=longbench_choice_value(row, "c"),
+                choice_d=longbench_choice_value(row, "d"), answer=str(row.get("answer") or ""))
+
+    return select_document_sources(args, tokenizer, candidates(), args.sample_limit, "LongBench-v2")
+
+
+def make_synthetic_source_texts(
+    args: argparse.Namespace, tokenizer: Any, *, target_tokens: int
+) -> list[SourceText]:
+    texts: list[SourceText] = []
+    count = int((args.mrc_session_count or args.sample_limit)
+                if args.workload == "multi-round-chat" else args.sample_limit)
+    for idx in range(count):
+        texts.append(
+            SourceText(
+                source_id=f"synthetic{idx:06d}",
+                row_index=idx,
+                text=synthetic_text_for_tokens(
+                    tokenizer,
+                    target_tokens,
+                    f"Synthetic source {idx}.",
+                ),
+            )
+        )
+    return texts
+
+
+def load_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
+    if args.source_manifest:
+        return load_selected_sources(args, tokenizer)
+    if args.data_source == "longbench":
+        return load_longbench_source_texts(args, tokenizer)
+    if args.data_source == "scbench":
+        return load_scbench_source_texts(args, tokenizer)
+    if args.data_source == "sharegpt":
+        return load_sharegpt_source_texts(args, tokenizer)
+    if args.data_source == "synthetic":
+        target_tokens = (
+            (args.ldqa_document_length or DEFAULT_LDQA_DOCUMENT_LENGTH)
+            if args.workload == "long-doc-qa"
+            else args.mrc_chat_history_length or args.max_input_tokens
+        )
+        sources = make_synthetic_source_texts(args, tokenizer, target_tokens=target_tokens)
+        if args.workload == "long-doc-qa":
+            return select_document_sources(args, tokenizer, sources, args.sample_limit, "synthetic QA")
+        return sources
+    raise ValueError(f"Unsupported data source: {args.data_source}")
+
+
+def source_selection_spec(args: argparse.Namespace) -> dict[str, Any]:
+    spec = {"version": 2, "model": args.model_name, "source": args.data_source, "workload": args.workload,
+            "max_input_tokens": args.max_input_tokens, "min_input_tokens": args.min_input_tokens,
+            "sample_limit": args.sample_limit, "seed": args.seed,
+            "dataset_split": args.dataset_split, "dataset_config": args.dataset_config,
+            "row_offset": args.row_offset, "shuffle": not args.disable_dataset_shuffle}
+    if args.workload == "long-doc-qa":
+        spec.update(queries_per_document=args.ldqa_query_per_document,
+                    max_queries_per_document=args.ldqa_max_queries_per_document,
+                    document_cap=args.ldqa_document_length, question_reserve=args.ldqa_question_token_reserve)
+    else:
+        spec.update(minimum_history_turns=args.mrc_min_history_turns, measured_rounds=args.mrc_rounds,
+                    minimum_turns=args.sharegpt_min_turns, session_count=args.mrc_session_count)
+    if args.data_source == "longbench":
+        spec.update(selection="nearest_original_body", target_body_tokens=args.longbench_target_tokens)
+    if args.data_source == "scbench":
+        spec.update(selection="fixed_original_ids" if args.scbench_source_ids else "shortest_original_per_task",
+                    tasks=list(args.scbench_task_filter), samples_per_task=args.scbench_samples_per_config,
+                    source_ids=args.scbench_source_ids,
+                    overflow_body_tokens=args.scbench_overflow_body_tokens)
+    if args.data_source == "sharegpt":
+        spec.update(selection="longest_complete_tail_requests")
+    return spec
+
+
+def load_selected_sources(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
+    path = resolve_workspace_path(args.source_manifest)
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if manifest.get("schema_version") != 3 or manifest.get("selection_spec") != source_selection_spec(args):
+        raise ValueError(f"Source manifest requires schema v3 and matching settings: {path}; prepare a new manifest")
+    if manifest.get("tokenizer_class") != type(tokenizer).__name__:
+        raise ValueError("Tokenizer class differs from the fixed source selection")
+    if "tokenizer_identity" in manifest or "selection_reused_from_model" in manifest:
+        raise ValueError("Legacy source fingerprint fields are unsupported; prepare a schema v3 manifest")
+    sources = [SourceText(**row) for row in manifest["sources"]]
+    expected = (args.mrc_session_count or args.sample_limit) if args.workload == "multi-round-chat" else args.sample_limit
+    if len(sources) != expected or len({source.source_id for source in sources}) != expected:
+        raise ValueError("Fixed selection has missing or duplicate source IDs")
+    if args.data_source == "scbench" and args.scbench_source_ids:
+        tasks = [args.dataset_config] if args.dataset_config else args.scbench_task_filter
+        if len(tasks) != 1 or [s.source_id for s in sources] != [f"{tasks[0]}_{i}" for i in args.scbench_source_ids]:
+            raise ValueError("Fixed SCBench manifest does not contain the requested IDs in order")
+    for index, source in enumerate(sources):
+        if args.workload == "long-doc-qa":
+            actual = len(tokenizer.encode(source.text, add_special_tokens=False))
+            if (source.retained_text_tokens != actual or type(source.original_text_tokens) is not int
+                    or source.original_text_tokens < actual or ldqa_query_count(args, source) == 0):
+                raise ValueError("Tokenizer differs from the fixed document selection")
+            if source.original_text_tokens != actual and not (
+                    args.data_source == "scbench" and 0 < actual <= args.scbench_overflow_body_tokens):
+                raise ValueError("Cropped document is inconsistent with the source selection policy")
+            document_record(args, tokenizer, source, None)
+            for query in range(ldqa_query_count(args, source)):
+                document_record(args, tokenizer, source, query)
+        else:
+            prepare_mrc_session(args, tokenizer, source, index)
+    print(f"[selection] fixed sources loaded: {path}")
+    return sources
+
+
+def longbench_question_block(source: SourceText, *, query_idx: int | None = None) -> str:
+    question = source.question.strip()
+    choices = [
+        ("A", source.choice_a.strip()),
+        ("B", source.choice_b.strip()),
+        ("C", source.choice_c.strip()),
+        ("D", source.choice_d.strip()),
+    ]
+    choice_lines = [f"{label}. {text}" for label, text in choices if text]
+    if not question and not choice_lines:
+        suffix = "" if query_idx is None else f" {query_idx}"
+        return f"Question{suffix}: Answer a concise question about the supplied context."
+
+    if query_idx and query_idx > 0:
+        prefix = (
+            f"Follow-up {query_idx}: Re-evaluate the same LongBench-v2 "
+            "multiple-choice question using the document."
+        )
+    else:
+        prefix = "Question:"
+    block = [prefix]
+    if question:
+        block.append(question)
+    if choice_lines:
+        block.append("Choices:")
+        block.extend(choice_lines)
+    block.append("Answer with the best option letter and a brief explanation.")
+    return "\n".join(block)
+
+
+def synthetic_question_block(query_idx: int) -> str:
+    return (
+        f"Question {query_idx}: Please answer a concise question about this "
+        "document. Summarize the most important facts and cite the document ID."
+    )
+
+
+def source_question_block(args: argparse.Namespace, source: SourceText, query_idx: int) -> str:
+    if source.queries and query_idx < len(source.queries):
+        body = source.queries[query_idx]
+        return f"Question {query_idx}:\n{body}\n\nAnswer concisely using only the supplied shared context."
+    if args.data_source == "longbench":
+        return longbench_question_block(source, query_idx=query_idx)
+    if args.data_source == "scbench" and source.question:
+        return f"Question {query_idx}:\n{source.question}\n\nAnswer concisely using only the supplied shared context."
+    return synthetic_question_block(query_idx)
+
+
+def compose_ldqa_document_prefix(*, source: SourceText, document: str) -> str:
+    return (
+        f"Document ID: {source.source_id}\n\n"
+        f"Document:\n{document}\n\n"
+    )
+
+
+def compose_ldqa_prompt(
+    *, source: SourceText, document: str, question: str
+) -> str:
+    return compose_ldqa_document_prefix(source=source, document=document) + question
+
+
+def ldqa_document_token_budget(args: argparse.Namespace) -> int | None:
+    length = int(getattr(args, "ldqa_document_length", 0) or 0)
+    if length <= 0:
+        return None
+    reserve = int(
+        getattr(args, "ldqa_question_token_reserve", DEFAULT_LDQA_QUESTION_TOKEN_RESERVE)
+        or 0
+    )
+    return max(1, length - reserve)
+
+
+def ldqa_query_count(args: argparse.Namespace, source: SourceText) -> int:
+    floor = args.ldqa_query_per_document
+    available = len(source.queries)
+    cap = int(args.ldqa_max_queries_per_document or 0)
+    if args.data_source == "scbench":
+        if available < floor:
+            return 0
+        return min(available, cap) if cap else available
+    return floor
+
+
+def ldqa_dataset_config_label(args: argparse.Namespace, source: SourceText) -> str:
+    task = source.task_config.strip() if source.task_config else args.data_source
+    return f"long-doc-qa/{args.data_source}/{task}/{args.ldqa_shuffle_policy}"
+
+
+def fit_text_prefix(tokenizer: Any, text: str, limit: int, fits: Any) -> tuple[str, int, int]:
+    """Crop only the designated body; check the complete templated requests."""
+    tokens = tokenizer.encode(text, add_special_tokens=False)
+    upper = min(len(tokens), max(0, limit))
+
+    def prefix(size: int) -> str:
+        return text if size == len(tokens) else tokenizer.decode(tokens[:size], skip_special_tokens=False)
+
+    candidate = prefix(upper)
+    if fits(candidate):
+        return candidate, len(tokens), len(tokenizer.encode(candidate, add_special_tokens=False))
+    if not fits(""):
+        raise ValueError("Input cap cannot fit the preserved question/template or conversation turns")
+    lo, hi, best = 0, upper - 1, ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = prefix(mid)
+        if fits(candidate):
+            best, lo = candidate, mid + 1
+        else:
+            hi = mid - 1
+    # Tokenizer decode/re-encode is not assumed to preserve token counts exactly.
+    if not fits(best):
+        raise ValueError("Tokenized body exceeds its full-request budget")
+    return best, len(tokens), len(tokenizer.encode(best, add_special_tokens=False))
+
+
+def prepare_ldqa_source(args: argparse.Namespace, tokenizer: Any, source: SourceText) -> SourceText | None:
+    count = ldqa_query_count(args, source)
+    if count == 0 or (args.data_source == "longbench" and not source.question):
+        return None
+    questions = [source_question_block(args, source, i) for i in range(count)]
+
+    def lengths(document: str) -> list[int]:
+        fill = compose_ldqa_document_prefix(source=source, document=document)
+        return [count_messages_tokens(tokenizer, [{"role": "user", "content": text}])
+                for text in [fill, *(fill + question for question in questions)]]
+
+    if args.data_source != "synthetic":
+        # Rank original SCBench bodies first; only an over-budget selected
+        # record may be cropped. LongBench remains original-only.
+        actual_lengths = lengths(source.text)
+        if (max(actual_lengths) > args.max_input_tokens and args.data_source == "scbench"
+                and args.scbench_overflow_body_tokens > 0):
+            limit = min(args.scbench_overflow_body_tokens, args.max_input_tokens)
+            try:
+                document, original, retained = fit_text_prefix(
+                    tokenizer, source.text, limit,
+                    lambda body: len(tokenizer.encode(body, add_special_tokens=False)) <= limit
+                    and max(lengths(body)) <= args.max_input_tokens)
+            except ValueError:
+                return None
+            if retained == 0 or min(lengths(document)) < args.min_input_tokens:
+                return None
+            return replace(source, text=document, original_text_tokens=original, retained_text_tokens=retained)
+        if min(actual_lengths) < args.min_input_tokens or max(actual_lengths) > args.max_input_tokens:
+            return None
+        size = source.original_text_tokens
+        if size is None:
+            size = len(tokenizer.encode(source.text, add_special_tokens=False))
+        return replace(source, original_text_tokens=size, retained_text_tokens=size)
+    limit = min(args.max_input_tokens, ldqa_document_token_budget(args) or args.max_input_tokens)
+    try:
+        document, original, retained = fit_text_prefix(
+            tokenizer, source.text, limit,
+            lambda body: max(lengths(body)) <= args.max_input_tokens)
+    except ValueError:
+        return None
+    if min(lengths(document)) < args.min_input_tokens:
+        return None
+    return replace(source, text=document, original_text_tokens=original, retained_text_tokens=retained)
+
+
+def document_record(args: argparse.Namespace, tokenizer: Any, source: SourceText, query: int | None) -> PromptRecord:
+    if source.retained_text_tokens is None:
+        raise ValueError("Document must be prepared before constructing fill/reuse requests")
+    prompt = compose_ldqa_document_prefix(source=source, document=source.text)
+    if query is not None:
+        prompt += source_question_block(args, source, query)
+    messages = [{"role": "user", "content": prompt}]
+    tokens = count_messages_tokens(tokenizer, messages)
+    if not args.min_input_tokens <= tokens <= args.max_input_tokens:
+        raise ValueError(f"Prepared document request length outside target band: {tokens}")
+    return PromptRecord(
+        prompt_id=f"fill_{source.source_id}" if query is None else f"ldqa_{source.source_id}_q{query:02d}",
+        dataset_row_index=source.row_index,
+        dataset_config=ldqa_dataset_config_label(args, source),
+        dataset_split=args.dataset_split if args.data_source in {"longbench", "scbench"} else "synthetic",
+        prompt=prompt, messages=messages, input_tokens=tokens,
+        input_preparation="document_prefix_crop" if source.original_text_tokens != source.retained_text_tokens else "document_original",
+        source_text_tokens=source.original_text_tokens, retained_text_tokens=source.retained_text_tokens)
+
+
+def make_long_doc_qa_prompt_records(
+    args: argparse.Namespace, tokenizer: Any, source_texts: Sequence[SourceText]
+) -> list[PromptRecord]:
+    per_doc = [[document_record(args, tokenizer, source, q)
+                for q in range(ldqa_query_count(args, source))] for source in source_texts]
+    if not per_doc or not all(per_doc):
+        raise RuntimeError("No usable long-doc-qa questions were selected")
+    if args.ldqa_shuffle_policy == "tile":
+        return [records[q] for q in range(max(map(len, per_doc))) for records in per_doc if q < len(records)]
+    records = [record for group in per_doc for record in group]
+    if args.ldqa_shuffle_policy == "random":
+        random.Random(args.seed).shuffle(records)
+    return records
+
+
+def make_ldqa_fill_prompt_records(
+    args: argparse.Namespace, tokenizer: Any, source_texts: Sequence[SourceText]
+) -> list[PromptRecord]:
+    # The exact same prepared body is used by fill and every question.
+    return [document_record(args, tokenizer, source, None) for source in source_texts]
+
+
+def make_engine_warmup_prompt_records(
+    args: argparse.Namespace,
+    tokenizer: Any,
+) -> list[PromptRecord]:
+    """Build unrelated sub-chunk requests that warm only the serving engine."""
+    max_warmup_tokens = max(
+        1,
+        min(args.max_input_tokens, args.lmcache_chunk_size - 1, 128),
+    )
+    records: list[PromptRecord] = []
+    for request_idx in range(ENGINE_WARMUP_REQUEST_COUNT):
+        messages, input_tokens = fit_messages_to_max_input(
+            tokenizer,
+            [
+                {
+                    "role": "user",
+                    "content": (
+                        f"Engine warmup request {request_idx}. "
+                        "Reply with the single word OK."
+                    ),
+                }
+            ],
+            max_warmup_tokens,
+        )
+        if input_tokens >= args.lmcache_chunk_size:
+            raise RuntimeError(
+                "Engine warmup prompt reached one complete LMCache chunk; "
+                "it would contaminate the cold storage baseline"
+            )
+        records.append(
+            PromptRecord(
+                prompt_id=f"engine_warmup_{request_idx:02d}",
+                dataset_row_index=-1,
+                dataset_config="engine-warmup",
+                dataset_split="synthetic",
+                prompt=messages_to_text(messages),
+                messages=messages,
+                input_tokens=input_tokens,
+                input_preparation="engine_warmup",
+            )
+        )
+    return records
+
+
+def load_prompt_records(
+    args: argparse.Namespace,
+    model_dir: Path,
+    tokenizer: Any,
+    source_texts: Sequence[SourceText],
+) -> list[PromptRecord]:
+    del model_dir
+    if args.workload == "long-doc-qa":
+        return make_long_doc_qa_prompt_records(args, tokenizer, source_texts)
+    if args.workload == "multi-round-chat":
+        return []
+    raise ValueError(f"Unsupported workload: {args.workload}")
+
+
+def http_request_json(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    timeout_s: float = 30.0,
+) -> Any:
+    body = http_request_body(method, url, payload, timeout_s)
+    if not body:
+        return None
+    return json.loads(body)
+
+
+def http_request_body(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    timeout_s: float = 30.0,
+) -> str:
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        body = resp.read()
+    return body.decode("utf-8", errors="replace")
+
+
+def try_http_request_json(
+    method: str, url: str, payload: dict[str, Any] | None = None, timeout_s: float = 10.0
+) -> Any | None:
+    try:
+        return http_request_json(method, url, payload, timeout_s)
+    except Exception:
+        return None
+
+
+def lmcache_storage_idle(status: Any | None) -> bool | None:
+    """Return whether LMCache has no pending store or prefetch work."""
+    if not isinstance(status, dict):
+        return None
+    sm = status.get("storage_manager")
+    if not isinstance(sm, dict):
+        sm = status
+    if not isinstance(sm, dict):
+        return None
+    l1 = sm.get("l1_manager")
+    store = sm.get("store_controller")
+    prefetch = sm.get("prefetch_controller")
+    if not all(isinstance(item, dict) for item in (l1, store, prefetch)):
+        return None
+    assert (
+        isinstance(l1, dict)
+        and isinstance(store, dict)
+        and isinstance(prefetch, dict)
+    )
+    raw_values = (
+        l1.get("pending_unpublished_write_count"),
+        store.get("in_flight_task_count"),
+        store.get("pending_keys_count"),
+        prefetch.get("submission_queue_size"),
+        prefetch.get("pending_queue_size"),
+        prefetch.get("in_flight_request_count"),
+        prefetch.get("lookup_phase_count"),
+        prefetch.get("load_phase_count"),
+    )
+    if any(value is None for value in raw_values):
+        return None
+    pending_values = [int(value or 0) for value in raw_values]
+    return all(value == 0 for value in pending_values)
+
+
+def wait_for_lmcache_storage_idle(
+    args: argparse.Namespace,
+    *,
+    poll_s: float = 0.25,
+) -> StorageSettleResult:
+    """Poll LMCache /status until all asynchronous storage work drains."""
+    started = time.perf_counter()
+    deadline = started + args.request_timeout_s
+    poll_count = 0
+    while True:
+        status = try_http_request_json(
+            "GET",
+            f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/status",
+            timeout_s=10.0,
+        )
+        poll_count += 1
+        idle = lmcache_storage_idle(status)
+        if idle is True:
+            assert isinstance(status, dict)
+            return StorageSettleResult(
+                elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                poll_count=poll_count,
+                status=status,
+            )
+        if idle is None:
+            raise RuntimeError(
+                "LMCache /status does not expose enough controller state to "
+                "establish storage quiescence"
+            )
+        if time.perf_counter() >= deadline:
+            raise TimeoutError(
+                "Timed out waiting for LMCache storage to become quiescent "
+                f"after {args.request_timeout_s:.1f}s"
+            )
+        time.sleep(poll_s)
+
+
+def settle_lmcache_storage(args: argparse.Namespace) -> StorageSettleResult:
+    """Commit asynchronous LMCache work and return its terminal status."""
+    return wait_for_lmcache_storage_idle(args)
+
+
+def clear_lmcache_l1_after_engine_warmup(
+    args: argparse.Namespace,
+) -> StorageSettleResult:
+    """Clear warmup objects after storage is idle, then verify an empty L1."""
+    response = http_request_json(
+        "POST",
+        f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/cache/clear",
+        timeout_s=30.0,
+    )
+    if not isinstance(response, dict) or response.get("status") != "ok":
+        raise RuntimeError(f"LMCache /cache/clear failed: {response!r}")
+    result = settle_lmcache_storage(args)
+    metrics = extract_lmcache_status(result.status)
+    if metrics["lmcache_l1_object_count"] != 0:
+        raise RuntimeError(
+            "LMCache L1 is not empty after engine warmup cleanup: "
+            f"object_count={metrics['lmcache_l1_object_count']}"
+        )
+    if metrics["lmcache_pending_compressed_writes"] not in (None, 0):
+        raise RuntimeError(
+            "LMCache still has unpublished compressed writes after warmup cleanup"
+        )
+    return result
+
+
+def validate_cold_storage_baseline(status: dict[str, Any]) -> None:
+    """Reject engine warmup that exercised the measured storage pipeline."""
+    metrics = extract_lmcache_status(status)
+    zero_expected = (
+        "lmcache_l1_object_count",
+        "lmcache_pending_compressed_writes",
+        "lmcache_store_pending_keys_high_watermark",
+        "lmcache_store_inflight_tasks_high_watermark",
+        "lmcache_prefetch_pending_queue_high_watermark",
+        "lmcache_prefetch_inflight_requests_high_watermark",
+        "lmcache_l1_eviction_trigger_count",
+        "lmcache_l1_eviction_evicted_keys_total",
+        "lmcache_l1_eviction_failed_keys_total",
+        "lmcache_l1_store_oom_rejection_event_count",
+        "lmcache_l1_store_oom_rejected_keys_total",
+    )
+    nonzero = {
+        key: metrics[key]
+        for key in zero_expected
+        if metrics.get(key) not in (None, 0)
+    }
+    if nonzero:
+        raise RuntimeError(
+            "Engine warmup contaminated the cold LMCache baseline: "
+            f"{nonzero}"
+        )
+
+
+def _metric_has_value(value: Any) -> bool:
+    return value is not None and value != ""
+
+
+def _has_any_metric(metrics: dict[str, Any], keys: Sequence[str]) -> bool:
+    return any(_metric_has_value(metrics.get(key)) for key in keys)
+
+
+_OPTIONAL_METRIC_WARNINGS: set[str] = set()
+
+
+def warn_optional_metric_once(key: str, message: str) -> None:
+    if key in _OPTIONAL_METRIC_WARNINGS:
+        return
+    _OPTIONAL_METRIC_WARNINGS.add(key)
+    print(f"Warning: {message}", file=sys.stderr)
+
+
+def validate_lmcache_metrics_available(
+    *,
+    engine: Engine,
+    scenario: Scenario,
+    phase: str,
+    iteration: int,
+    status: Any | None,
+) -> None:
+    metrics = extract_lmcache_status(status)
+    location = f"engine={engine} scenario={scenario} phase={phase} iteration={iteration}"
+    if not isinstance(status, dict):
+        raise RuntimeError(
+            f"LMCache status is unavailable for {location}. "
+            "The benchmark needs LMCache /status metrics for L1/prefetch analysis."
+        )
+    if not _has_any_metric(
+        metrics,
+        (
+            "lmcache_l1_used_bytes",
+            "lmcache_l1_total_bytes",
+            "lmcache_l1_object_count",
+        ),
+    ):
+        raise RuntimeError(
+            f"LMCache L1 metrics are missing from /status for {location}. "
+            "Check that the modified LMCache server is installed and exposing l1_manager."
+        )
+    missing_control_metrics = [
+        key
+        for key in (
+            "lmcache_l1_eviction_trigger_count",
+            "lmcache_l1_eviction_evicted_keys_total",
+            "lmcache_l1_eviction_failed_keys_total",
+            "lmcache_l1_store_oom_rejection_event_count",
+            "lmcache_l1_store_oom_rejected_keys_total",
+            "lmcache_store_pending_keys_high_watermark",
+            "lmcache_store_inflight_tasks_high_watermark",
+            "lmcache_prefetch_pending_queue_high_watermark",
+            "lmcache_prefetch_inflight_requests_high_watermark",
+        )
+        if not _metric_has_value(metrics.get(key))
+    ]
+    if missing_control_metrics:
+        raise RuntimeError(
+            f"LMCache control metrics are missing for {location}: "
+            f"{', '.join(missing_control_metrics)}. Install the workspace "
+            "LMCache build before running the benchmark."
+        )
+    if not _has_any_metric(
+        metrics,
+        (
+            "lmcache_prefetch_submitted_count",
+            "lmcache_prefetch_requested_keys_total",
+            "lmcache_prefetch_l1_hit_keys_total",
+            "lmcache_prefetch_overall_hit_rate",
+        ),
+    ):
+        warn_optional_metric_once(
+            f"{engine}:prefetch",
+            "LMCache prefetch metrics are missing from /status; "
+            "prefetch hit-rate columns will be empty for this run. "
+            f"First observed at {location}.",
+        )
+
+    if scenario == "tlrc":
+        if not _has_any_metric(
+            metrics,
+            (
+                "lmcache_tlrc_store_attempt_count",
+                "lmcache_tlrc_store_success_count",
+                "lmcache_tlrc_store_raw_bytes_total",
+                "lmcache_tlrc_retrieve_compressed_attempt_count",
+            ),
+        ):
+            raise RuntimeError(
+                f"TLRC metrics are missing for {location}. "
+                "The compressed scenario cannot be analyzed without store/retrieve counters."
+            )
+
+
+def wait_for_url(
+    url: str,
+    *,
+    timeout_s: float,
+    process: ManagedProcess | None = None,
+    label: str,
+) -> None:
+    deadline = time.perf_counter() + timeout_s
+    last_error: str | None = None
+    while time.perf_counter() < deadline:
+        if process is not None and process.poll() is not None:
+            tail = process.log_tail()
+            tail_msg = "" if not tail else f"\n\nLast {process.name} log lines:\n{tail}"
+            raise RuntimeError(
+                f"{label} exited while waiting for {url}. "
+                f"See log: {process.log_path}{tail_msg}"
+            )
+        try:
+            with urllib.request.urlopen(url, timeout=5.0) as resp:
+                if 200 <= resp.status < 300:
+                    return
+        except Exception as exc:
+            last_error = str(exc)
+        time.sleep(2.0)
+    raise TimeoutError(f"Timed out waiting for {label} at {url}; last_error={last_error}")
+
+
+@dataclass
+class Completion:
+    text: str
+    ttft_ms: float | None
+    visible_ttft_ms: float | None
+    output_tokens: int | None
+    prompt_tokens: int | None
+    tpot_ms: float | None
+    finish_reason: str | None
+
+
+def chat_completion(
+    *, base_url: str, model_name: str, messages: Sequence[dict[str, str]],
+    max_tokens: int, temperature: float, timeout_s: float, stream: bool, seed: int,
+) -> Completion:
+    payload = {
+        "model": model_name, "messages": list(messages), "max_tokens": max_tokens,
+        "temperature": temperature, "stream": stream, "seed": seed,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    if not stream:
+        body = http_request_json("POST", base_url.rstrip("/") + "/v1/chat/completions",
+                                 payload, timeout_s=timeout_s)
+        choice = (body.get("choices") or [{}])[0]
+        usage = body.get("usage") or {}
+        return Completion(str((choice.get("message") or {}).get("content") or ""),
+                          None, None, usage.get("completion_tokens"), usage.get("prompt_tokens"),
+                          None, choice.get("finish_reason"))
+    payload["stream_options"] = {"include_usage": True}
+    request = urllib.request.Request(base_url.rstrip("/") + "/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"), method="POST", headers={"Content-Type": "application/json"})
+    parts = []
+    start = time.perf_counter()
+    first = visible_first = last = None
+    usage = {}
+    finish_reason = None
+    completed = False
+    with urllib.request.urlopen(request, timeout=timeout_s) as response:
+        for raw_line in response:
+            line = raw_line.decode("utf-8").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                completed = True
+                break
+            if not data:
+                continue
+            event = json.loads(data)
+            if event.get("error"):
+                raise RuntimeError(str(event["error"]))
+            if event.get("usage"):
+                usage = event["usage"]
+            choices = event.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0]
+            finish_reason = choice.get("finish_reason") or finish_reason
+            delta = choice.get("delta") or {}
+            content = delta.get("content")
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if content or reasoning:
+                now = time.perf_counter()
+                first = now if first is None else first
+                last = now
+            if content:
+                visible_first = now if visible_first is None else visible_first
+                parts.append(str(content))
+    if not completed:
+        raise RuntimeError("Incomplete SSE response: missing [DONE]")
+    tokens = usage.get("completion_tokens")
+    # Request-level mean only. SSE events can contain multiple tokens and are not ITL samples.
+    tpot = ((last - first) * 1000 / (tokens - 1)
+            if isinstance(tokens, int) and tokens > 1 and first is not None and last is not None else None)
+    return Completion("".join(parts), None if first is None else (first - start) * 1000,
+                      None if visible_first is None else (visible_first - start) * 1000,
+                      tokens, usage.get("prompt_tokens"), tpot, finish_reason)
+
+
+def request_input_metadata(prompt: PromptRecord) -> dict[str, Any]:
+    return {name: getattr(prompt, name) for name in (
+        "input_preparation", "source_text_tokens", "retained_text_tokens",
+        "previous_request_shared_tokens", "chunk_aligned_shared_tokens", "history_turns", "source_round_index")}
+
+
+def run_one_request(
+    *,
+    args: argparse.Namespace,
+    scenario: str,
+    engine: str,
+    phase: str,
+    iteration: int,
+    request_index: int,
+    prompt: PromptRecord,
+    base_url: str,
+    model_name: str,
+    max_tokens: int,
+    temperature: float,
+    timeout_s: float,
+    stream: bool,
+    tokenizer: Any,
+) -> tuple[RequestMetric, str]:
+    started_ns = time.time_ns()
+    t0 = time.perf_counter()
+    completion: Completion | None = None
+    try:
+        completion = chat_completion(base_url=base_url, model_name=model_name,
+            messages=prompt.messages, max_tokens=max_tokens, temperature=temperature,
+            timeout_s=timeout_s, stream=stream, seed=args.seed)
+        output_text, ttft_ms = completion.text, completion.ttft_ms
+        if type(completion.prompt_tokens) is not int or completion.prompt_tokens != prompt.input_tokens:
+            raise RuntimeError(
+                f"Client/server prompt token mismatch: client={prompt.input_tokens}, "
+                f"engine={completion.prompt_tokens}; check tokenizer and chat-template settings")
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        output_tokens = completion.output_tokens
+        return RequestMetric(
+            scenario=scenario,
+            engine=engine,
+            workload=args.workload,
+            data_source=args.data_source,
+            token_pair_label=args.token_pair_label,
+            max_input_tokens=args.max_input_tokens,
+            max_tokens=args.max_tokens,
+            max_model_len=args.max_model_len,
+            phase=phase,
+            iteration=iteration,
+            request_index=request_index,
+            prompt_id=prompt.prompt_id,
+            input_tokens=prompt.input_tokens,
+            output_tokens=output_tokens,
+            latency_ms=latency_ms,
+            ttft_ms=ttft_ms,
+            ok=1,
+            error="",
+            tpot_ms=completion.tpot_ms,
+            visible_ttft_ms=completion.visible_ttft_ms,
+            engine_prompt_tokens=completion.prompt_tokens,
+            completion_tokens_source="engine_usage" if output_tokens is not None else "unavailable",
+            finish_reason=completion.finish_reason,
+            input_trace_sha256=hashlib.sha256(json.dumps(prompt.messages, sort_keys=True).encode()).hexdigest(),
+            started_at_unix_ns=started_ns,
+            finished_at_unix_ns=time.time_ns(),
+            **request_input_metadata(prompt),
+        ), output_text
+    except Exception as exc:
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        return RequestMetric(
+            scenario=scenario,
+            engine=engine,
+            workload=args.workload,
+            data_source=args.data_source,
+            token_pair_label=args.token_pair_label,
+            max_input_tokens=args.max_input_tokens,
+            max_tokens=args.max_tokens,
+            max_model_len=args.max_model_len,
+            phase=phase,
+            iteration=iteration,
+            request_index=request_index,
+            prompt_id=prompt.prompt_id,
+            input_tokens=prompt.input_tokens,
+            output_tokens=None,
+            latency_ms=latency_ms,
+            ttft_ms=None,
+            ok=0,
+            error=repr(exc),
+            started_at_unix_ns=started_ns,
+            finished_at_unix_ns=time.time_ns(),
+            engine_prompt_tokens=None if completion is None else completion.prompt_tokens,
+            **request_input_metadata(prompt),
+        ), ""
+
+
+def percentile(values: Sequence[float], pct: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (len(ordered) - 1) * pct
+    lo = int(rank)
+    hi = min(lo + 1, len(ordered) - 1)
+    weight = rank - lo
+    return ordered[lo] * (1.0 - weight) + ordered[hi] * weight
+
+
+def read_lookup_counters(args: argparse.Namespace, *, fresh_server: bool = False) -> dict[str, float] | None:
+    if args.disable_lmcache_prometheus_observability:
+        return None
+    from prometheus_client.parser import text_string_to_metric_families
+    url = f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/metrics"
+    names = {"requested": "lmcache_mp_lookup_requested", "l1": "lmcache_mp_lookup_hit_l1",
+             "l2": "lmcache_mp_lookup_hit_l2", "dropped": "lmcache_mp_event_bus_dropped_events"}
+    previous = None
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            body = response.read().decode("utf-8")
+        result: dict[str, float] = {}
+        queue_depth = None
+        for family in text_string_to_metric_families(body):
+            for sample in family.samples:
+                if sample.name.startswith("lmcache_mp_event_bus_queue_depth"):
+                    queue_depth = sample.value
+                for key, prefix in names.items():
+                    if sample.name.startswith(prefix) and sample.name.endswith("_total"):
+                        result[key] = result.get(key, 0.0) + sample.value
+        if fresh_server and queue_depth == 0 and result.get("dropped") == 0:
+            # OTel publishes counters only after their first add. The caller has
+            # validated a newly started, empty server after sub-chunk warmup.
+            for key in ("requested", "l1", "l2"):
+                result.setdefault(key, 0.0)
+        if all(key in result for key in names) and queue_depth == 0 and result == previous:
+            return result
+        previous = result
+        time.sleep(0.05)
+    # Missing or still-draining counters are unavailable, never inferred to be zero.
+    return None
+
+
+def lookup_delta(current: Any, previous: Any) -> dict[str, float] | None:
+    now = (current or {}).get("benchmark_lookup_counters")
+    before = (previous or {}).get("benchmark_lookup_counters")
+    if not now or not before or now["dropped"] != before["dropped"]:
+        return None
+    delta = {key: now[key] - before[key] for key in ("requested", "l1", "l2")}
+    return delta if all(value >= 0 for value in delta.values()) else None
+
+
+def mean_optional(values: Iterable[float | None]) -> float | None:
+    filtered = [value for value in values if value is not None]
+    return None if not filtered else statistics.mean(filtered)
+
+
+def sum_optional_int(values: Iterable[int | None]) -> int | None:
+    items = list(values)
+    return None if not items or any(value is None for value in items) else int(sum(items))
+
+
+def bytes_in_dir(path: Path | None) -> int | None:
+    if path is None or not path.exists():
+        return None
+    total = 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def process_rss_bytes(pid: int | None) -> int | None:
+    if pid is None:
+        return None
+    proc_status = Path(f"/proc/{pid}/status")
+    if proc_status.exists():
+        try:
+            for line in proc_status.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+        except OSError:
+            return None
+    return None
+
+
+def extract_lmcache_status(status: Any | None) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "lmcache_l1_used_bytes": None,
+        "lmcache_l1_total_bytes": None,
+        "lmcache_l1_object_count": None,
+        "lmcache_l1_write_locked_count": None,
+        "lmcache_l1_read_locked_count": None,
+        "lmcache_l1_temporary_count": None,
+        "lmcache_pending_compressed_writes": None,
+        "lmcache_store_pending_keys": None,
+        "lmcache_store_inflight_tasks": None,
+        "lmcache_store_pending_keys_high_watermark": None,
+        "lmcache_store_inflight_tasks_high_watermark": None,
+        "lmcache_prefetch_pending_queue": None,
+        "lmcache_prefetch_inflight_requests": None,
+        "lmcache_prefetch_pending_queue_high_watermark": None,
+        "lmcache_prefetch_inflight_requests_high_watermark": None,
+        "lmcache_prefetch_lookup_phase": None,
+        "lmcache_prefetch_load_phase": None,
+        "lmcache_prefetch_completed_results": None,
+        "lmcache_l1_eviction_policy": "",
+        "lmcache_l1_eviction_trigger_watermark": None,
+        "lmcache_l1_eviction_ratio": None,
+        "lmcache_l1_eviction_trigger_count": None,
+        "lmcache_l1_eviction_evicted_keys_total": None,
+        "lmcache_l1_eviction_failed_keys_total": None,
+        "lmcache_l1_store_oom_rejection_event_count": None,
+        "lmcache_l1_store_oom_rejected_keys_total": None,
+        "lmcache_l2_eviction_policy": "",
+        "lmcache_l2_eviction_current_usage": None,
+        "lmcache_l2_eviction_total_bytes_used": None,
+        "lmcache_l2_eviction_total_capacity_bytes": None,
+    }
+    for key in PREFETCH_NUMERIC_METRIC_KEYS:
+        result[f"lmcache_prefetch_{key}"] = None
+    for key in L2_FS_NUMERIC_METRIC_KEYS:
+        result[f"lmcache_l2_fs_{key}"] = None
+    for key in TLRC_NUMERIC_METRIC_KEYS:
+        result[f"lmcache_tlrc_{key}"] = None
+    for key in TLRC_TEXT_METRIC_KEYS:
+        result[f"lmcache_tlrc_{key}"] = ""
+    if not isinstance(status, dict):
+        return result
+    sm = status.get("storage_manager") if "storage_manager" in status else status
+    if not isinstance(sm, dict):
+        return result
+
+    l1 = sm.get("l1_manager")
+    if isinstance(l1, dict):
+        result.update(
+            {
+                "lmcache_l1_used_bytes": _int_or_none(l1.get("memory_used_bytes")),
+                "lmcache_l1_total_bytes": _int_or_none(l1.get("memory_total_bytes")),
+                "lmcache_l1_object_count": _int_or_none(l1.get("total_object_count")),
+                "lmcache_l1_write_locked_count": _int_or_none(
+                    l1.get("write_locked_count")
+                ),
+                "lmcache_l1_read_locked_count": _int_or_none(
+                    l1.get("read_locked_count")
+                ),
+                "lmcache_l1_temporary_count": _int_or_none(l1.get("temporary_count")),
+                "lmcache_pending_compressed_writes": _int_or_none(
+                    l1.get("pending_unpublished_write_count")
+                ),
+            }
+        )
+
+    store = sm.get("store_controller")
+    if isinstance(store, dict):
+        result["lmcache_store_pending_keys"] = _int_or_none(
+            store.get("pending_keys_count")
+        )
+        result["lmcache_store_inflight_tasks"] = _int_or_none(
+            store.get("in_flight_task_count")
+        )
+        result["lmcache_store_pending_keys_high_watermark"] = _int_or_none(
+            store.get("pending_keys_high_watermark")
+        )
+        result["lmcache_store_inflight_tasks_high_watermark"] = _int_or_none(
+            store.get("in_flight_task_high_watermark")
+        )
+
+    prefetch = sm.get("prefetch_controller")
+    if isinstance(prefetch, dict):
+        result["lmcache_prefetch_pending_queue"] = _int_or_none(
+            prefetch.get("pending_queue_size")
+        )
+        result["lmcache_prefetch_inflight_requests"] = _int_or_none(
+            prefetch.get("in_flight_request_count")
+        )
+        result["lmcache_prefetch_pending_queue_high_watermark"] = _int_or_none(
+            prefetch.get("pending_queue_high_watermark")
+        )
+        result["lmcache_prefetch_inflight_requests_high_watermark"] = _int_or_none(
+            prefetch.get("in_flight_request_high_watermark")
+        )
+        result["lmcache_prefetch_lookup_phase"] = _int_or_none(
+            prefetch.get("lookup_phase_count")
+        )
+        result["lmcache_prefetch_load_phase"] = _int_or_none(
+            prefetch.get("load_phase_count")
+        )
+        result["lmcache_prefetch_completed_results"] = _int_or_none(
+            prefetch.get("completed_results_count")
+        )
+
+    prefetch_metrics = sm.get("prefetch_metrics")
+    if isinstance(prefetch_metrics, dict):
+        for key in PREFETCH_NUMERIC_METRIC_KEYS:
+            result[f"lmcache_prefetch_{key}"] = _number_or_none(
+                prefetch_metrics.get(key)
+            )
+
+    l1_eviction = sm.get("l1_eviction_controller")
+    if isinstance(l1_eviction, dict):
+        result["lmcache_l1_eviction_policy"] = str(
+            l1_eviction.get("eviction_policy") or ""
+        )
+        result["lmcache_l1_eviction_trigger_watermark"] = _float_or_none(
+            l1_eviction.get("trigger_watermark")
+        )
+        result["lmcache_l1_eviction_ratio"] = _float_or_none(
+            l1_eviction.get("eviction_ratio")
+        )
+        result["lmcache_l1_eviction_trigger_count"] = _number_or_none(
+            l1_eviction.get("trigger_count")
+        )
+        result["lmcache_l1_eviction_evicted_keys_total"] = _number_or_none(
+            l1_eviction.get("evicted_keys_total")
+        )
+        result["lmcache_l1_eviction_failed_keys_total"] = _number_or_none(
+            l1_eviction.get("failed_keys_total")
+        )
+
+    l1_admission = sm.get("l1_admission_metrics")
+    if isinstance(l1_admission, dict):
+        result["lmcache_l1_store_oom_rejection_event_count"] = _number_or_none(
+            l1_admission.get("store_oom_rejection_event_count")
+        )
+        result["lmcache_l1_store_oom_rejected_keys_total"] = _number_or_none(
+            l1_admission.get("store_oom_rejected_keys_total")
+        )
+
+    l2_eviction = sm.get("l2_eviction_controller")
+    if isinstance(l2_eviction, dict):
+        adapters = l2_eviction.get("adapters")
+        if isinstance(adapters, list) and adapters:
+            policies: list[str] = []
+            usages: list[float] = []
+            total_used = 0
+            total_capacity = 0
+            saw_used = False
+            saw_capacity = False
+            for item in adapters:
+                if not isinstance(item, dict):
+                    continue
+                policy = item.get("eviction_policy")
+                if policy is not None and str(policy) not in policies:
+                    policies.append(str(policy))
+                usage = _float_or_none(item.get("current_usage"))
+                if usage is not None:
+                    usages.append(usage)
+                used = _int_or_none(item.get("total_bytes_used"))
+                if used is not None:
+                    total_used += used
+                    saw_used = True
+                capacity = _int_or_none(item.get("total_capacity_bytes"))
+                if capacity is not None:
+                    total_capacity += capacity
+                    saw_capacity = True
+            result["lmcache_l2_eviction_policy"] = ",".join(policies)
+            result["lmcache_l2_eviction_current_usage"] = (
+                max(usages) if usages else None
+            )
+            result["lmcache_l2_eviction_total_bytes_used"] = (
+                total_used if saw_used else None
+            )
+            result["lmcache_l2_eviction_total_capacity_bytes"] = (
+                total_capacity if saw_capacity else None
+            )
+
+    l2_adapters = sm.get("l2_adapters")
+    if isinstance(l2_adapters, list):
+        sums: dict[str, int | float] = {
+            key: 0 for key in L2_FS_NUMERIC_METRIC_KEYS
+        }
+        saw: dict[str, bool] = {key: False for key in L2_FS_NUMERIC_METRIC_KEYS}
+        for adapter in l2_adapters:
+            if not isinstance(adapter, dict):
+                continue
+            if adapter.get("type") != "FSL2Adapter":
+                continue
+            for key in L2_FS_NUMERIC_METRIC_KEYS:
+                value = _number_or_none(adapter.get(key))
+                if value is None:
+                    continue
+                if key.endswith("_max_elapsed_ms"):
+                    sums[key] = max(float(sums[key]), float(value))
+                else:
+                    sums[key] += value
+                saw[key] = True
+        for key in L2_FS_NUMERIC_METRIC_KEYS:
+            if saw[key]:
+                result[f"lmcache_l2_fs_{key}"] = sums[key]
+
+    tlrc = sm.get("tlrc_controller")
+    if isinstance(tlrc, dict):
+        metrics = tlrc.get("metrics")
+        if isinstance(metrics, dict):
+            for key in TLRC_NUMERIC_METRIC_KEYS:
+                value = metrics.get(key)
+                result[f"lmcache_tlrc_{key}"] = _number_or_none(value)
+            for key in TLRC_TEXT_METRIC_KEYS:
+                value = metrics.get(key)
+                result[f"lmcache_tlrc_{key}"] = (
+                    "" if value is None else str(value)
+                )
+    return result
+
+
+def _int_or_none(value: Any) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _float_or_none(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _number_or_none(value: Any) -> int | float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(parsed) if parsed.is_integer() else parsed
+
+
+def _metric_delta(
+    current: dict[str, Any],
+    previous: dict[str, Any] | None,
+    key: str,
+) -> int | float | None:
+    current_value = _number_or_none(current.get(key))
+    if current_value is None:
+        return None
+    if previous is None:
+        return current_value
+    previous_value = _number_or_none(previous.get(key))
+    if previous_value is None:
+        return current_value
+    return current_value - previous_value
+
+
+def _safe_rate(numerator: int | float | None, denominator: int | float | None) -> float | None:
+    if numerator is None or denominator is None or denominator <= 0:
+        return None
+    return float(numerator) / float(denominator)
+
+
+def _safe_throughput_gbs(
+    byte_count: int | float | None,
+    elapsed_ms: int | float | None,
+) -> float | None:
+    if byte_count is None or elapsed_ms is None or elapsed_ms <= 0:
+        return None
+    if byte_count <= 0:
+        return None
+    return float(byte_count) / float(elapsed_ms) / 1e6
+
+
+def make_prefetch_delta_metrics(
+    lmcache: dict[str, Any],
+    previous_lmcache: dict[str, Any] | None,
+) -> dict[str, int | float | None]:
+    delta: dict[str, int | float | None] = {}
+    for key in PREFETCH_COUNTER_DELTA_KEYS:
+        delta[key] = _metric_delta(
+            lmcache,
+            previous_lmcache,
+            f"lmcache_prefetch_{key}",
+        )
+    delta["l1_hit_rate"] = _safe_rate(
+        delta["l1_hit_keys_total"],
+        delta["requested_keys_total"],
+    )
+    delta["overall_hit_rate"] = _safe_rate(
+        delta["hit_keys_total"],
+        delta["completed_requested_keys_total"],
+    )
+    return delta
+
+
+def make_l2_fs_delta_metrics(
+    lmcache: dict[str, Any],
+    previous_lmcache: dict[str, Any] | None,
+) -> dict[str, int | float | None]:
+    delta: dict[str, int | float | None] = {}
+    for key in L2_FS_COUNTER_DELTA_KEYS:
+        delta[key] = _metric_delta(
+            lmcache,
+            previous_lmcache,
+            f"lmcache_l2_fs_{key}",
+        )
+    delta["store_throughput_gbs"] = _safe_throughput_gbs(
+        delta["store_written_bytes_total"],
+        delta["store_elapsed_ms_total"],
+    )
+    delta["load_throughput_gbs"] = _safe_throughput_gbs(
+        delta["load_read_bytes_total"],
+        delta["load_elapsed_ms_total"],
+    )
+    return delta
+
+
+def make_l1_control_delta_metrics(
+    lmcache: dict[str, Any],
+    previous_lmcache: dict[str, Any] | None,
+) -> dict[str, int | float | None]:
+    return {
+        key: _metric_delta(
+            lmcache,
+            previous_lmcache,
+            f"lmcache_l1_{key}",
+        )
+        for key in L1_CONTROL_COUNTER_DELTA_KEYS
+    }
+
+
+def make_tlrc_delta_metrics(
+    lmcache: dict[str, Any],
+    previous_lmcache: dict[str, Any] | None,
+) -> dict[str, int | float | None]:
+    delta: dict[str, int | float | None] = {}
+    for key in TLRC_COUNTER_DELTA_KEYS:
+        delta[key] = _metric_delta(
+            lmcache,
+            previous_lmcache,
+            f"lmcache_tlrc_{key}",
+        )
+    return delta
+
+
+
+
+
+
+def build_mrc_order(args: argparse.Namespace, session_count: int) -> list[tuple[int, int]]:
+    rng = random.Random(args.seed)
+    policy = getattr(args, "mrc_schedule_policy", "round_robin")
+    pairs = [(round_idx, session_idx) for round_idx in range(args.mrc_rounds) for session_idx in range(session_count)]
+    if policy == "session_burst":
+        return [(round_idx, session_idx) for session_idx in range(session_count) for round_idx in range(args.mrc_rounds)]
+    if policy in {"random", "zipf"}:
+        weights = [1.0 / (idx + 1) for idx in range(session_count)]
+        next_round = [0 for _ in range(session_count)]
+        out: list[tuple[int, int]] = []
+        while len(out) < len(pairs):
+            available = [idx for idx in range(session_count) if next_round[idx] < args.mrc_rounds]
+            if not available:
+                break
+            if policy == "zipf":
+                available_weights = [weights[idx] for idx in available]
+                session_idx = rng.choices(available, weights=available_weights, k=1)[0]
+            else:
+                session_idx = rng.choice(available)
+            out.append((next_round[session_idx], session_idx))
+            next_round[session_idx] += 1
+        return out
+    return pairs
+
+def sharegpt_tail_requests(args: argparse.Namespace, conversation: Sequence[dict[str, str]]) -> list[list[dict[str, str]]]:
+    system, pairs = sharegpt_complete_pairs(conversation)
+    initial = len(pairs) - args.mrc_rounds
+    if initial < args.mrc_min_history_turns or len(pairs) < args.sharegpt_min_turns:
+        raise ValueError("ShareGPT trace has too few original turns; cycling is not allowed")
+    history = system + [message for pair in pairs[:initial] for message in pair]
+    requests = []
+    for pair in pairs[initial:]:
+        requests.append(history + [pair[0]])
+        history = history + pair
+    return requests
+
+
+def prepare_mrc_session(
+    args: argparse.Namespace, tokenizer: Any, source: SourceText, session_index: int
+) -> list[PromptRecord]:
+    original = retained = None
+    if args.data_source == "sharegpt":
+        _, pairs = sharegpt_complete_pairs(source.conversation)
+        initial_turns = len(pairs) - args.mrc_rounds
+        requests = sharegpt_tail_requests(args, source.conversation)
+        policy = "real_conversation_tail_unpadded"
+    elif args.data_source == "synthetic":
+        initial_turns = 1
+        shared = synthetic_text_for_tokens(
+            tokenizer, args.mrc_shared_prompt_length, "Shared context across synthetic sessions.")
+        users = [
+            f"Round {index} question for session {session_index}:\n" + synthetic_text_for_tokens(
+                tokenizer, args.mrc_user_input_length,
+                f"Follow-up user query for session {session_index}, round {index}.")
+            for index in range(args.mrc_rounds)]
+
+        def requests_for(body: str) -> list[list[dict[str, str]]]:
+            history = [
+                {"role": "system", "content": "Use the following shared context:\n" + shared},
+                {"role": "user", "content": f"Earlier context for session {session_index}:\n" + body},
+                {"role": "assistant", "content": "I have read the context and am ready for questions."},
+            ]
+            requests = []
+            for user in users:
+                messages = history + [{"role": "user", "content": user}]
+                requests.append(messages)
+                history = messages + [{"role": "assistant", "content": "Acknowledged. Continue with the next question."}]
+            return requests
+
+        body, original, retained = fit_text_prefix(
+            tokenizer, source.text, args.max_input_tokens,
+            lambda text: all(count_messages_tokens(tokenizer, m) <= args.max_input_tokens
+                             for m in requests_for(text)))
+        requests = requests_for(body)
+        policy = "synthetic_history_prefit_all_rounds"
+    else:
+        raise ValueError("Multi-round chat requires synthetic or ShareGPT source conversations")
+
+    records = []
+    previous_ids = None
+    for index, messages in enumerate(requests):
+        ids = chat_token_ids(tokenizer, messages)
+        if not args.min_input_tokens <= len(ids) <= args.max_input_tokens:
+            raise ValueError(f"Conversation request outside input target band: {len(ids)} tokens")
+        shared = None
+        if previous_ids is not None:
+            shared = 0
+            for left, right in zip(previous_ids, ids):
+                if left != right:
+                    break
+                shared += 1
+        records.append(PromptRecord(
+            prompt_id=f"mrc_session{session_index:04d}_round{index:03d}",
+            dataset_row_index=source.row_index,
+            dataset_config=f"multi-round-chat/{args.data_source}/{args.mrc_schedule_policy}",
+            dataset_split=args.data_source, prompt=messages_to_text(messages),
+            messages=messages, input_tokens=len(ids), input_preparation=policy,
+            source_text_tokens=original, retained_text_tokens=retained,
+            history_turns=initial_turns + index,
+            source_round_index=initial_turns + index + 1 if args.data_source == "sharegpt" else None,
+            previous_request_shared_tokens=shared,
+            chunk_aligned_shared_tokens=None if shared is None else shared // args.lmcache_chunk_size * args.lmcache_chunk_size))
+        previous_ids = ids
+    return records
+
+
+def build_mrc_batches(args: argparse.Namespace, tokenizer: Any, source_texts: Sequence[SourceText]) -> list[list[PromptRecord]]:
+    session_count = args.mrc_session_count or args.sample_limit
+    if len(source_texts) != session_count:
+        raise ValueError("Each MRC session requires a distinct selected source; recycling is not allowed")
+    sessions = [prepare_mrc_session(args, tokenizer, source, index)
+                for index, source in enumerate(source_texts)]
+    order = build_mrc_order(args, session_count)
+    batches = []
+    index = 0
+    while index < len(order):
+        batch, used = [], set()
+        while index < len(order) and len(batch) < args.request_concurrency:
+            round_index, session = order[index]
+            if session in used:
+                break
+            used.add(session)
+            record = sessions[session][round_index]
+            batch.append(replace(record, prompt_id=f"{record.prompt_id}_req{index:05d}"))
+            index += 1
+        batches.append(batch)
+    return batches
+
+
+def run_multi_round_chat_batch(
+    *, args: argparse.Namespace, scenario: str, engine: str, phase: str, iteration: int,
+    base_url: str, tokenizer: Any, source_texts: Sequence[SourceText],
+    max_tokens_override: int | None = None,
+    prepared_batches: list[list[PromptRecord]] | None = None,
+) -> tuple[list[RequestMetric], float]:
+    batches = prepared_batches if prepared_batches is not None else build_mrc_batches(args, tokenizer, source_texts)
+    results = []
+    start = time.perf_counter()
+    for batch in batches:
+        metrics, _ = run_prompt_batch(args=args, scenario=scenario, engine=engine,
+            phase=phase, iteration=iteration, prompts=batch, base_url=base_url,
+            tokenizer=tokenizer, max_tokens_override=max_tokens_override)
+        offset = len(results)
+        for metric in metrics:
+            metric.request_index += offset
+        results.extend(metrics)
+    return results, (time.perf_counter() - start) * 1000
+
+
+def run_warmup_prompts(
+    *,
+    args: argparse.Namespace,
+    scenario: str,
+    engine: str,
+    iteration: int,
+    prompts: Sequence[PromptRecord],
+    base_url: str,
+    tokenizer: Any,
+) -> None:
+    """Send warmup prompts one at a time, matching official bench dispatch order."""
+    if not prompts:
+        return
+    failed: list[tuple[str, str]] = []
+    for idx, prompt in enumerate(prompts):
+        metric, _ = run_one_request(
+            args=args,
+            scenario=scenario,
+            engine=engine,
+            phase="warmup",
+            iteration=iteration,
+            request_index=idx,
+            prompt=prompt,
+            base_url=base_url,
+            model_name=args.served_model_name,
+            max_tokens=1,
+            temperature=args.temperature,
+            timeout_s=args.request_timeout_s,
+            stream=args.stream,
+            tokenizer=tokenizer,
+        )
+        if not metric.ok:
+            failed.append((prompt.prompt_id, metric.error))
+    if failed:
+        preview = "; ".join(
+            f"{prompt_id}: {error}" for prompt_id, error in failed[:3]
+        )
+        suffix = "" if len(failed) <= 3 else f" (+{len(failed) - 3} more)"
+        raise RuntimeError(
+            f"Warmup failed for {len(failed)}/{len(prompts)} prompts "
+            f"(scenario={scenario}, engine={engine}, iteration={iteration}). "
+            f"Errors: {preview}{suffix}"
+        )
+
+
+def run_workload_batch(
+    *,
+    args: argparse.Namespace,
+    scenario: str,
+    engine: str,
+    phase: str,
+    iteration: int,
+    prompts: Sequence[PromptRecord],
+    base_url: str,
+    tokenizer: Any,
+    source_texts: Sequence[SourceText],
+    max_tokens_override: int | None = None,
+    prepared_mrc_batches: list[list[PromptRecord]] | None = None,
+) -> tuple[list[RequestMetric], float]:
+    if args.workload == "multi-round-chat":
+        return run_multi_round_chat_batch(
+            args=args,
+            scenario=scenario,
+            engine=engine,
+            phase=phase,
+            iteration=iteration,
+            base_url=base_url,
+            tokenizer=tokenizer,
+            source_texts=source_texts,
+            max_tokens_override=max_tokens_override,
+            prepared_batches=prepared_mrc_batches,
+        )
+    return run_prompt_batch(
+        args=args,
+        scenario=scenario,
+        engine=engine,
+        phase=phase,
+        iteration=iteration,
+        prompts=prompts,
+        base_url=base_url,
+        tokenizer=tokenizer,
+        max_tokens_override=max_tokens_override,
+    )
+
+
+def run_prompt_batch(
+    *,
+    args: argparse.Namespace,
+    scenario: str,
+    engine: str,
+    phase: str,
+    iteration: int,
+    prompts: Sequence[PromptRecord],
+    base_url: str,
+    tokenizer: Any,
+    max_tokens_override: int | None = None,
+) -> tuple[list[RequestMetric], float]:
+    max_tokens = args.max_tokens if max_tokens_override is None else max_tokens_override
+    t0 = time.perf_counter()
+    results: list[RequestMetric] = []
+    if args.request_concurrency == 1:
+        for idx, prompt in enumerate(prompts):
+            metric, _ = run_one_request(
+                args=args,
+                scenario=scenario,
+                engine=engine,
+                phase=phase,
+                iteration=iteration,
+                request_index=idx,
+                prompt=prompt,
+                base_url=base_url,
+                model_name=args.served_model_name,
+                max_tokens=max_tokens,
+                temperature=args.temperature,
+                timeout_s=args.request_timeout_s,
+                stream=args.stream,
+                tokenizer=tokenizer,
+            )
+            results.append(metric)
+    else:
+        with ThreadPoolExecutor(max_workers=args.request_concurrency) as pool:
+            futures = [
+                pool.submit(
+                    run_one_request,
+                    args=args,
+                    scenario=scenario,
+                    engine=engine,
+                    phase=phase,
+                    iteration=iteration,
+                    request_index=idx,
+                    prompt=prompt,
+                    base_url=base_url,
+                    model_name=args.served_model_name,
+                    max_tokens=max_tokens,
+                    temperature=args.temperature,
+                    timeout_s=args.request_timeout_s,
+                    stream=args.stream,
+                    tokenizer=tokenizer,
+                )
+                for idx, prompt in enumerate(prompts)
+            ]
+            for future in as_completed(futures):
+                metric, _ = future.result()
+                results.append(metric)
+        results.sort(key=lambda item: item.request_index)
+    return results, (time.perf_counter() - t0) * 1000.0
+
+
+def aggregate_iteration(
+    *,
+    args: argparse.Namespace,
+    scenario: str,
+    engine: str,
+    tlrc_enabled: bool,
+    phase: str,
+    storage_mode: StorageMode,
+    storage_metric_scope: str,
+    iteration: int,
+    request_metrics: Sequence[RequestMetric],
+    wall_ms: float,
+    storage_settle_ms: float | None,
+    storage_settle_poll_count: int | None,
+    committed_request_count: int | None,
+    committed_wall_ms: float | None,
+    lmcache_status: Any | None,
+    previous_lmcache_status: Any | None,
+    l2_path: Path | None,
+    engine_pid: int | None,
+    lmcache_pid: int | None,
+    notes: str = "",
+) -> IterationMetric:
+    ok_metrics = [item for item in request_metrics if item.ok]
+    latencies = [item.latency_ms for item in ok_metrics]
+    ttfts = [item.ttft_ms for item in ok_metrics if item.ttft_ms is not None]
+    tpots = [item.tpot_ms for item in ok_metrics if item.tpot_ms is not None]
+    token_delta = lookup_delta(lmcache_status, previous_lmcache_status)
+    total_input = sum(item.input_tokens for item in request_metrics)
+    total_output = sum_optional_int(item.output_tokens for item in ok_metrics)
+    lmcache = extract_lmcache_status(lmcache_status)
+    previous_lmcache = (
+        None
+        if previous_lmcache_status is None
+        else extract_lmcache_status(previous_lmcache_status)
+    )
+    prefetch_delta = make_prefetch_delta_metrics(lmcache, previous_lmcache)
+    l1_control_delta = make_l1_control_delta_metrics(lmcache, previous_lmcache)
+    l2_fs_delta = make_l2_fs_delta_metrics(lmcache, previous_lmcache)
+    tlrc_delta = make_tlrc_delta_metrics(
+        lmcache, previous_lmcache
+    )
+    elapsed_s = wall_ms / 1000.0 if wall_ms > 0 else 0.0
+    committed_elapsed_s = (
+        committed_wall_ms / 1000.0
+        if committed_wall_ms is not None and committed_wall_ms > 0
+        else 0.0
+    )
+    return IterationMetric(
+        scenario=scenario,
+        engine=engine,
+        workload=args.workload,
+        data_source=args.data_source,
+        tlrc_enabled=1 if tlrc_enabled else 0,
+        token_pair_label=args.token_pair_label,
+        max_input_tokens=args.max_input_tokens,
+        max_tokens=args.max_tokens,
+        max_model_len=args.max_model_len,
+        phase=phase,
+        storage_mode=storage_mode,
+        storage_metric_scope=storage_metric_scope,
+        iteration=iteration,
+        request_count=len(request_metrics),
+        ok_count=len(ok_metrics),
+        failed_count=len(request_metrics) - len(ok_metrics),
+        total_input_tokens=total_input,
+        total_output_tokens=total_output,
+        wall_ms=wall_ms,
+        storage_settle_ms=storage_settle_ms,
+        storage_settle_poll_count=storage_settle_poll_count,
+        committed_request_count=committed_request_count,
+        committed_wall_ms=committed_wall_ms,
+        committed_request_throughput_rps=(
+            None
+            if committed_request_count is None or committed_elapsed_s <= 0
+            else committed_request_count / committed_elapsed_s
+        ),
+        mean_latency_ms=None if not latencies else statistics.mean(latencies),
+        p50_latency_ms=percentile(latencies, 0.50),
+        p95_latency_ms=percentile(latencies, 0.95),
+        p99_latency_ms=percentile(latencies, 0.99) if len(latencies) >= 1000 else None,
+        p50_ttft_ms=percentile(ttfts, 0.50),
+        p95_ttft_ms=percentile(ttfts, 0.95),
+        p99_ttft_ms=percentile(ttfts, 0.99) if len(ttfts) >= 1000 else None,
+        p50_tpot_ms=percentile(tpots, 0.50),
+        p95_tpot_ms=percentile(tpots, 0.95),
+        p99_tpot_ms=percentile(tpots, 0.99) if len(tpots) >= 1000 else None,
+        lookup_requested_tokens_delta=None if token_delta is None else token_delta["requested"],
+        lookup_l1_hit_tokens_delta=None if token_delta is None else token_delta["l1"],
+        lookup_l2_hit_tokens_delta=None if token_delta is None else token_delta["l2"],
+        lookup_token_hit_rate=(None if token_delta is None or token_delta["requested"] <= 0 else
+                               (token_delta["l1"] + token_delta["l2"]) / token_delta["requested"]),
+        mean_ttft_ms=mean_optional(item.ttft_ms for item in ok_metrics),
+        request_throughput_rps=None if elapsed_s <= 0 else len(ok_metrics) / elapsed_s,
+        input_throughput_tokens_s=None if elapsed_s <= 0 else total_input / elapsed_s,
+        output_throughput_tokens_s=(
+            None if elapsed_s <= 0 or total_output is None else total_output / elapsed_s
+        ),
+        lmcache_l1_used_bytes=lmcache["lmcache_l1_used_bytes"],
+        lmcache_l1_total_bytes=lmcache["lmcache_l1_total_bytes"],
+        lmcache_l1_object_count=lmcache["lmcache_l1_object_count"],
+        lmcache_l1_write_locked_count=lmcache["lmcache_l1_write_locked_count"],
+        lmcache_l1_read_locked_count=lmcache["lmcache_l1_read_locked_count"],
+        lmcache_l1_temporary_count=lmcache["lmcache_l1_temporary_count"],
+        lmcache_pending_compressed_writes=lmcache[
+            "lmcache_pending_compressed_writes"
+        ],
+        lmcache_store_pending_keys=lmcache["lmcache_store_pending_keys"],
+        lmcache_store_inflight_tasks=lmcache["lmcache_store_inflight_tasks"],
+        lmcache_store_pending_keys_high_watermark=lmcache[
+            "lmcache_store_pending_keys_high_watermark"
+        ],
+        lmcache_store_inflight_tasks_high_watermark=lmcache[
+            "lmcache_store_inflight_tasks_high_watermark"
+        ],
+        lmcache_prefetch_pending_queue=lmcache["lmcache_prefetch_pending_queue"],
+        lmcache_prefetch_inflight_requests=lmcache[
+            "lmcache_prefetch_inflight_requests"
+        ],
+        lmcache_prefetch_pending_queue_high_watermark=lmcache[
+            "lmcache_prefetch_pending_queue_high_watermark"
+        ],
+        lmcache_prefetch_inflight_requests_high_watermark=lmcache[
+            "lmcache_prefetch_inflight_requests_high_watermark"
+        ],
+        lmcache_prefetch_lookup_phase=lmcache["lmcache_prefetch_lookup_phase"],
+        lmcache_prefetch_load_phase=lmcache["lmcache_prefetch_load_phase"],
+        lmcache_prefetch_completed_results=lmcache[
+            "lmcache_prefetch_completed_results"
+        ],
+        lmcache_prefetch_submitted_count=lmcache[
+            "lmcache_prefetch_submitted_count"
+        ],
+        lmcache_prefetch_completed_count=lmcache[
+            "lmcache_prefetch_completed_count"
+        ],
+        lmcache_prefetch_requested_keys_total=lmcache[
+            "lmcache_prefetch_requested_keys_total"
+        ],
+        lmcache_prefetch_completed_requested_keys_total=lmcache[
+            "lmcache_prefetch_completed_requested_keys_total"
+        ],
+        lmcache_prefetch_l1_hit_keys_total=lmcache[
+            "lmcache_prefetch_l1_hit_keys_total"
+        ],
+        lmcache_prefetch_l1_miss_keys_total=lmcache[
+            "lmcache_prefetch_l1_miss_keys_total"
+        ],
+        lmcache_prefetch_l2_hit_keys_total=lmcache[
+            "lmcache_prefetch_l2_hit_keys_total"
+        ],
+        lmcache_prefetch_hit_keys_total=lmcache[
+            "lmcache_prefetch_hit_keys_total"
+        ],
+        lmcache_prefetch_miss_keys_total=lmcache[
+            "lmcache_prefetch_miss_keys_total"
+        ],
+        lmcache_prefetch_l1_hit_rate=lmcache["lmcache_prefetch_l1_hit_rate"],
+        lmcache_prefetch_overall_hit_rate=lmcache[
+            "lmcache_prefetch_overall_hit_rate"
+        ],
+        lmcache_prefetch_completion_elapsed_ms_total=lmcache[
+            "lmcache_prefetch_completion_elapsed_ms_total"
+        ],
+        lmcache_prefetch_completion_max_elapsed_ms=lmcache[
+            "lmcache_prefetch_completion_max_elapsed_ms"
+        ],
+        lmcache_prefetch_submitted_count_delta=prefetch_delta["submitted_count"],
+        lmcache_prefetch_completed_count_delta=prefetch_delta["completed_count"],
+        lmcache_prefetch_requested_keys_delta=prefetch_delta[
+            "requested_keys_total"
+        ],
+        lmcache_prefetch_completed_requested_keys_delta=prefetch_delta[
+            "completed_requested_keys_total"
+        ],
+        lmcache_prefetch_l1_hit_keys_delta=prefetch_delta[
+            "l1_hit_keys_total"
+        ],
+        lmcache_prefetch_l1_miss_keys_delta=prefetch_delta[
+            "l1_miss_keys_total"
+        ],
+        lmcache_prefetch_l2_hit_keys_delta=prefetch_delta[
+            "l2_hit_keys_total"
+        ],
+        lmcache_prefetch_hit_keys_delta=prefetch_delta["hit_keys_total"],
+        lmcache_prefetch_miss_keys_delta=prefetch_delta["miss_keys_total"],
+        lmcache_prefetch_l1_hit_rate_delta=prefetch_delta["l1_hit_rate"],
+        lmcache_prefetch_overall_hit_rate_delta=prefetch_delta["overall_hit_rate"],
+        lmcache_prefetch_completion_elapsed_ms_delta=prefetch_delta[
+            "completion_elapsed_ms_total"
+        ],
+        lmcache_l1_eviction_policy=lmcache["lmcache_l1_eviction_policy"],
+        lmcache_l1_eviction_trigger_watermark=lmcache[
+            "lmcache_l1_eviction_trigger_watermark"
+        ],
+        lmcache_l1_eviction_ratio=lmcache["lmcache_l1_eviction_ratio"],
+        lmcache_l1_eviction_trigger_count=lmcache[
+            "lmcache_l1_eviction_trigger_count"
+        ],
+        lmcache_l1_eviction_evicted_keys_total=lmcache[
+            "lmcache_l1_eviction_evicted_keys_total"
+        ],
+        lmcache_l1_eviction_failed_keys_total=lmcache[
+            "lmcache_l1_eviction_failed_keys_total"
+        ],
+        lmcache_l1_store_oom_rejection_event_count=lmcache[
+            "lmcache_l1_store_oom_rejection_event_count"
+        ],
+        lmcache_l1_store_oom_rejected_keys_total=lmcache[
+            "lmcache_l1_store_oom_rejected_keys_total"
+        ],
+        lmcache_l1_eviction_trigger_count_delta=l1_control_delta[
+            "eviction_trigger_count"
+        ],
+        lmcache_l1_eviction_evicted_keys_delta=l1_control_delta[
+            "eviction_evicted_keys_total"
+        ],
+        lmcache_l1_eviction_failed_keys_delta=l1_control_delta[
+            "eviction_failed_keys_total"
+        ],
+        lmcache_l1_store_oom_rejection_event_count_delta=l1_control_delta[
+            "store_oom_rejection_event_count"
+        ],
+        lmcache_l1_store_oom_rejected_keys_delta=l1_control_delta[
+            "store_oom_rejected_keys_total"
+        ],
+        lmcache_l2_eviction_policy=lmcache["lmcache_l2_eviction_policy"],
+        lmcache_l2_eviction_current_usage=lmcache[
+            "lmcache_l2_eviction_current_usage"
+        ],
+        lmcache_l2_eviction_total_bytes_used=lmcache[
+            "lmcache_l2_eviction_total_bytes_used"
+        ],
+        lmcache_l2_eviction_total_capacity_bytes=lmcache[
+            "lmcache_l2_eviction_total_capacity_bytes"
+        ],
+        lmcache_l2_fs_store_task_count=lmcache[
+            "lmcache_l2_fs_store_task_count"
+        ],
+        lmcache_l2_fs_store_success_task_count=lmcache[
+            "lmcache_l2_fs_store_success_task_count"
+        ],
+        lmcache_l2_fs_store_failure_task_count=lmcache[
+            "lmcache_l2_fs_store_failure_task_count"
+        ],
+        lmcache_l2_fs_store_requested_keys_total=lmcache[
+            "lmcache_l2_fs_store_requested_keys_total"
+        ],
+        lmcache_l2_fs_store_written_bytes_total=lmcache[
+            "lmcache_l2_fs_store_written_bytes_total"
+        ],
+        lmcache_l2_fs_store_elapsed_ms_total=lmcache[
+            "lmcache_l2_fs_store_elapsed_ms_total"
+        ],
+        lmcache_l2_fs_store_max_elapsed_ms=lmcache[
+            "lmcache_l2_fs_store_max_elapsed_ms"
+        ],
+        lmcache_l2_fs_load_task_count=lmcache[
+            "lmcache_l2_fs_load_task_count"
+        ],
+        lmcache_l2_fs_load_requested_keys_total=lmcache[
+            "lmcache_l2_fs_load_requested_keys_total"
+        ],
+        lmcache_l2_fs_load_hit_keys_total=lmcache[
+            "lmcache_l2_fs_load_hit_keys_total"
+        ],
+        lmcache_l2_fs_load_miss_keys_total=lmcache[
+            "lmcache_l2_fs_load_miss_keys_total"
+        ],
+        lmcache_l2_fs_load_read_bytes_total=lmcache[
+            "lmcache_l2_fs_load_read_bytes_total"
+        ],
+        lmcache_l2_fs_load_elapsed_ms_total=lmcache[
+            "lmcache_l2_fs_load_elapsed_ms_total"
+        ],
+        lmcache_l2_fs_load_max_elapsed_ms=lmcache[
+            "lmcache_l2_fs_load_max_elapsed_ms"
+        ],
+        lmcache_l2_fs_store_task_count_delta=l2_fs_delta["store_task_count"],
+        lmcache_l2_fs_store_success_task_count_delta=l2_fs_delta[
+            "store_success_task_count"
+        ],
+        lmcache_l2_fs_store_failure_task_count_delta=l2_fs_delta[
+            "store_failure_task_count"
+        ],
+        lmcache_l2_fs_store_requested_keys_delta=l2_fs_delta[
+            "store_requested_keys_total"
+        ],
+        lmcache_l2_fs_store_written_bytes_delta=l2_fs_delta[
+            "store_written_bytes_total"
+        ],
+        lmcache_l2_fs_store_elapsed_ms_delta=l2_fs_delta[
+            "store_elapsed_ms_total"
+        ],
+        lmcache_l2_fs_store_throughput_gbs_delta=l2_fs_delta[
+            "store_throughput_gbs"
+        ],
+        lmcache_l2_fs_load_task_count_delta=l2_fs_delta["load_task_count"],
+        lmcache_l2_fs_load_requested_keys_delta=l2_fs_delta[
+            "load_requested_keys_total"
+        ],
+        lmcache_l2_fs_load_hit_keys_delta=l2_fs_delta["load_hit_keys_total"],
+        lmcache_l2_fs_load_miss_keys_delta=l2_fs_delta["load_miss_keys_total"],
+        lmcache_l2_fs_load_read_bytes_delta=l2_fs_delta[
+            "load_read_bytes_total"
+        ],
+        lmcache_l2_fs_load_elapsed_ms_delta=l2_fs_delta[
+            "load_elapsed_ms_total"
+        ],
+        lmcache_l2_fs_load_throughput_gbs_delta=l2_fs_delta[
+            "load_throughput_gbs"
+        ],
+        lmcache_tlrc_store_attempt_count=lmcache[
+            "lmcache_tlrc_store_attempt_count"
+        ],
+        lmcache_tlrc_store_success_count=lmcache[
+            "lmcache_tlrc_store_success_count"
+        ],
+        lmcache_tlrc_store_existing_key_count=lmcache[
+            "lmcache_tlrc_store_existing_key_count"
+        ],
+        lmcache_tlrc_store_failure_count=lmcache[
+            "lmcache_tlrc_store_failure_count"
+        ],
+        lmcache_tlrc_store_raw_bytes_total=lmcache[
+            "lmcache_tlrc_store_raw_bytes_total"
+        ],
+        lmcache_tlrc_store_blob_bytes_total=lmcache[
+            "lmcache_tlrc_store_blob_bytes_total"
+        ],
+        lmcache_tlrc_store_compression_ratio=lmcache[
+            "lmcache_tlrc_store_compression_ratio"
+        ],
+        lmcache_tlrc_store_total_ms_sum=lmcache[
+            "lmcache_tlrc_store_total_ms_sum"
+        ],
+        lmcache_tlrc_store_split_compress_api_ms_sum=lmcache[
+            "lmcache_tlrc_store_split_compress_api_ms_sum"
+        ],
+        lmcache_tlrc_store_compact_blob_allocate_ms_sum=lmcache[
+            "lmcache_tlrc_store_compact_blob_allocate_ms_sum"
+        ],
+        lmcache_tlrc_store_compact_blob_write_ms_sum=lmcache[
+            "lmcache_tlrc_store_compact_blob_write_ms_sum"
+        ],
+        lmcache_tlrc_store_max_total_ms=lmcache[
+            "lmcache_tlrc_store_max_total_ms"
+        ],
+        lmcache_tlrc_store_gather_batch_count=lmcache[
+            "lmcache_tlrc_store_gather_batch_count"
+        ],
+        lmcache_tlrc_store_gather_chunk_count=lmcache[
+            "lmcache_tlrc_store_gather_chunk_count"
+        ],
+        lmcache_tlrc_store_gather_ms_sum=lmcache[
+            "lmcache_tlrc_store_gather_ms_sum"
+        ],
+        lmcache_tlrc_store_gather_enqueue_ms_sum=lmcache[
+            "lmcache_tlrc_store_gather_enqueue_ms_sum"
+        ],
+        lmcache_tlrc_store_report_count=lmcache[
+            "lmcache_tlrc_store_report_count"
+        ],
+        lmcache_tlrc_store_report_split_ms_sum=lmcache[
+            "lmcache_tlrc_store_report_split_ms_sum"
+        ],
+        lmcache_tlrc_store_report_codec_compress_ms_sum=lmcache[
+            "lmcache_tlrc_store_report_codec_compress_ms_sum"
+        ],
+        lmcache_tlrc_store_report_plan_ms_sum=lmcache[
+            "lmcache_tlrc_store_report_plan_ms_sum"
+        ],
+        lmcache_tlrc_store_report_package_assembly_ms_sum=lmcache[
+            "lmcache_tlrc_store_report_package_assembly_ms_sum"
+        ],
+        lmcache_tlrc_store_report_codec_finalize_sync_ms_sum=lmcache[
+            "lmcache_tlrc_store_report_codec_finalize_sync_ms_sum"
+        ],
+        lmcache_tlrc_store_report_total_ms_sum=lmcache[
+            "lmcache_tlrc_store_report_total_ms_sum"
+        ],
+        lmcache_tlrc_store_report_planned_batch_count_total=lmcache[
+            "lmcache_tlrc_store_report_planned_batch_count_total"
+        ],
+        lmcache_tlrc_store_report_executed_batch_count_total=lmcache[
+            "lmcache_tlrc_store_report_executed_batch_count_total"
+        ],
+        lmcache_tlrc_store_report_max_estimated_batch_bytes=lmcache[
+            "lmcache_tlrc_store_report_max_estimated_batch_bytes"
+        ],
+        lmcache_tlrc_store_report_max_actual_scratch_peak_bytes=lmcache[
+            "lmcache_tlrc_store_report_max_actual_scratch_peak_bytes"
+        ],
+        lmcache_tlrc_store_report_total_actual_scratch_allocated_bytes=lmcache[
+            "lmcache_tlrc_store_report_total_actual_scratch_allocated_bytes"
+        ],
+        lmcache_tlrc_store_report_total_actual_scratch_allocation_count=lmcache[
+            "lmcache_tlrc_store_report_total_actual_scratch_allocation_count"
+        ],
+        lmcache_tlrc_retrieve_compressed_attempt_count=lmcache[
+            "lmcache_tlrc_retrieve_compressed_attempt_count"
+        ],
+        lmcache_tlrc_retrieve_compressed_success_count=lmcache[
+            "lmcache_tlrc_retrieve_compressed_success_count"
+        ],
+        lmcache_tlrc_retrieve_compressed_error_count=lmcache[
+            "lmcache_tlrc_retrieve_compressed_error_count"
+        ],
+        lmcache_tlrc_retrieve_raw_fallback_count=lmcache[
+            "lmcache_tlrc_retrieve_raw_fallback_count"
+        ],
+        lmcache_tlrc_retrieve_raw_fallback_bytes_total=lmcache[
+            "lmcache_tlrc_retrieve_raw_fallback_bytes_total"
+        ],
+        lmcache_tlrc_retrieve_compressed_raw_bytes_total=lmcache[
+            "lmcache_tlrc_retrieve_compressed_raw_bytes_total"
+        ],
+        lmcache_tlrc_retrieve_compressed_blob_bytes_total=lmcache[
+            "lmcache_tlrc_retrieve_compressed_blob_bytes_total"
+        ],
+        lmcache_tlrc_retrieve_compressed_compression_ratio=lmcache[
+            "lmcache_tlrc_retrieve_compressed_compression_ratio"
+        ],
+        lmcache_tlrc_retrieve_compressed_total_ms_sum=lmcache[
+            "lmcache_tlrc_retrieve_compressed_total_ms_sum"
+        ],
+        lmcache_tlrc_retrieve_decompress_merge_api_ms_sum=lmcache[
+            "lmcache_tlrc_retrieve_decompress_merge_api_ms_sum"
+        ],
+        lmcache_tlrc_retrieve_report_count=lmcache[
+            "lmcache_tlrc_retrieve_report_count"
+        ],
+        lmcache_tlrc_retrieve_report_codec_decompress_ms_sum=lmcache[
+            "lmcache_tlrc_retrieve_report_codec_decompress_ms_sum"
+        ],
+        lmcache_tlrc_retrieve_report_merge_ms_sum=lmcache[
+            "lmcache_tlrc_retrieve_report_merge_ms_sum"
+        ],
+        lmcache_tlrc_retrieve_report_plan_ms_sum=lmcache[
+            "lmcache_tlrc_retrieve_report_plan_ms_sum"
+        ],
+        lmcache_tlrc_retrieve_report_total_ms_sum=lmcache[
+            "lmcache_tlrc_retrieve_report_total_ms_sum"
+        ],
+        lmcache_tlrc_retrieve_report_planned_batch_count_total=lmcache[
+            "lmcache_tlrc_retrieve_report_planned_batch_count_total"
+        ],
+        lmcache_tlrc_retrieve_report_executed_batch_count_total=lmcache[
+            "lmcache_tlrc_retrieve_report_executed_batch_count_total"
+        ],
+        lmcache_tlrc_retrieve_report_max_estimated_batch_bytes=lmcache[
+            "lmcache_tlrc_retrieve_report_max_estimated_batch_bytes"
+        ],
+        lmcache_tlrc_retrieve_report_max_actual_scratch_peak_bytes=lmcache[
+            "lmcache_tlrc_retrieve_report_max_actual_scratch_peak_bytes"
+        ],
+        lmcache_tlrc_retrieve_report_total_actual_scratch_allocated_bytes=lmcache[
+            "lmcache_tlrc_retrieve_report_total_actual_scratch_allocated_bytes"
+        ],
+        lmcache_tlrc_retrieve_report_total_actual_scratch_allocation_count=lmcache[
+            "lmcache_tlrc_retrieve_report_total_actual_scratch_allocation_count"
+        ],
+        lmcache_tlrc_retrieve_compressed_max_total_ms=lmcache[
+            "lmcache_tlrc_retrieve_compressed_max_total_ms"
+        ],
+        lmcache_tlrc_retrieve_error_tensor_count_mismatch_count=lmcache[
+            "lmcache_tlrc_retrieve_error_tensor_count_mismatch_count"
+        ],
+        lmcache_tlrc_retrieve_error_shape_mismatch_count=lmcache[
+            "lmcache_tlrc_retrieve_error_shape_mismatch_count"
+        ],
+        lmcache_tlrc_retrieve_error_dtype_mismatch_count=lmcache[
+            "lmcache_tlrc_retrieve_error_dtype_mismatch_count"
+        ],
+        lmcache_tlrc_retrieve_error_cuda_count=lmcache[
+            "lmcache_tlrc_retrieve_error_cuda_count"
+        ],
+        lmcache_tlrc_retrieve_error_nvcomp_count=lmcache[
+            "lmcache_tlrc_retrieve_error_nvcomp_count"
+        ],
+        lmcache_tlrc_retrieve_error_other_count=lmcache[
+            "lmcache_tlrc_retrieve_error_other_count"
+        ],
+        lmcache_tlrc_retrieve_last_error_type=lmcache[
+            "lmcache_tlrc_retrieve_last_error_type"
+        ],
+        lmcache_tlrc_retrieve_last_error_message=lmcache[
+            "lmcache_tlrc_retrieve_last_error_message"
+        ],
+        lmcache_tlrc_store_attempt_count_delta=tlrc_delta[
+            "store_attempt_count"
+        ],
+        lmcache_tlrc_store_success_count_delta=tlrc_delta[
+            "store_success_count"
+        ],
+        lmcache_tlrc_store_existing_key_count_delta=tlrc_delta[
+            "store_existing_key_count"
+        ],
+        lmcache_tlrc_store_failure_count_delta=tlrc_delta[
+            "store_failure_count"
+        ],
+        lmcache_tlrc_store_raw_bytes_total_delta=tlrc_delta[
+            "store_raw_bytes_total"
+        ],
+        lmcache_tlrc_store_blob_bytes_total_delta=tlrc_delta[
+            "store_blob_bytes_total"
+        ],
+        lmcache_tlrc_store_total_ms_sum_delta=tlrc_delta[
+            "store_total_ms_sum"
+        ],
+        lmcache_tlrc_store_split_compress_api_ms_sum_delta=tlrc_delta[
+            "store_split_compress_api_ms_sum"
+        ],
+        lmcache_tlrc_store_compact_blob_allocate_ms_sum_delta=tlrc_delta[
+            "store_compact_blob_allocate_ms_sum"
+        ],
+        lmcache_tlrc_store_compact_blob_write_ms_sum_delta=tlrc_delta[
+            "store_compact_blob_write_ms_sum"
+        ],
+        lmcache_tlrc_store_gather_batch_count_delta=tlrc_delta[
+            "store_gather_batch_count"
+        ],
+        lmcache_tlrc_store_gather_chunk_count_delta=tlrc_delta[
+            "store_gather_chunk_count"
+        ],
+        lmcache_tlrc_store_gather_ms_sum_delta=tlrc_delta[
+            "store_gather_ms_sum"
+        ],
+        lmcache_tlrc_store_gather_enqueue_ms_sum_delta=tlrc_delta[
+            "store_gather_enqueue_ms_sum"
+        ],
+        lmcache_tlrc_store_report_count_delta=tlrc_delta[
+            "store_report_count"
+        ],
+        lmcache_tlrc_store_report_split_ms_sum_delta=tlrc_delta[
+            "store_report_split_ms_sum"
+        ],
+        lmcache_tlrc_store_report_codec_compress_ms_sum_delta=tlrc_delta[
+            "store_report_codec_compress_ms_sum"
+        ],
+        lmcache_tlrc_store_report_plan_ms_sum_delta=tlrc_delta[
+            "store_report_plan_ms_sum"
+        ],
+        lmcache_tlrc_store_report_package_assembly_ms_sum_delta=tlrc_delta[
+            "store_report_package_assembly_ms_sum"
+        ],
+        lmcache_tlrc_store_report_codec_finalize_sync_ms_sum_delta=tlrc_delta[
+            "store_report_codec_finalize_sync_ms_sum"
+        ],
+        lmcache_tlrc_store_report_total_ms_sum_delta=tlrc_delta[
+            "store_report_total_ms_sum"
+        ],
+        lmcache_tlrc_store_report_planned_batch_count_total_delta=tlrc_delta[
+            "store_report_planned_batch_count_total"
+        ],
+        lmcache_tlrc_store_report_executed_batch_count_total_delta=tlrc_delta[
+            "store_report_executed_batch_count_total"
+        ],
+        lmcache_tlrc_store_report_total_actual_scratch_allocated_bytes_delta=tlrc_delta[
+            "store_report_total_actual_scratch_allocated_bytes"
+        ],
+        lmcache_tlrc_store_report_total_actual_scratch_allocation_count_delta=tlrc_delta[
+            "store_report_total_actual_scratch_allocation_count"
+        ],
+        lmcache_tlrc_retrieve_compressed_attempt_count_delta=(
+            tlrc_delta["retrieve_compressed_attempt_count"]
+        ),
+        lmcache_tlrc_retrieve_compressed_success_count_delta=(
+            tlrc_delta["retrieve_compressed_success_count"]
+        ),
+        lmcache_tlrc_retrieve_compressed_error_count_delta=(
+            tlrc_delta["retrieve_compressed_error_count"]
+        ),
+        lmcache_tlrc_retrieve_raw_fallback_count_delta=(
+            tlrc_delta["retrieve_raw_fallback_count"]
+        ),
+        lmcache_tlrc_retrieve_raw_fallback_bytes_total_delta=(
+            tlrc_delta["retrieve_raw_fallback_bytes_total"]
+        ),
+        lmcache_tlrc_retrieve_compressed_raw_bytes_total_delta=(
+            tlrc_delta["retrieve_compressed_raw_bytes_total"]
+        ),
+        lmcache_tlrc_retrieve_compressed_blob_bytes_total_delta=(
+            tlrc_delta["retrieve_compressed_blob_bytes_total"]
+        ),
+        lmcache_tlrc_retrieve_compressed_total_ms_sum_delta=(
+            tlrc_delta["retrieve_compressed_total_ms_sum"]
+        ),
+        lmcache_tlrc_retrieve_decompress_merge_api_ms_sum_delta=(
+            tlrc_delta["retrieve_decompress_merge_api_ms_sum"]
+        ),
+        lmcache_tlrc_retrieve_report_count_delta=(
+            tlrc_delta["retrieve_report_count"]
+        ),
+        lmcache_tlrc_retrieve_report_codec_decompress_ms_sum_delta=(
+            tlrc_delta["retrieve_report_codec_decompress_ms_sum"]
+        ),
+        lmcache_tlrc_retrieve_report_merge_ms_sum_delta=(
+            tlrc_delta["retrieve_report_merge_ms_sum"]
+        ),
+        lmcache_tlrc_retrieve_report_plan_ms_sum_delta=(
+            tlrc_delta["retrieve_report_plan_ms_sum"]
+        ),
+        lmcache_tlrc_retrieve_report_total_ms_sum_delta=(
+            tlrc_delta["retrieve_report_total_ms_sum"]
+        ),
+        lmcache_tlrc_retrieve_report_planned_batch_count_total_delta=(
+            tlrc_delta["retrieve_report_planned_batch_count_total"]
+        ),
+        lmcache_tlrc_retrieve_report_executed_batch_count_total_delta=(
+            tlrc_delta["retrieve_report_executed_batch_count_total"]
+        ),
+        lmcache_tlrc_retrieve_report_total_actual_scratch_allocated_bytes_delta=(
+            tlrc_delta["retrieve_report_total_actual_scratch_allocated_bytes"]
+        ),
+        lmcache_tlrc_retrieve_report_total_actual_scratch_allocation_count_delta=(
+            tlrc_delta["retrieve_report_total_actual_scratch_allocation_count"]
+        ),
+        lmcache_tlrc_retrieve_error_tensor_count_mismatch_count_delta=(
+            tlrc_delta["retrieve_error_tensor_count_mismatch_count"]
+        ),
+        lmcache_tlrc_retrieve_error_shape_mismatch_count_delta=(
+            tlrc_delta["retrieve_error_shape_mismatch_count"]
+        ),
+        lmcache_tlrc_retrieve_error_dtype_mismatch_count_delta=(
+            tlrc_delta["retrieve_error_dtype_mismatch_count"]
+        ),
+        lmcache_tlrc_retrieve_error_cuda_count_delta=(
+            tlrc_delta["retrieve_error_cuda_count"]
+        ),
+        lmcache_tlrc_retrieve_error_nvcomp_count_delta=(
+            tlrc_delta["retrieve_error_nvcomp_count"]
+        ),
+        lmcache_tlrc_retrieve_error_other_count_delta=(
+            tlrc_delta["retrieve_error_other_count"]
+        ),
+        l2_disk_bytes=bytes_in_dir(l2_path),
+        engine_rss_bytes=process_rss_bytes(engine_pid),
+        lmcache_rss_bytes=process_rss_bytes(lmcache_pid),
+        notes=notes,
+    )
+
+
+def write_csv(path: Path, rows: Sequence[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not rows:
+        path.write_text("", encoding="utf-8")
+        return
+    fieldnames = list(rows[0].keys())
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def prepare_clean_dir(path: Path) -> None:
+    if path.exists():
+        _robust_rmtree(path)
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def _validate_lmcache_l2_path(path: Path, *, scenario_dir: Path) -> Path:
+    resolved_path = path.resolve()
+    resolved_scenario = scenario_dir.resolve()
+    if resolved_path == resolved_scenario or resolved_scenario not in resolved_path.parents:
+        raise RuntimeError(f"Refusing to clean unexpected LMCache L2 path: {resolved_path}")
+    return resolved_path
+
+
+def _robust_rmtree(path: Path, *, retries: int = 8, delay_s: float = 0.05) -> None:
+    """Remove a directory tree, retrying races with concurrent writers."""
+    resolved = path.resolve()
+    if not resolved.exists():
+        return
+    last_exc: OSError | None = None
+    for attempt in range(retries):
+        try:
+            shutil.rmtree(resolved)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 >= retries:
+                raise
+            time.sleep(delay_s * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
+
+
+def cleanup_lmcache_l2_fs(path: Path, *, scenario_dir: Path) -> bool:
+    if not path.exists():
+        return False
+    resolved_path = _validate_lmcache_l2_path(path, scenario_dir=scenario_dir)
+    try:
+        _robust_rmtree(resolved_path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def make_lmcache_env(args: argparse.Namespace, tmp_dir: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    env.setdefault("PYTHONHASHSEED", "0")
+    env.setdefault("LMCACHE_LOG_LEVEL", args.lmcache_log_level)
+    env.setdefault("PROMETHEUS_MULTIPROC_DIR", str(tmp_dir / "prometheus"))
+    Path(env["PROMETHEUS_MULTIPROC_DIR"]).mkdir(parents=True, exist_ok=True)
+    return env
+
+
+def tlrc_mode_json(args: argparse.Namespace) -> str:
+    payload: dict[str, Any] = {
+        "type": "tlrc",
+        "algorithm": args.algorithm,
+        "execution_mode": args.execution_mode,
+        "batched_codec_backend": args.batched_codec_backend,
+        "workspace_reuse": args.workspace_reuse,
+        "generate_report": bool(args.tlrc_generate_report),
+        "store_batch_chunks": args.tlrc_store_batch_chunks,
+        "retain_prefetched": args.prefetch_policy == "retain",
+    }
+    if args.batch_memory_fraction is not None:
+        payload["batch_memory_fraction"] = args.batch_memory_fraction
+    if args.codec_chunk_size is not None:
+        payload["codec_chunk_size"] = args.codec_chunk_size
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def format_gb_arg(value: int | float) -> str:
+    numeric = float(value)
+    if numeric.is_integer():
+        return str(int(numeric))
+    return str(numeric)
+
+
+def build_lmcache_mp_command(
+    args: argparse.Namespace,
+    *,
+    tlrc_enabled: bool,
+    l2_path: Path,
+) -> list[str]:
+    l2_adapter = {"type": "fs", "base_path": str(l2_path)}
+    cmd = [
+        sys.executable,
+        "-m",
+        "lmcache.v1.multiprocess.http_server",
+        "--http-host",
+        args.lmcache_http_host,
+        "--http-port",
+        str(args.lmcache_http_port),
+        "--host",
+        args.lmcache_host,
+        "--port",
+        str(args.lmcache_mp_port),
+        "--chunk-size",
+        str(args.lmcache_chunk_size),
+        "--l1-size-gb",
+        format_gb_arg(args.lmcache_l1_size_gb),
+        "--l1-init-size-gb",
+        format_gb_arg(args.lmcache_l1_size_gb),
+        "--eviction-policy",
+        args.lmcache_eviction_policy,
+        "--eviction-trigger-watermark",
+        str(args.lmcache_eviction_trigger_watermark),
+        "--eviction-ratio",
+        str(args.lmcache_eviction_ratio),
+        "--max-workers",
+        str(args.lmcache_max_workers),
+        "--max-gpu-workers",
+        str(args.lmcache_max_gpu_workers),
+        "--max-cpu-workers",
+        str(args.lmcache_max_cpu_workers),
+        "--l2-store-policy",
+        "default",
+        "--l2-prefetch-policy",
+        args.prefetch_policy,
+        "--l2-prefetch-max-in-flight",
+        "8",
+        "--l2-adapter",
+        json.dumps(l2_adapter, separators=(",", ":")),
+    ]
+    if tlrc_enabled:
+        cmd.extend(["--tlrc-mode", tlrc_mode_json(args)])
+    if args.disable_lmcache_prometheus_observability:
+        cmd.append("--disable-observability")
+    else:
+        cmd.append("--disable-logging")
+    return cmd
+
+
+def build_vllm_command(args: argparse.Namespace, model_dir: Path) -> list[str]:
+    kv_transfer_config = {
+        "kv_connector": "LMCacheMPConnector",
+        "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
+        "kv_role": "kv_both",
+        "kv_load_failure_policy": "recompute",
+        "kv_connector_extra_config": {
+            "lmcache.mp.host": f"tcp://{args.lmcache_connect_host}",
+            "lmcache.mp.port": args.lmcache_mp_port,
+            "lmcache.mp.mq_timeout": args.lmcache_mq_timeout_s,
+        },
+    }
+    cmd = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.cli.main",
+        "serve",
+        str(model_dir),
+        "--served-model-name",
+        args.served_model_name,
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        "--no-enable-prefix-caching",
+        "--language-model-only",
+        "--kv-transfer-config",
+        json.dumps(kv_transfer_config, separators=(",", ":")),
+    ]
+    if args.enforce_eager:
+        cmd.append("--enforce-eager")
+    if args.max_model_len is not None:
+        cmd.extend(["--max-model-len", str(args.max_model_len)])
+    if args.gpu_memory_utilization is not None:
+        cmd.extend(["--gpu-memory-utilization", str(args.gpu_memory_utilization)])
+    if args.tensor_parallel_size is not None:
+        cmd.extend(["--tensor-parallel-size", str(args.tensor_parallel_size)])
+    cmd.extend(args.server_extra_args)
+    return cmd
+
+
+def write_sglang_lmcache_config(
+    args: argparse.Namespace,
+    path: Path,
+) -> None:
+    lines = [
+        f"mp_host: {args.lmcache_connect_host}",
+        f"mp_port: {args.lmcache_mp_port}",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def build_sglang_command(
+    args: argparse.Namespace,
+    model_dir: Path,
+    *,
+    lmcache_config_path: Path,
+) -> list[str]:
+    cmd = [
+        sys.executable,
+        "-m",
+        "sglang.launch_server",
+        "--model-path",
+        str(model_dir),
+        "--served-model-name",
+        args.served_model_name,
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        "--enable-lmcache",
+        "--lmcache-config-file",
+        str(lmcache_config_path),
+        "--page-size",
+        str(args.sglang_page_size),
+    ]
+    if args.max_model_len is not None:
+        cmd.extend(["--context-length", str(args.max_model_len)])
+    if args.tensor_parallel_size is not None:
+        cmd.extend(["--tp-size", str(args.tensor_parallel_size)])
+    if args.mem_fraction_static is not None:
+        cmd.extend(["--mem-fraction-static", str(args.mem_fraction_static)])
+    cmd.extend(args.server_extra_args)
+    return cmd
+
+
+def read_engine_kv_capacity(args: argparse.Namespace, engine: str) -> dict[str, Any]:
+    result: dict[str, Any] = {"engine": engine, "source": "vllm:cache_config_info",
+                             "gpu_memory_utilization_override": args.gpu_memory_utilization,
+                             "records": [], "allocated_kv_bytes": None,
+                             "note": "Exact KV allocation bytes are not exposed here; do not derive them from token count for hybrid models"}
+    if engine != "vllm":
+        result["source"] = None
+        return result
+    try:
+        from prometheus_client.parser import text_string_to_metric_families
+        with urllib.request.urlopen(f"http://{args.host}:{args.port}/metrics", timeout=10) as response:
+            body = response.read().decode("utf-8")
+        for family in text_string_to_metric_families(body):
+            for sample in family.samples:
+                if sample.name != "vllm:cache_config_info":
+                    continue
+                record: dict[str, Any] = {"engine_index": sample.labels.get("engine"),
+                                          "cache_dtype": sample.labels.get("cache_dtype")}
+                for key, convert in (("num_gpu_blocks", int), ("block_size", int),
+                                     ("kv_cache_size_tokens", int), ("kv_cache_max_concurrency", float),
+                                     ("gpu_memory_utilization", float)):
+                    value = sample.labels.get(key)
+                    record[key] = None if value in (None, "None", "") else convert(value)
+                result["records"].append(record)
+        if not result["records"]:
+            result["unavailable_reason"] = "Engine did not expose cache_config_info"
+    except (OSError, ValueError, ImportError) as error:
+        result["unavailable_reason"] = str(error)
+    return result
+
+
+def load_tokenizer_for_counting(model_dir: Path, trust_remote_code: bool) -> Any:
+    try:
+        from transformers import AutoTokenizer
+    except Exception as exc:  # pragma: no cover
+        raise SystemExit(
+            "Missing Python dependency: transformers. Install it first, for example: pip install transformers"
+        ) from exc
+    return AutoTokenizer.from_pretrained(
+        str(model_dir),
+        local_files_only=True,
+        trust_remote_code=trust_remote_code,
+    )
+
+
+def run_engine_scenario(
+    args: argparse.Namespace,
+    *,
+    engine: Engine,
+    scenario: Scenario,
+    model_dir: Path,
+    prompts: Sequence[PromptRecord],
+    fill_prompts: Sequence[PromptRecord],
+    source_texts: Sequence[SourceText],
+    output_dir: Path,
+    tokenizer: Any,
+    prepared_mrc_batches: list[list[PromptRecord]] | None = None,
+) -> tuple[list[IterationMetric], list[RequestMetric], dict[str, Any]]:
+    tlrc_enabled = scenario == "tlrc"
+    scenario_dir = output_dir / args.token_pair_label / scenario
+    logs_dir = scenario_dir / "logs"
+    tmp_dir = scenario_dir / "tmp"
+    l2_path = scenario_dir / "lmcache_l2_fs"
+    prepare_clean_dir(scenario_dir)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    prepare_clean_dir(l2_path)
+
+    lmcache_proc: ManagedProcess | None = None
+    engine_proc: ManagedProcess | None = None
+    scenario_manifest: dict[str, Any] | None = None
+    env = os.environ.copy()
+    env.setdefault("PYTHONHASHSEED", "0")
+    if args.cuda_visible_devices:
+        env["CUDA_VISIBLE_DEVICES"] = args.cuda_visible_devices
+
+    try:
+        lmcache_env = make_lmcache_env(args, tmp_dir)
+        if args.cuda_visible_devices:
+            lmcache_env["CUDA_VISIBLE_DEVICES"] = args.cuda_visible_devices
+        lmcache_proc = ManagedProcess(
+            "lmcache",
+            build_lmcache_mp_command(
+                args,
+                tlrc_enabled=tlrc_enabled,
+                l2_path=l2_path,
+            ),
+            lmcache_env,
+            logs_dir / "lmcache.log",
+        )
+        lmcache_proc.start()
+        wait_for_url(
+            f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/healthcheck",
+            timeout_s=args.lmcache_startup_timeout_s,
+            process=lmcache_proc,
+            label="LMCache",
+        )
+
+        if engine == "vllm":
+            engine_cmd = build_vllm_command(args, model_dir)
+        elif engine == "sglang":
+            lmcache_config_path = scenario_dir / "lmcache_config.yaml"
+            write_sglang_lmcache_config(
+                args,
+                lmcache_config_path,
+            )
+            env["LMCACHE_CONFIG_FILE"] = str(lmcache_config_path)
+            engine_cmd = build_sglang_command(
+                args,
+                model_dir,
+                lmcache_config_path=lmcache_config_path,
+            )
+        else:  # pragma: no cover
+            raise ValueError(f"Unsupported engine: {engine}")
+
+        engine_proc = ManagedProcess(engine, engine_cmd, env, logs_dir / f"{engine}.log")
+        engine_proc.start()
+        wait_for_url(
+            f"http://{args.host}:{args.port}/v1/models",
+            timeout_s=args.engine_startup_timeout_s,
+            process=engine_proc,
+            label=engine,
+        )
+
+        engine_warmup_prompts = make_engine_warmup_prompt_records(args, tokenizer)
+        run_warmup_prompts(
+            args=args,
+            scenario=scenario,
+            engine=engine,
+            iteration=0,
+            prompts=engine_warmup_prompts,
+            base_url=f"http://{args.host}:{args.port}",
+            tokenizer=tokenizer,
+        )
+        settle_lmcache_storage(args)
+        warmup_cleanup = clear_lmcache_l1_after_engine_warmup(args)
+        engine_kv_capacity = read_engine_kv_capacity(args, engine)
+        write_json(scenario_dir / "engine_kv_capacity.json", engine_kv_capacity)
+
+        all_iter: list[IterationMetric] = []
+        all_req: list[RequestMetric] = []
+        validate_lmcache_metrics_available(
+            engine=engine,
+            scenario=scenario,
+            phase="baseline",
+            iteration=0,
+            status=warmup_cleanup.status,
+        )
+        validate_cold_storage_baseline(warmup_cleanup.status)
+        previous_lmcache_status = warmup_cleanup.status
+        previous_lmcache_status["benchmark_lookup_counters"] = read_lookup_counters(args, fresh_server=True)
+        continuous_started_at: float | None = None
+        continuous_ok_request_count = 0
+        mrc_batches = prepared_mrc_batches
+        if args.workload == "multi-round-chat" and mrc_batches is None:
+            raise ValueError("MRC trace must be prepared before starting serving processes")
+
+        def append_measured_pass(
+            *,
+            phase: str,
+            storage_mode: StorageMode,
+            iteration: int,
+            pass_prompts: Sequence[PromptRecord],
+            settle_after: bool,
+            notes: str,
+        ) -> None:
+            nonlocal previous_lmcache_status, continuous_ok_request_count
+            req_metrics, wall_ms = run_workload_batch(
+                args=args,
+                scenario=scenario,
+                engine=engine,
+                phase=phase,
+                iteration=iteration,
+                prompts=pass_prompts,
+                base_url=f"http://{args.host}:{args.port}",
+                tokenizer=tokenizer,
+                source_texts=source_texts,
+                prepared_mrc_batches=mrc_batches,
+            )
+            ok_request_count = sum(item.ok for item in req_metrics)
+            settle_result = settle_lmcache_storage(args) if settle_after else None
+            status = (
+                settle_result.status
+                if settle_result is not None
+                else None
+            )
+            if storage_mode == "quiescent":
+                assert settle_result is not None
+                committed_request_count: int | None = ok_request_count
+                committed_wall_ms: float | None = wall_ms + settle_result.elapsed_ms
+                storage_metric_scope = "quiescent_pass"
+            else:
+                continuous_ok_request_count += ok_request_count
+                if settle_result is None:
+                    committed_request_count = None
+                    committed_wall_ms = None
+                    storage_metric_scope = "continuous_progress"
+                else:
+                    assert continuous_started_at is not None
+                    committed_request_count = continuous_ok_request_count
+                    committed_wall_ms = (
+                        time.perf_counter() - continuous_started_at
+                    ) * 1000.0
+                    storage_metric_scope = "continuous_final"
+            if status is not None:
+                status["benchmark_lookup_counters"] = read_lookup_counters(args)
+                validate_lmcache_metrics_available(
+                    engine=engine,
+                    scenario=scenario,
+                    phase=phase,
+                    iteration=iteration,
+                    status=status,
+                )
+            all_req.extend(req_metrics)
+            with (output_dir / "requests.jsonl").open("a", encoding="utf-8") as handle:
+                for metric in req_metrics:
+                    handle.write(json.dumps(asdict(metric), ensure_ascii=False) + "\n")
+            all_iter.append(
+                aggregate_iteration(
+                    scenario=scenario,
+                    engine=engine,
+                    args=args,
+                    tlrc_enabled=tlrc_enabled,
+                    phase=phase,
+                    storage_mode=storage_mode,
+                    storage_metric_scope=storage_metric_scope,
+                    iteration=iteration,
+                    request_metrics=req_metrics,
+                    wall_ms=wall_ms,
+                    storage_settle_ms=(
+                        None if settle_result is None else settle_result.elapsed_ms
+                    ),
+                    storage_settle_poll_count=(
+                        None if settle_result is None else settle_result.poll_count
+                    ),
+                    committed_request_count=committed_request_count,
+                    committed_wall_ms=committed_wall_ms,
+                    lmcache_status=status,
+                    previous_lmcache_status=previous_lmcache_status,
+                    l2_path=l2_path if settle_result is not None else None,
+                    engine_pid=engine_proc.pid if settle_result is not None else None,
+                    lmcache_pid=(
+                        None
+                        if settle_result is None or lmcache_proc is None
+                        else lmcache_proc.pid
+                    ),
+                    notes=notes,
+                )
+            )
+            if status is not None:
+                with (output_dir / "telemetry.jsonl").open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"scenario": scenario, "phase": phase, "iteration": iteration,
+                                             "recorded_at_unix_ns": time.time_ns(),
+                                             "status": status}, ensure_ascii=False) + "\n")
+                previous_lmcache_status = status
+
+        if args.workload == "long-doc-qa":
+            if not fill_prompts:
+                raise RuntimeError(
+                    "long-doc-qa requires a non-empty measured fill round"
+                )
+            for iteration in range(1, args.iters + 1):
+                is_fill = iteration == 1
+                append_measured_pass(
+                    phase="fill" if is_fill else "reuse",
+                    storage_mode="quiescent",
+                    iteration=iteration,
+                    pass_prompts=fill_prompts if is_fill else prompts,
+                    settle_after=True,
+                    notes=(
+                        "measured document-prime round; storage is committed before "
+                        "the terminal status snapshot"
+                        if is_fill
+                        else "measured document-query reuse round; storage is "
+                        "committed before the terminal status snapshot"
+                    ),
+                )
+        elif args.workload == "multi-round-chat":
+            continuous_started_at = time.perf_counter()
+            for iteration in range(1, args.iters + 1):
+                final_iteration = iteration == args.iters
+                append_measured_pass(
+                    phase="continuous",
+                    storage_mode="continuous",
+                    iteration=iteration,
+                    pass_prompts=prompts,
+                    settle_after=final_iteration,
+                    notes=(
+                        "continuous MRC progress snapshot; asynchronous storage "
+                        "remains eligible to overlap the next pass"
+                        if not final_iteration
+                        else "final MRC pass followed by one storage drain; committed "
+                        "metrics cover the complete continuous window"
+                    ),
+                )
+        else:  # pragma: no cover
+            raise ValueError(f"Unsupported workload: {args.workload}")
+
+        storage_mode: StorageMode = (
+            "quiescent" if args.workload == "long-doc-qa" else "continuous"
+        )
+        scenario_manifest = {
+            "engine_kv_capacity": engine_kv_capacity,
+            "scenario": scenario,
+            "engine": engine,
+            "workload": args.workload,
+            "data_source": args.data_source,
+            "tlrc_enabled": tlrc_enabled,
+            "token_pair_label": args.token_pair_label,
+            "max_input_tokens": args.max_input_tokens,
+            "max_tokens": args.max_tokens,
+            "max_model_len": args.max_model_len,
+            "storage_mode": storage_mode,
+            "measured_pass_count": args.iters,
+            "engine_warmup_request_count": len(engine_warmup_prompts),
+            "engine_warmup_max_input_tokens": max(
+                prompt.input_tokens for prompt in engine_warmup_prompts
+            ),
+            "engine_warmup_below_lmcache_chunk": True,
+            "engine_warmup_l1_cleared": True,
+            "fill_prompt_count": len(fill_prompts),
+            "lmcache_log": path_for_record(logs_dir / "lmcache.log")
+            if lmcache_proc is not None
+            else None,
+            "engine_log": path_for_record(logs_dir / f"{engine}.log"),
+            "l2_path": path_for_record(l2_path),
+            "l2_fs_cleaned": False,
+        }
+        return all_iter, all_req, scenario_manifest
+    finally:
+        if engine_proc is not None:
+            engine_proc.stop()
+        if lmcache_proc is not None:
+            lmcache_proc.stop()
+        if not args.keep_lmcache_l2_fs:
+            try:
+                cleaned = cleanup_lmcache_l2_fs(l2_path, scenario_dir=scenario_dir)
+                if scenario_manifest is not None:
+                    scenario_manifest["l2_fs_cleaned"] = cleaned
+            except Exception as exc:
+                if scenario_manifest is not None:
+                    scenario_manifest["l2_fs_cleanup_error"] = str(exc)
+                print(f"Warning: failed to clean LMCache L2 FS at {l2_path}: {exc}", file=sys.stderr)
+
+
+def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    hidden = {"help": argparse.SUPPRESS}
+    parser.add_argument("--model-name", type=str, default=DEFAULT_MODEL_NAME)
+    parser.add_argument("--model-dir", type=str, default="model", **hidden)
+    parser.add_argument("--dataset-root", type=str, default="dataset", **hidden)
+    parser.add_argument("--dataset-repo", type=str, default=None, **hidden)
+    parser.add_argument("--dataset-path", type=str, default=None, help="Local dataset file path for ShareGPT/custom JSON/JSONL sources.")
+    parser.add_argument("--dataset-config", type=str, default=None, **hidden)
+    parser.add_argument("--source-manifest", type=str, default=None,
+                        help="Fixed prepared source JSON; required by real-data matrix cases")
+    parser.add_argument("--dataset-split", type=str, default=DEFAULT_DATASET_SPLIT, **hidden)
+    parser.add_argument(
+        "--workload",
+        choices=["long-doc-qa", "multi-round-chat"],
+        default="long-doc-qa",
+        help=(
+            "Request structure. long-doc-qa asks multiple questions over each "
+            "source document; multi-round-chat runs stateful chat sessions."
+        ),
+    )
+    parser.add_argument(
+        "--data-source",
+        choices=["synthetic", "scbench", "longbench", "sharegpt"],
+        default="synthetic",
+        help=(
+            "Text source for the workload. synthetic is LMCache-style controlled text; "
+            "scbench uses SharedContextBench; longbench uses LongBench-v2; "
+            "sharegpt uses ShareGPT conversation JSON for multi-round-chat."
+        ),
+    )
+    parser.add_argument("--sample-limit", type=positive_int, default=None,
+                        help="Source count; default one per SCBench task, otherwise eight")
+    parser.add_argument("--row-offset", type=nonnegative_int, default=0, **hidden)
+    parser.add_argument("--seed", type=int, default=42, **hidden)
+    parser.add_argument("--disable-dataset-shuffle", action="store_true", **hidden)
+    parser.add_argument("--prompt-fields", type=str, nargs="*", default=None, **hidden)
+    parser.add_argument("--min-input-tokens", type=nonnegative_int, default=0, **hidden)
+    parser.add_argument(
+        "--token-pairs",
+        dest="token_pair_specs",
+        type=str,
+        nargs="+",
+        default=list(DEFAULT_TOKEN_PAIR_SPECS),
+        help=(
+            "One or more '(max_input_tokens,max_output_tokens)' pairs. "
+            "Examples: --token-pairs '(32768,256),(8192,256)' or "
+            "--token-pairs '(32768,256)' '(8192,256)'."
+        ),
+    )
+    parser.add_argument("--temperature", type=float, default=0.0, **hidden)
+    parser.add_argument(
+        "--iters",
+        type=positive_int,
+        default=3,
+        help=(
+            "Exact number of measured passes. Long-doc-qa uses pass 1 for the "
+            "document fill and passes 2..N for quiescent reuse; multi-round-chat "
+            "uses all N passes in one continuous storage window. Engine warmup is "
+            "fixed, unmeasured, and cleared before pass 1."
+        ),
+    )
+    parser.add_argument("--request-concurrency", type=positive_int, default=1)
+    parser.add_argument("--prefetch-policy", choices=("default", "retain"), default="default",
+                        help="Native LMCache L2 policy, identical for raw and TLRC scenarios")
+    parser.add_argument("--request-timeout-s", type=positive_float, default=900.0, **hidden)
+    parser.add_argument("--no-stream", dest="stream", action="store_false", default=True, **hidden)
+    parser.add_argument("--trust-remote-code", action="store_true", **hidden)
+    parser.add_argument("--run-id", type=str, default=None, **hidden)
+    parser.add_argument("--output-dir", type=str, default=None, **hidden)
+    parser.add_argument("--host", type=str, default="127.0.0.1", **hidden)
+    parser.add_argument("--port", type=int, default=8000, **hidden)
+    parser.add_argument("--served-model-name", type=str, default=None, **hidden)
+    parser.add_argument("--cuda-visible-devices", type=str, default=None, **hidden)
+    parser.add_argument("--max-model-len", type=positive_int, default=None)
+    parser.add_argument("--context-window-limit", type=positive_int, default=131072,
+                        help="Maximum total prompt+output window; actual server window is sized from prepared inputs")
+    parser.add_argument("--longbench-target-tokens", type=positive_int, default=102400,
+                        help="Rank original LongBench bodies by distance to this token count")
+    parser.add_argument(
+        "--chat-template-margin-tokens",
+        type=nonnegative_int,
+        default=DEFAULT_CHAT_TEMPLATE_MARGIN_TOKENS,
+        **hidden,
+    )
+    parser.add_argument("--tensor-parallel-size", type=positive_int, default=None)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=None)
+    parser.add_argument("--mem-fraction-static", type=float, default=None)
+    parser.add_argument("--engine-startup-timeout-s", type=positive_float, default=900.0, **hidden)
+    parser.add_argument("--server-extra-args", nargs=argparse.REMAINDER, default=[], **hidden)
+
+    parser.add_argument(
+        "--ldqa-document-length",
+        type=nonnegative_int,
+        default=0,
+        help=(
+            "Synthetic document source size before full-request fitting. "
+            "0 uses 10000 synthetic tokens. Real document bodies are always preserved."
+        ),
+    )
+    parser.add_argument(
+        "--ldqa-query-per-document",
+        type=positive_int,
+        default=2,
+        help=(
+            "Minimum questions per source document. For SCBench rows with multi_turns, "
+            "up to --ldqa-max-queries-per-document turns are used when available."
+        ),
+    )
+    parser.add_argument(
+        "--ldqa-max-queries-per-document",
+        type=nonnegative_int,
+        default=0,
+        help=(
+            "Optional cap on questions per document when the source exposes multiple turns. "
+            "0 means no cap beyond the available turns."
+        ),
+    )
+    parser.add_argument(
+        "--ldqa-question-token-reserve",
+        type=nonnegative_int,
+        default=DEFAULT_LDQA_QUESTION_TOKEN_RESERVE,
+        help=(
+            "Synthetic-only body reserve when --ldqa-document-length is set. "
+            "Every complete templated request is also checked against the input cap."
+        ),
+    )
+    parser.add_argument("--ldqa-shuffle-policy", choices=["random", "tile"], default="tile", help="Request ordering: random or tile/round-by-round.")
+    parser.add_argument("--scbench-task-filter", nargs="+", default=list(DEFAULT_SCBENCH_TASKS),
+                        help="Explicit SCBench tasks; sample quotas are balanced across them")
+    parser.add_argument("--scbench-source-ids", nargs="*", default=[],
+                        help="Exact source IDs in one SCBench task; pass no values to use shortest-per-task selection")
+    parser.add_argument("--scbench-overflow-body-tokens", type=nonnegative_int, default=102400,
+                        help="Only over-budget SCBench requests: retain a body prefix up to this many tokens; 0 rejects overflow")
+    parser.add_argument(
+        "--scbench-samples-per-config",
+        type=nonnegative_int,
+        default=1,
+        help=(
+            "Per-task cap for SCBench sampling; default one shortest record per task. "
+            "0 removes the cap but still balances the selected tasks."
+        ),
+    )
+
+    parser.add_argument("--mrc-session-count", type=positive_int, default=None)
+    parser.add_argument("--mrc-rounds", type=positive_int, default=3)
+    parser.add_argument("--mrc-schedule-policy", choices=["round_robin", "session_burst", "random", "zipf"], default="round_robin", help="Controls chat reuse distance. round_robin matches multi-session serving; session_burst is a locality upper bound.")
+    parser.add_argument("--mrc-min-history-turns", type=nonnegative_int, default=1,
+                        help="Minimum original history pairs before the last measured ShareGPT rounds; all preceding pairs are retained")
+    parser.add_argument("--mrc-shared-prompt-length", type=nonnegative_int, default=2000)
+    parser.add_argument("--mrc-chat-history-length", type=nonnegative_int, default=0,
+                        help="Synthetic history source size; 0 fills the input budget while reserving all later turns")
+    parser.add_argument("--mrc-user-input-length", type=positive_int, default=50)
+    parser.add_argument("--sharegpt-min-turns", type=nonnegative_int, default=2, **hidden)
+
+    parser.add_argument("--lmcache-host", type=str, default="127.0.0.1", **hidden)
+    parser.add_argument("--lmcache-connect-host", type=str, default="127.0.0.1", **hidden)
+    parser.add_argument("--lmcache-mp-port", type=int, default=6555, **hidden)
+    parser.add_argument("--lmcache-http-host", type=str, default="127.0.0.1", **hidden)
+    parser.add_argument("--lmcache-http-port", type=int, default=8080, **hidden)
+    parser.add_argument("--lmcache-startup-timeout-s", type=positive_float, default=180.0, **hidden)
+    parser.add_argument("--lmcache-l1-size-gb", type=positive_float, default=20.0)
+    parser.add_argument("--lmcache-chunk-size", type=positive_int, default=256)
+    parser.add_argument("--lmcache-eviction-policy", choices=["LRU", "IsolatedLRU", "noop"], default="LRU", **hidden)
+    parser.add_argument("--lmcache-eviction-trigger-watermark", type=float, default=0.8, **hidden)
+    parser.add_argument("--lmcache-eviction-ratio", type=float, default=0.2, **hidden)
+    parser.add_argument("--lmcache-max-workers", type=positive_int, default=1, **hidden)
+    parser.add_argument("--lmcache-max-gpu-workers", type=positive_int, default=1, **hidden)
+    parser.add_argument("--lmcache-max-cpu-workers", type=positive_int, default=1, **hidden)
+    parser.add_argument("--lmcache-mq-timeout-s", type=positive_float, default=300.0, **hidden)
+    parser.add_argument("--lmcache-log-level", type=str, default="INFO", **hidden)
+    parser.add_argument(
+        "--disable-lmcache-prometheus-observability",
+        dest="disable_lmcache_prometheus_observability",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        **hidden,
+    )
+    parser.add_argument("--keep-lmcache-l2-fs", action="store_true", **hidden)
+
+    parser.add_argument("--algorithm", choices=["ans", "bitcomp", "zstd"], default="ans")
+    parser.add_argument("--codec-chunk-size", type=positive_int, default=None)
+    parser.add_argument("--execution-mode", choices=["sequential", "multi_stream"], default="multi_stream")
+    parser.add_argument(
+        "--batched-codec-backend",
+        choices=["low_level"],
+        default="low_level",
+        help=(
+            "TLRC batched codec backend for tlrc mode. "
+            "low_level "
+            "uses nvCOMP low-level batched APIs with tensor-internal subchunks."
+        ),
+    )
+    parser.add_argument("--workspace-reuse", type=int, choices=[0, 1], default=1, **hidden)
+    parser.add_argument("--batch-memory-fraction", type=float, default=None, **hidden)
+    parser.add_argument(
+        "--tlrc-store-batch-chunks",
+        type=positive_int,
+        default=16,
+        help=(
+            "How many chunks the MP store path gathers before one batched "
+            "tlrc compression call. GPU staging cost is "
+            "store_batch_chunks * one_raw_chunk_bytes."
+        ),
+    )
+    parser.add_argument(
+        "--tlrc-generate-report",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Enable TLRC report collection inside LMCache "
+            "tlrc mode. Diagnostic only; it adds synchronization "
+            "overhead and should not be used for final latency numbers."
+        ),
+    )
+
+    parser.add_argument("--sglang-page-size", type=positive_int, default=32, **hidden)
+    parser.add_argument("--enforce-eager", action="store_true", **hidden)
+    return parser
+
+
+def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
+    if args.sample_limit is None:
+        tasks = [args.dataset_config] if args.dataset_config else args.scbench_task_filter
+        args.sample_limit = ((len(args.scbench_source_ids) if args.scbench_source_ids else len(tasks))
+                             if args.data_source == "scbench" else 8)
+    args.model_dir = resolve_workspace_path(args.model_dir)
+    args.dataset_root = resolve_workspace_path(args.dataset_root)
+    args.dataset_repo_explicit = args.dataset_repo is not None
+    if args.dataset_repo is None:
+        if args.data_source == "scbench":
+            args.dataset_repo = DEFAULT_SCBENCH_REPO
+        elif args.data_source == "longbench":
+            args.dataset_repo = DEFAULT_DATASET_REPO
+        else:
+            args.dataset_repo = DEFAULT_DATASET_REPO
+    args.run_id = args.run_id or default_run_id()
+    args.served_model_name = args.served_model_name or args.model_name
+    args.token_pairs = parse_token_pairs(args.token_pair_specs)
+    if any(args.min_input_tokens > pair.max_input_tokens for pair in args.token_pairs):
+        raise ValueError("min-input-tokens exceeds the token-pair input cap")
+    if any(pair.max_input_tokens + pair.max_tokens + args.chat_template_margin_tokens > args.context_window_limit
+           for pair in args.token_pairs):
+        raise ValueError("Input/output token pair plus safety margin exceeds context-window-limit")
+    if args.ldqa_max_queries_per_document and args.ldqa_max_queries_per_document < args.ldqa_query_per_document:
+        raise ValueError("Maximum queries per document is smaller than the requested minimum")
+    if len(set(args.scbench_source_ids)) != len(args.scbench_source_ids):
+        raise ValueError("SCBench source IDs must be unique")
+    if args.data_source == "sharegpt" and args.workload != "multi-round-chat":
+        raise ValueError("--data-source sharegpt is intended for --workload multi-round-chat")
+    if args.data_source == "scbench" and args.dataset_split == DEFAULT_DATASET_SPLIT:
+        args.dataset_split = DEFAULT_SCBENCH_SPLIT
+    return args
+
+
+def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequence[Scenario]) -> int:
+    args = normalize_args(args)
+    model_dir = resolve_model_dir(args.model_dir, args.model_name)
+    output_dir = (
+        resolve_workspace_path(args.output_dir)
+        if args.output_dir is not None
+        else default_output_dir(args.model_name, args.run_id, engine)
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("requests.jsonl", "telemetry.jsonl"):
+        (output_dir / name).write_text("", encoding="utf-8")
+
+    tokenizer = load_tokenizer_for_counting(model_dir, args.trust_remote_code)
+
+    all_iterations: list[IterationMetric] = []
+    all_requests: list[RequestMetric] = []
+    scenario_manifests: list[dict[str, Any]] = []
+    prompt_sets: list[dict[str, Any]] = []
+    started_at = datetime.now().isoformat(timespec="seconds")
+
+    for token_pair in args.token_pairs:
+        runtime_args = make_token_pair_args(args, token_pair)
+        source_texts = load_source_texts(runtime_args, tokenizer)
+        prompts = load_prompt_records(runtime_args, model_dir, tokenizer, source_texts)
+        fill_prompts = (
+            make_ldqa_fill_prompt_records(runtime_args, tokenizer, source_texts)
+            if runtime_args.workload == "long-doc-qa"
+            else []
+        )
+        mrc_batches = build_mrc_batches(runtime_args, tokenizer, source_texts) if runtime_args.workload == "multi-round-chat" else None
+        for prompt in prompts + fill_prompts:
+            if count_messages_tokens(tokenizer, prompt.messages) != prompt.input_tokens:
+                raise ValueError("Prepared request token count changed before execution")
+        prepared_records = prompts + fill_prompts + [r for batch in (mrc_batches or []) for r in batch]
+        resolve_prepared_length_budget(runtime_args, model_dir, prepared_records)
+        prompt_sets.append(
+            {
+                "workload": runtime_args.workload,
+                "data_source": runtime_args.data_source,
+                "token_pair_label": runtime_args.token_pair_label,
+                "max_input_tokens": runtime_args.max_input_tokens,
+                "selection_input_cap_tokens": runtime_args.selection_input_cap_tokens,
+                "max_tokens": runtime_args.max_tokens,
+                "max_model_len": runtime_args.max_model_len,
+                "prompt_count": (
+                    (runtime_args.mrc_session_count or runtime_args.sample_limit)
+                    * runtime_args.mrc_rounds
+                    if runtime_args.workload == "multi-round-chat"
+                    else len(prompts)
+                ),
+                "source_count": len(source_texts),
+                "sources": [asdict(source) | {"text": ""} for source in source_texts],
+                "fill_prompt_count": len(fill_prompts),
+                "fill_prompts": [
+                    prompt_record_for_manifest(prompt) for prompt in fill_prompts
+                ],
+                "prompts": [prompt_record_for_manifest(prompt) for prompt in prompts],
+                "mrc_prompts": [prompt_record_for_manifest(prompt) for batch in (mrc_batches or []) for prompt in batch],
+                "input_preparation_version": 2,
+                "length_policy": ("longest complete record; last measured turns" if runtime_args.data_source == "sharegpt" else
+                                  "synthetic budget fitting" if runtime_args.data_source == "synthetic" else
+                                  "shortest/fixed original record; prefix-crop only overflow" if runtime_args.data_source == "scbench" else
+                                  "ranked original document; no crop"),
+            }
+        )
+        for scenario in scenarios:
+            print(f"[{engine}] token_pair={runtime_args.token_pair_label} scenario={scenario}")
+            iteration_metrics, request_metrics, scenario_manifest = run_engine_scenario(
+                runtime_args,
+                engine=engine,
+                scenario=scenario,
+                model_dir=model_dir,
+                prompts=prompts,
+                fill_prompts=fill_prompts,
+                source_texts=source_texts,
+                output_dir=output_dir,
+                tokenizer=tokenizer,
+                prepared_mrc_batches=mrc_batches,
+            )
+            all_iterations.extend(iteration_metrics)
+            all_requests.extend(request_metrics)
+            scenario_manifests.append(scenario_manifest)
+
+    runs_csv = output_dir / f"{engine}_lmcache_tlrc_runs.csv"
+    requests_csv = output_dir / f"{engine}_lmcache_tlrc_requests.csv"
+    manifest_path = output_dir / f"{engine}_lmcache_tlrc_manifest.json"
+    write_csv(runs_csv, [asdict(row) for row in all_iterations])
+    write_csv(output_dir / "runs.csv", [asdict(row) for row in all_iterations])
+    write_csv(requests_csv, [asdict(row) for row in all_requests])
+    manifest = {
+        "script": SCRIPT_PATH.name,
+        "runtime": runtime_info(),
+        "engine": engine,
+        "model_name": args.model_name,
+        "model_dir": path_for_record(model_dir),
+        "dataset_repo": args.dataset_repo,
+        "dataset_root": path_for_record(args.dataset_root),
+        "run_id": args.run_id,
+        "started_at": started_at,
+        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "output_dir": path_for_record(output_dir),
+        "runs_csv": path_for_record(runs_csv),
+        "requests_csv": path_for_record(requests_csv),
+        "token_pairs": [asdict(pair) for pair in args.token_pairs],
+        "prompt_sets": prompt_sets,
+        "args": {
+            key: manifest_arg_value(value)
+            for key, value in vars(args).items()
+            if key != "server_extra_args"
+        },
+        "server_extra_args": args.server_extra_args,
+        "scenarios": scenario_manifests,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"Wrote {runs_csv}")
+    print(f"Wrote {requests_csv}")
+    print(f"Wrote {manifest_path}")
+    missing_usage = sum(row.ok and row.output_tokens is None for row in all_requests)
+    missing_lookup = sum(row.storage_mode == "quiescent" and row.lookup_requested_tokens_delta is None
+                         or row.storage_metric_scope == "continuous_final" and row.lookup_requested_tokens_delta is None
+                         for row in all_iterations) if not args.disable_lmcache_prometheus_observability else 0
+    if missing_usage:
+        print(f"Incomplete token accounting: {missing_usage} successful responses omitted completion usage", file=sys.stderr)
+    if missing_lookup:
+        print(f"Incomplete lookup accounting: {missing_lookup} committed windows lack reliable token counters", file=sys.stderr)
+    return 1 if missing_usage or missing_lookup or any(not row.ok for row in all_requests) else 0

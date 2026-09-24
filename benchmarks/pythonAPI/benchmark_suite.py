@@ -14,6 +14,7 @@ import traceback
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.experiment_utils import append_jsonl, cool_gpu, fatal_gpu_error, runtime_info, write_csv, write_json
+from common.experiment_utils import REPRESENTATION_CHOICES
 from benchmark_snapshots import export_kv_snapshot
 import benchmark_common as cm
 import benchmark_weight as weight
@@ -60,6 +61,8 @@ def rechunk(sample, chunk_tokens: int, directory: Path):
 def main() -> int:
     bundle = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     root, cases = Path(bundle["root"]), bundle["cases"]
+    if any(case["representation"] not in REPRESENTATION_CHOICES for case in cases):
+        raise ValueError("microbenchmark representations must be raw or tlr")
     first = cases[0]
     torch.cuda.set_device(first["gpu"])
     device = torch.device("cuda", first["gpu"])
@@ -156,7 +159,7 @@ def main() -> int:
                             if case["representation"] == "raw":
                                 rows = [weight.run_one_raw_flow(model_dir=model_dir, **common)]
                             else:
-                                rows = weight.run_one_bftc_flow(**common, algorithm_name=case["algorithm"],
+                                rows = weight.run_one_tlrc_flow(**common, algorithm_name=case["algorithm"],
                                     chunk_size_override=case["codec_chunk_size"], execution_mode="multi_stream",
                                     batched_codec_backend="low_level", package_loader="cpp_mmap")
                         else:

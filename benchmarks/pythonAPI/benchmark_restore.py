@@ -1,4 +1,4 @@
-"""Local checkpoint -> temporary BFTCPK01 -> measured synchronous restore.
+"""Local checkpoint -> temporary TLRPK001 -> measured synchronous restore.
 
 No downloads/services. Archive creation/loading, mmap prefault, output allocation,
 verification and pool cleanup are outside decode-into timing. Temporary archives
@@ -17,7 +17,7 @@ import tempfile
 import time
 from typing import Any
 
-import bftc
+import tlrc
 import torch
 from safetensors import safe_open
 
@@ -31,7 +31,7 @@ def emit(row: dict[str, Any]) -> None:
 
 def cleanup_cuda() -> None:
     gc.collect()
-    bftc.shutdown_workspace_pool()
+    tlrc.shutdown_workspace_pool()
     torch.cuda.empty_cache()
     torch.cuda.synchronize()
 
@@ -99,7 +99,7 @@ def main() -> int:
     if args.order == "float32_first":
         source = dict(sorted(source.items(), key=lambda item: item[1].dtype != torch.float32))
     raw_bytes = sum(value.numel() * value.element_size() for value in source.values())
-    scheduler = bftc.SchedulerOptions()
+    scheduler = tlrc.SchedulerOptions()
     scheduler.workspace_reuse = 1
     scheduler.batch_memory_fraction = args.fraction
     scheduler.input_staging_window_bytes = args.window_mib * 1024**2
@@ -112,23 +112,23 @@ def main() -> int:
     summaries = []
     any_failed = False
     for mode in args.modes:
-        with tempfile.TemporaryDirectory(prefix="bftc-restore-") as directory:
+        with tempfile.TemporaryDirectory(prefix="tlrc-restore-") as directory:
             root = Path(directory).resolve()
-            archive = root / "weights.bftc"
+            archive = root / "weights.tlr"
             package = loaded = compressed = result = outputs = None
             try:
                 begin = time.perf_counter()
-                compressed = bftc.tensors_split_compress(source, compression_mode=mode,
+                compressed = tlrc.encode(source, compression_mode=mode,
                     scheduler=scheduler, output_location="cpu", generate_report=False)
                 compress_ms = (time.perf_counter() - begin) * 1000
-                saved = bftc.save_compression_package_to_file(compressed.package, archive,
+                saved = tlrc.save_tlr_package_to_file(compressed.package, archive,
                     collect_io_metrics=True, return_result=True)
                 emit({"kind": "archive_created", "mode": mode, "path": str(archive),
                       "file_bytes": saved.file_bytes, "compress_ms": compress_ms,
                       "save_ms": saved.total_wall_ms})
                 compressed = None
                 cleanup_cuda()
-                loaded = bftc.load_compression_package_from_file(archive, target="host_mmap",
+                loaded = tlrc.load_tlr_package_from_file(archive, target="host_mmap",
                     collect_io_metrics=True, return_result=True)
                 package = loaded.package
                 # Touch every mapped page before timing. Disk/page-fault latency
@@ -158,7 +158,7 @@ def main() -> int:
                                        "tensor_order": args.order}
                             begin = time.perf_counter()
                             try:
-                                result = bftc.tensors_decompress_merge(package, outputs=outputs,
+                                result = tlrc.decode(package, outputs=outputs,
                                     scheduler=scheduler, generate_report=True)
                                 wall_ms = (time.perf_counter() - begin) * 1000
                                 row = {"kind": "sample", **context, "wall_ms": wall_ms, **metrics(result)}

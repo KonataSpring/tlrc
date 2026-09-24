@@ -286,7 +286,7 @@ class PrefetchController(StorageControllerInterface):
         adapter_descriptors: list[AdapterDescriptor],
         policy: PrefetchPolicy,
         max_in_flight: int = 8,
-        bftc_controller: "L1CompressionController | None" = None,
+        tlrc_controller: "L1CompressionController | None" = None,
     ) -> None:
         self._l1_manager = l1_manager
         self._l2_adapters: dict[int, L2AdapterInterface] = {
@@ -298,7 +298,7 @@ class PrefetchController(StorageControllerInterface):
         }
         self._policy = policy
         self._max_in_flight = max_in_flight
-        self._bftc_controller = bftc_controller
+        self._tlrc_controller = tlrc_controller
 
         # Adapters that are being drained and will be removed after all
         # the in-flight operations are done.
@@ -317,10 +317,10 @@ class PrefetchController(StorageControllerInterface):
         # Shadow counters for status reporting (updated in background loop)
         self._status_in_flight_count: int = 0
         self._status_pending_count: int = 0
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         self._status_in_flight_high_watermark: int = 0
         self._status_pending_high_watermark: int = 0
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         self._status_lookup_phase_count: int = 0
         self._status_load_phase_count: int = 0
 
@@ -534,10 +534,10 @@ class PrefetchController(StorageControllerInterface):
             "submission_queue_size": submission_queue_size,
             "pending_queue_size": self._status_pending_count,
             "in_flight_request_count": self._status_in_flight_count,
-            # ------------------for lmcache+bftc------------------
+            # ------------------for lmcache+tlrc------------------
             "pending_queue_high_watermark": self._status_pending_high_watermark,
             "in_flight_request_high_watermark": (self._status_in_flight_high_watermark),
-            # ------------------for lmcache+bftc------------------
+            # ------------------for lmcache+tlrc------------------
             "lookup_phase_count": self._status_lookup_phase_count,
             "load_phase_count": self._status_load_phase_count,
             "completed_results_count": completed_results_count,
@@ -823,12 +823,12 @@ class PrefetchController(StorageControllerInterface):
             self._submission_queue = []
         self._pending_queue.extend(items)
         self._status_pending_count += len(items)
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
         self._status_pending_high_watermark = max(
             self._status_pending_high_watermark,
             self._status_pending_count,
         )
-        # ------------------for lmcache+bftc------------------
+        # ------------------for lmcache+tlrc------------------
 
     def _start_pending_requests(self) -> None:
         """Start pending requests up to the max in-flight limit."""
@@ -979,12 +979,12 @@ class PrefetchController(StorageControllerInterface):
             if adapter_id not in self._draining
         ]
         lookup_results = request.lookup_results
-        if self._bftc_controller is not None:
+        if self._tlrc_controller is not None:
             # Reject missing/invalid lengths before policy selection; preserve
             # the original lock bitmaps so all lookup locks are still released.
             lookup_results = {}
             max_sizes = {
-                gid: self._bftc_controller.max_serialized_size(layout)
+                gid: self._tlrc_controller.max_serialized_size(layout)
                 for gid, layout in request.group_layout_descs.items()
             }
             for adapter_idx, bitmap in request.lookup_results.items():
@@ -1005,7 +1005,7 @@ class PrefetchController(StorageControllerInterface):
             lookup_results,
             routing_descriptors,
         )
-        if self._bftc_controller is not None:
+        if self._tlrc_controller is not None:
             for adapter_idx, bitmap in load_plan.items():
                 for i in bitmap.get_indices_list():
                     size = request.lookup_object_sizes[adapter_idx][i]
@@ -1126,12 +1126,12 @@ class PrefetchController(StorageControllerInterface):
         for gid, group_iter in groupby(by_group, key=attrgetter("object_group_id")):
             group_keys = list(group_iter)
             gld = request.group_layout_descs[gid]
-            if self._bftc_controller is not None:
+            if self._tlrc_controller is not None:
                 gr = self._l1_manager.reserve_write_new_with_layouts(
                     keys=group_keys,
                     is_temporary=[not retention_map[k] for k in group_keys],
                     layout_descs=[
-                        self._bftc_controller.serialized_layout(
+                        self._tlrc_controller.serialized_layout(
                             request.load_object_sizes[k], gld
                         )
                         for k in group_keys
@@ -1392,14 +1392,14 @@ class PrefetchController(StorageControllerInterface):
         loaded_set = set(loaded_keys)
         failed_keys = [k for k in request.write_reserved_keys if k not in loaded_set]
 
-        if loaded_keys and self._bftc_controller is not None:
+        if loaded_keys and self._tlrc_controller is not None:
             validated = Bitmap(num_keys)
             for i, key in enumerate(request.keys):
                 if key not in loaded_set:
                     continue
                 storage = request.write_reserved_objs[key]
                 try:
-                    wrapped = self._bftc_controller.wrap_prefetched_blob(
+                    wrapped = self._tlrc_controller.wrap_prefetched_blob(
                         storage, request.group_layout_descs[key.object_group_id]
                     )
                     if not self._l1_manager.replace_write_locked_object(
@@ -1408,7 +1408,7 @@ class PrefetchController(StorageControllerInterface):
                         raise RuntimeError("cannot install validated compressed object")
                     validated.set(i)
                 except Exception:
-                    logger.exception("Invalid BFTC prefetch object for %s", key)
+                    logger.exception("Invalid TLRC prefetch object for %s", key)
             result_bitmap = validated
             loaded_keys = result_bitmap.gather(request.keys)
             loaded_set = set(loaded_keys)
@@ -1442,7 +1442,7 @@ class PrefetchController(StorageControllerInterface):
 
         # Clean up failed keys
         if failed_keys:
-            if self._bftc_controller is not None:
+            if self._tlrc_controller is not None:
                 l1_mgr.discard_new_write_reservations(failed_keys)
             else:
                 l1_mgr.finish_write(failed_keys)
@@ -1571,7 +1571,7 @@ class PrefetchController(StorageControllerInterface):
         for request in self._in_flight_requests.values():
             if request.phase == PrefetchPhase.PLAN_AND_LOAD:
                 if request.write_reserved_keys:
-                    if self._bftc_controller is not None:
+                    if self._tlrc_controller is not None:
                         l1_mgr.discard_new_write_reservations(
                             request.write_reserved_keys
                         )

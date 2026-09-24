@@ -267,7 +267,7 @@ def transformers_checkpoint_view(
         flush=True,
     )
     shard_paths = {path.resolve() for path in manifest.shards}
-    with tempfile.TemporaryDirectory(prefix="bftc-tlr-model-") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="tlrc-tlr-model-") as temp_dir:
         view_dir = Path(temp_dir)
         for source in model_dir.iterdir():
             if source.name in {".cache", "model.safetensors.index.json"}:

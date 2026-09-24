@@ -13,11 +13,12 @@ import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+REPRESENTATION_CHOICES = ("raw", "tlr")
 
 
 def runtime_info() -> dict:
     versions = {}
-    for package in ("torch", "transformers", "bftc", "bitfaith-tensor-compress", "lmcache", "vllm", "sglang"):
+    for package in ("torch", "transformers", "tlrc", "lmcache", "vllm", "sglang"):
         try:
             versions[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
@@ -139,7 +140,7 @@ def device_monitor(gpu: int, path: Path):
         "sampled_device_used_peak_bytes": max(samples) if samples else None,
         "exact_peak": False})
 
-MATRIX_MANIFEST_SCHEMA_VERSION = 1
+MATRIX_MANIFEST_SCHEMA_VERSION = 2
 
 
 def validate_matrix_manifest(manifest: dict) -> None:
@@ -148,4 +149,4 @@ def validate_matrix_manifest(manifest: dict) -> None:
             or type(manifest.get("schema_version")) is not int
             or manifest["schema_version"] != MATRIX_MANIFEST_SCHEMA_VERSION
             or "benchmark_source_digest" in manifest):
-        raise ValueError("Matrix manifest requires schema_version=1 without a source digest; start a new run")
+        raise ValueError("Matrix manifest requires schema_version=2 without a source digest; start a new run")
