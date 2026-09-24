@@ -18,7 +18,7 @@ benchmarks/
 dataset/
 model/
 ref/
-tmp/
+.tmp/
 
 # Python and test caches
 **/__pycache__/
@@ -46,6 +46,8 @@ _skbuild/
 wheelhouse/
 **/CMakeFiles/
 **/CMakeCache.txt
+**/CTestTestfile.cmake
+**/Testing/
 **/cmake_install.cmake
 **/compile_commands.json
 **/.ninja_*

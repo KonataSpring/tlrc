@@ -179,18 +179,10 @@ build = "cp3*-manylinux_x86_64 cp3*-manylinux_aarch64"
 # is what would otherwise drag torch forward during the wheel install.
 before-all = "grep -oE 'torch==[0-9][0-9.]*' /project/pyproject.toml | head -1 > /project/cibw-constraints.txt && cat /project/cibw-constraints.txt"
 
-# see https://developer.nvidia.com/cuda-gpus for compute capabilities
-# "CUDA-Enabled Datacenter Products"
-# 7.5:  T4
-# 8.0:  A100, A30
-# 8.6:  A40, A10, A16, A2
-# 8.9:  L4, L40, L40S
-# 9.0:  GH200, H200, H100
-# 10.0: GB200, B200; also GB300, B300 (sm_103) via the SM100 family / forward-compat
-# 11.0: Thor (SM110)
-# 12.0: RTX 50-series, RTX Pro; DGX Spark / GB10 (sm_121) via the SM120 family
-# CUDA 13 dropped support for compute capability 7.0 (Volta).
-environment = {TORCH_CUDA_ARCH_LIST = "7.5;8.0;8.6;8.9;9.0;10.0;11.0;12.0", ENABLE_CXX11_ABI = "1", PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cu130", PIP_CONSTRAINT = "/project/cibw-constraints.txt"}
+# The project CUDA profile uses nvcc -arch=all by default. Do not export an
+# architecture limit into dependency installs; explicit subsets are local to
+# LMCache source builds via TORCH_CUDA_ARCH_LIST (for example 8.6;9.0+PTX).
+environment = {ENABLE_CXX11_ABI = "1", PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cu130", PIP_CONSTRAINT = "/project/cibw-constraints.txt"}
 
 # Use the PyTorch manylinux image version '2_28' that contains CUDA 13.0
 manylinux-x86_64-image = "docker.io/pytorch/manylinux2_28-builder:cuda13.0"

@@ -36,13 +36,10 @@ FROM nvcr.io/nvidia/pytorch:${NGC_PYTORCH_TAG}
 ARG TARGETARCH
 ARG NVIDIA_DOWNLOAD_BASE_URL=https://developer.download.nvidia.com
 
-# CUDA architectures to compile for. RTX 3090 and RTX A6000 are both Ampere
-# GA102 (CC 8.6), so a single arch is enough by default. Override on
-# `docker build` with `--build-arg TLRC_CUDA_ARCHS="80;86;89;90"` to
-# widen coverage. Avoid `native` for normal Docker builds: the standard build
-# path does not expose GPUs to the build container, and `native` would then
-# resolve against zero GPUs and fall back to nvcc's baseline sm_75.
-ARG TLRC_CUDA_ARCHS="86"
+# Compile all targets supported by the CUDA 13 nvcc, without detecting a GPU.
+# Narrow only TLRC with e.g. --build-arg TLRC_CUDA_ARCHS="86;90".
+ARG TLRC_CUDA_ARCHS="all"
+ARG TLRC_BUILD_JOBS=4
 ARG PYTEST_VERSION=8.4.2
 
 # nvCOMP CUDA 13 tarball pinned to a known-good release. Bump these values
@@ -98,7 +95,7 @@ RUN set -eux \
 
 # 3) Expose nvCOMP to CMake (find_package) and the dynamic linker.
 ENV nvcomp_DIR=/opt/nvcomp/lib/cmake/nvcomp
-ENV CMAKE_PREFIX_PATH=/opt/nvcomp:${CMAKE_PREFIX_PATH}
+ENV CMAKE_PREFIX_PATH=/opt/nvcomp
 ENV LD_LIBRARY_PATH=/opt/nvcomp/lib:${LD_LIBRARY_PATH}
 
 # 4) Python build helpers required by tlrc's scikit-build-core setup.
@@ -109,31 +106,28 @@ RUN pip install scikit-build-core "cmake>=3.24" ninja "pybind11>=2.12" "pytest==
 WORKDIR /opt/tlrc_src
 COPY . /opt/tlrc_src
 
-# 6) Build & install the C++ core into /usr/local so downstream
-#    `find_package(tlrc CONFIG REQUIRED)` works out of the box.
-RUN cmake -S . -B build -G Ninja \
+# 6) Install core + ATen and always compile CTest programs, without running them.
+# GoogleTest is fetched and verified by the test CMake project.
+RUN torch_prefix="$(python -c 'import torch; print(torch.utils.cmake_prefix_path)')" \
+    && cmake -S . -B /opt/tlrc/build/core -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH="${torch_prefix};/opt/nvcomp" \
+        -DCMAKE_DISABLE_FIND_PACKAGE_GTest=ON \
         -DTLRC_CUDA_ARCHITECTURES="${TLRC_CUDA_ARCHS}" \
-    && cmake --build build -j"$(nproc)" \
-    && cmake --install build --prefix /usr/local \
-    && rm -rf build
+        -DTLRC_BUILD_ATEN_ADAPTER=ON -DTLRC_BUILD_TESTS=ON \
+    && cmake --build /opt/tlrc/build/core --parallel "${TLRC_BUILD_JOBS}" \
+    && cmake --install /opt/tlrc/build/core --prefix /usr/local
 
 # 7) Build & install the PyTorch bindings against the preinstalled torch.
 RUN cd python \
     && pip install --no-build-isolation --no-deps \
-        --config-settings=cmake.define.TLRC_CUDA_ARCHITECTURES="${TLRC_CUDA_ARCHS}" . \
+        --config-settings=cmake.define.TLRC_CUDA_ARCHITECTURES="${TLRC_CUDA_ARCHS}" \
+        --config-settings=cmake.define.TLRC_BUILD_ATEN_ADAPTER=OFF \
+        --config-settings=cmake.define.TLRC_BUILD_TESTS=OFF . \
     && cd .. \
     && rm -rf python/build
 
-# 8) CPU-only regression checks against the installed extension. GPU validation
-# must run in a GPU-enabled container, with pytest --require-cuda.
-RUN --network=none mkdir -p /opt/tlrc/test-results \
-    && CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest \
-        -q -x -ra --strict-markers -m "not cuda" \
-        -c /opt/tlrc_src/python/pyproject.toml \
-        --junitxml=/opt/tlrc/test-results/cpu-core.xml /opt/tlrc_src/python/tests \
-    && echo "TLRC CPU pytest passed; CUDA tests were not run."
-
-# 9) Default to /workspace so users can mount their benchmark / model dirs there.
+# 8) Tests are user-invoked at runtime; building this image does not run them.
+# Default to /workspace so users can mount benchmark/model directories there.
 WORKDIR /workspace
 CMD ["/bin/bash"]

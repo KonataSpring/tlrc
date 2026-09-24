@@ -37,7 +37,7 @@ def test_config_rejection(kwargs):
         TlrcModeConfig.from_dict(kwargs)
 
 
-def test_named_integration_contract_and_old_configuration_rejected():
+def test_named_integration_contract_and_unknown_configuration():
     from lmcache.v1.distributed.config import (
         StorageManagerConfig, get_arg_parser, parse_args, parse_args_to_config,
     )
@@ -45,16 +45,14 @@ def test_named_integration_contract_and_old_configuration_rejected():
     assert parse_args(base).tlrc_mode is None
     enabled = parse_args(base + ["--tlrc-mode", '{"type":"tlrc"}'])
     assert enabled.tlrc_mode.type == "tlrc"
-    with pytest.raises(ValueError, match="type"):
-        TlrcModeConfig.from_dict({"type": "bftc"})
     with pytest.raises(TypeError):
-        StorageManagerConfig(bftc_mode=None)
+        StorageManagerConfig(unknown_mode=None)
     with pytest.raises(SystemExit):
-        get_arg_parser().parse_args(base + ["--bftc-mode", "{}"])
+        get_arg_parser().parse_args(base + ["--unknown-mode", "{}"])
     args = get_arg_parser().parse_args(base)
-    args.bftc_mode = None
-    with pytest.raises(ValueError, match="bftc_mode"):
-        parse_args_to_config(args)
+    # Storage conversion also consumes namespaces shared with other modules.
+    args.other_module_option = None
+    assert parse_args_to_config(args).tlrc_mode is None
 
 
 def test_unsupported_storage_and_serde(monkeypatch):

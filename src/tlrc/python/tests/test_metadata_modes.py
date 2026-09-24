@@ -85,7 +85,7 @@ def both_package():
     (16, 5, "version"),  # Package metadata version.
     (20, 99, "compression_mode"),
 ])
-def test_binary_metadata_rejects_old_versions_and_invalid_mode(both_package, offset, value, message):
+def test_binary_metadata_rejects_unsupported_versions_and_mode(both_package, offset, value, message):
     binary = bytearray(tlrc.serialize_tlr_package_meta_binary(both_package.meta))
     struct.pack_into("<I", binary, offset, value)
     with pytest.raises(ValueError, match=message):

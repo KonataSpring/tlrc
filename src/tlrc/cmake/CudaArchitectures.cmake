@@ -1,0 +1,68 @@
+include_guard(GLOBAL)
+
+# Project-owned CUDA code is portable across the compiler's supported targets.
+# This choice never probes visible GPUs and does not rebuild imported dependencies.
+set(TLRC_CUDA_ARCHITECTURES "all" CACHE STRING
+  "TLRC CUDA targets: all, or a semicolon-separated list of nvcc SM numbers")
+if(NOT TLRC_CUDA_ARCHITECTURES STREQUAL "all")
+  if(NOT TLRC_CUDA_ARCHITECTURES)
+    message(FATAL_ERROR "TLRC_CUDA_ARCHITECTURES must be all or explicit SM numbers")
+  endif()
+  foreach(_tlrc_code IN LISTS TLRC_CUDA_ARCHITECTURES)
+    if(NOT _tlrc_code MATCHES "^[0-9][0-9]+$")
+      message(FATAL_ERROR "Invalid TLRC CUDA target '${_tlrc_code}'; use all or SM numbers such as 86;90")
+    endif()
+  endforeach()
+endif()
+
+function(tlrc_torch_metadata_architectures output)
+  if(TLRC_CUDA_ARCHITECTURES STREQUAL "all")
+    execute_process(COMMAND "${CMAKE_CUDA_COMPILER}" --list-gpu-code
+      RESULT_VARIABLE status OUTPUT_VARIABLE codes ERROR_VARIABLE error
+      OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(NOT status EQUAL 0)
+      message(FATAL_ERROR "Cannot query nvcc CUDA targets: ${error}")
+    endif()
+    string(REGEX MATCHALL "sm_[0-9]+" codes "${codes}")
+    list(TRANSFORM codes REPLACE "^sm_" "")
+  else()
+    set(codes ${TLRC_CUDA_ARCHITECTURES})
+  endif()
+  if(NOT codes)
+    message(FATAL_ERROR "TLRC_CUDA_ARCHITECTURES must be all or explicit SM numbers")
+  endif()
+  set(result)
+  foreach(code IN LISTS codes)
+    string(REGEX REPLACE "^([0-9]+)([0-9])$" "\\1.\\2" capability "${code}")
+    list(APPEND result "${capability}")
+  endforeach()
+  set(${output} "${result}" PARENT_SCOPE)
+endfunction()
+
+# Torch's CMake metadata injects its own -gencode flags and disables CMake's
+# target architecture property. Import its headers/libraries, then let TLRC's
+# target property remain the sole source of CUDA code-generation targets.
+# The temporary CMake variable is not an environment override for other builds.
+macro(tlrc_find_torch)
+  tlrc_torch_metadata_architectures(_tlrc_torch_architectures)
+  set(_tlrc_had_torch_architectures FALSE)
+  if(DEFINED TORCH_CUDA_ARCH_LIST)
+    set(_tlrc_had_torch_architectures TRUE)
+    set(_tlrc_saved_torch_architectures "${TORCH_CUDA_ARCH_LIST}")
+  endif()
+  set(TORCH_CUDA_ARCH_LIST "${_tlrc_torch_architectures}")
+  find_package(Torch REQUIRED)
+  foreach(_tlrc_arch_flag IN LISTS NVCC_FLAGS_EXTRA)
+    string(REPLACE " ${_tlrc_arch_flag}" "" CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS}")
+  endforeach()
+  if(NVCC_FLAGS_EXTRA)
+    list(REMOVE_ITEM CUDA_NVCC_FLAGS ${NVCC_FLAGS_EXTRA})
+  endif()
+  set(CMAKE_CUDA_ARCHITECTURES "${TLRC_CUDA_ARCHITECTURES}")
+  if(_tlrc_had_torch_architectures)
+    set(TORCH_CUDA_ARCH_LIST "${_tlrc_saved_torch_architectures}")
+  else()
+    unset(TORCH_CUDA_ARCH_LIST)
+  endif()
+  message(STATUS "TLRC CUDA code-generation targets: ${TLRC_CUDA_ARCHITECTURES}")
+endmacro()

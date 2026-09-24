@@ -62,7 +62,8 @@ if(NOT TORCH_LIBDIR_RESULT EQUAL 0)
 endif()
 
 find_package(pybind11 CONFIG REQUIRED)
-find_package(Torch REQUIRED)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/CudaArchitectures.cmake")
+tlrc_find_torch()
 
 set(TLRC_LIBTORCH_PYTHON_LIBRARY "")
 execute_process(

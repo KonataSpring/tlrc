@@ -21,11 +21,10 @@ def test_enum_parser_only_accepts_members(enum_type):
             enum_value(enum_type, invalid)
 
 
-def test_reserved_values_and_adapter_attributes_rejected():
-    assert not hasattr(tlrc.BatchedCodecBackend, "HIGH_LEVEL")
+def test_scheduler_domains_and_reserved_values():
+    assert set(tlrc.BatchedCodecBackend.__members__) == {"LOW_LEVEL"}
     assert int(tlrc.BatchedCodecBackend.LOW_LEVEL.value) == 1
-    assert not hasattr(tlrc.ExecutionMode, "SINGLE_STREAM")
-    assert not hasattr(tlrc.SchedulerOptions(), "max_concurrent_streams")
+    assert set(tlrc.ExecutionMode.__members__) == {"SEQUENTIAL", "MULTI_STREAM"}
     with pytest.raises(ValueError):
         enum_value(tlrc.ExecutionMode, tlrc.ExecutionMode(1))
     with pytest.raises(ValueError):

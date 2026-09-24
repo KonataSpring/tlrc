@@ -130,7 +130,7 @@ LowLevelDecompressDescriptorStats build_low_level_decompress_descriptors(
 
 } // namespace
 
-PendingBatchedDecompression launch_decompress_device_buffers_batched_low_level(
+std::shared_ptr<PendingBatchedDecompressionImpl> launch_decompress_device_buffers_batched_low_level(
     const BatchedCompressedBuffer& compressed,
     const std::vector<BatchedOutputBufferView>& outputs,
     const std::vector<std::size_t>& uncompressed_bytes,
@@ -174,9 +174,7 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_low_level(
   if (descriptor_stats.num_chunks == 0) {
     impl->completed_sync = true;
     impl->finalized = true;
-    PendingBatchedDecompression pending;
-    pending.impl = std::move(impl);
-    return pending;
+    return impl;
   }
 
   const std::size_t num_chunks = descriptor_stats.num_chunks;
@@ -236,9 +234,7 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_low_level(
              "create codec stage completion event");
   check_cuda(cudaEventRecord(impl->ready_event, stream), "record codec preflight completion");
 
-  PendingBatchedDecompression pending;
-  pending.impl = std::move(impl);
-  return pending;
+  return impl;
 }
 
 bool progress_decompress_device_buffers_batched_low_level(
@@ -295,11 +291,6 @@ bool progress_decompress_device_buffers_batched_low_level(
         return true;
     }
   }
-}
-
-void finalize_decompress_device_buffers_batched_low_level(
-    PendingBatchedDecompressionImpl& impl, cudaStream_t stream, bool stream_already_synchronized) {
-  progress_decompress_device_buffers_batched_low_level(impl, stream, true, stream_already_synchronized);
 }
 
 } // namespace tlrc::nvcomp_codec::low_level

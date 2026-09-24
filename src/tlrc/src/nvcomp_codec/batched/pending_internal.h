@@ -21,6 +21,25 @@ namespace low_level {
 class LowLevelBatchedSession;
 } // namespace low_level
 using LowLevelBatchedSession = low_level::LowLevelBatchedSession;
+
+struct CodecBatchRange {
+  std::size_t begin = 0;
+  std::size_t end = 0;
+  std::size_t depth = 0;
+};
+
+// Depth-first leaves preserve input order and bound queued work by split depth.
+struct CodecBatchProgress {
+  std::vector<CodecBatchRange> pending;
+  BatchedCodecRetryStats retries;
+
+  explicit CodecBatchProgress(std::size_t count);
+  bool bisect();
+  void complete(const ScratchStats& scratch);
+};
+
+ScratchStats combine_scratch_stats(const ScratchStats& a, const ScratchStats& b);
+
 struct PendingBatchedCompressionImpl {
   bool completed_sync = false;
   bool finalized = false;

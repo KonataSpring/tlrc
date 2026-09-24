@@ -40,8 +40,8 @@ and FlashInfer cubins 0.6.18.
 | FlashInfer Python / cubins | 0.6.18 / 0.6.18 | 0.6.18 / 0.6.18 |
 
 These are an audit snapshot, not a complete lockfile. Dependencies with ranges
-can resolve differently on a later build; `uv pip check` remains part of the
-image build. ARM64 dependency resolution and native ABI execution were not
+can resolve differently on a later build; `uv pip check` is available as an
+optional post-installation diagnostic. ARM64 dependency resolution and native ABI execution were not
 validated in this audit.
 
 Issues fixed during resolution:

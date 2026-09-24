@@ -1,103 +1,21 @@
 # TLRC Python API Experiments
 
+Prepare the selected manual or Docker environment using the
+[environment and launch guide](../README.md#environment-options). Install this
+repository's LMCache source and use vLLM 0.29.0 or SGLang 0.5.20; behavior and
+benchmark results are not guaranteed to match with other engine versions.
+Set `PYTHON_BIN` to the selected interpreter before running the commands below.
+
 The public TLRC API is measured directly. All relative input/output paths start
 at the workspace, not the current shell directory. Use the Docker vLLM Python
 environment or another environment with TLRC, PyTorch, Transformers, datasets,
 safetensors and a supported GPU.
 
-## Experiment Groups
-
-### Restore from a temporary local archive
-
-```bash
-python benchmarks/pythonAPI/benchmark_restore.py --model /models/qwen2b \
-  --modes exp --window-mib 128 --outputs cuda cpu --warmup 1 --repetitions 5 \
-  --summary-csv BM_results/restore_pipeline/summary.csv
-```
-
-The runner reads local weights, creates a private temporary `weights.tlr`, loads
-it using HOST_MMAP, and compares restore with input prefetch disabled/enabled.
-It checks bit-exact values and tensor metadata for each configuration. It deletes
-its generated archive in a `finally` block, including on failure; source weights
-are never deleted or changed. JSONL stdout records creation and deletion.
-`--modes sm both direct --tensor-limit 32` provides an explicitly labeled local
-checkpoint-prefix control. Unsupported dtypes are rejected, not silently omitted.
-For a DIRECT progress-path check, `--order float32_first` places the same selected
-FP32 tensors before the large BF16 group without changing tensor values. This is
-a labeled diagnostic ordering, not the default checkpoint-order workload.
-
-Decode-into API timing includes H2D, decode, merge, optional output D2H and terminal
-completion. Archive preparation/loading, mmap page prefault, reused output-buffer
-allocation, verification and pool cleanup are outside timing and identified in
-the data. This is not a cold-disk or end-to-end model loading benchmark. No download
-or serving framework is started.
-
-### Fixed input-window ablation
-
-`benchmark_planner.py` reads only an existing local checkpoint, never downloads
-weights or starts a serving engine. The input CPU pinned window has four supported
-sizes (64/128/256/512 MiB), default 128; the standard sweep measures 64/128/256.
-For example:
-
-```bash
-python benchmarks/pythonAPI/benchmark_planner.py --model /models/qwen2b \
-  --windows-mib 64 128 256 --modes exp --fractions 0.9 \
-  --outputs cuda cpu --warmup 1 --repetitions 5 --verify \
-  --summary-csv BM_results/window_ablation/summary.csv
-```
-
-JSONL on stdout contains raw samples, failures, verification and summaries. Both
-prefetch settings use the same packing rules. Configuration order rotates;
-allocation, CPU fill and synchronous completion are inside API timing. Loading,
-verification and explicit pool cleanup are outside it. Each call starts after
-pool cleanup, not with retained workspaces from the previous call. GPU/RSS sampled
-peaks are approximate. Keep requested/effective windows and actual batch/slot
-counts with results; resource-clipped runs are not measurements of the requested
-window. `--modes direct --tensor-limit 32` is an explicit checkpoint-prefix
-control, not a full-model measurement. No experiment changes the library default.
-
-| Group | Scope | Default measured cases |
-| --- | --- | ---: |
-| dtype | Five floating-point types x five representations; no model/inference | 25 |
-| ablation | One existing real-data snapshot, capped at 64 MiB; no inference | 14 |
-| weight | Four complete checkpoints x raw/TLR | 8 |
-| kv | Four models x GPU/CPU/SSD x raw/TLR, 32K context, 256-token blocks | 24 |
-| kv-context | Two representative models x 32K/64K/100K x tiers x raw/TLR | 36 |
-| kv-chunk | Two representative models x 128/256-token blocks x tiers x raw/TLR | 24 |
-
-Selecting weight + all three KV groups deduplicates to **68 cases** (8 weight,
-60 KV). Cases are not iterations: each performance case has one discarded warmup
-and five measured iterations; each KV case also has three distinct LongBench-v2
-samples. Mainline settings are EXP, ANS 64 KiB, LOW_LEVEL + MULTI_STREAM,
-workspace_reuse=1, verify=1, generate_report=0. System experiments hold codec
-algorithm and execution mode fixed; the ablation group varies codec parameters.
-
-Recommended manual order: dtype -> weight -> KV with a small snapshot export ->
-ablation on one weight slice and one KV snapshot -> E2E. The complete step-by-step
-commands are in the [benchmark guide](../README.md#manual-experiment-order).
-
-| Experiment category | Independent inputs | Measurements, excluding warmup |
-| --- | --- | --- |
-| Dtype support | Five bit-pattern corpora, one per dtype; no dataset rows | 25 checks, one per dtype/mode |
-| Weight | Four full checkpoints; no prompt samples or inference | 8 cases x 5 iterations = 40 rows |
-| KV (all three groups together) | Three eligible LongBench-v2 rows per model, reused across tiers/representations | 60 cases x 3 samples x 5 iterations = 900 rows |
-| Ablation (weight + KV) | Two fixed real-data slices, each at most 64 MiB; one model is sufficient | 2 corpora x 14 configurations x 5 iterations = 140 rows |
-
-Performance warmup is one flow per case/input: eight weight flows, 180 KV flows,
-and 28 ablation flows. Dtype checks have no warmup. These repeats are not new
-independent samples. The full KV matrix materializes 24 prefills: three documents
-at three contexts for each of two sensitivity models, plus three documents at
-one context for each of the other two models. No extra prefill is needed for
-changing tiers, representation or logical block size, or exporting the snapshot.
-
-Models: Qwen/Qwen3.5-4B, Qwen/Qwen3.5-9B, google/gemma-4-E4B-it,
-google/gemma-4-12B-it. Sensitivity uses Qwen3.5-4B and Gemma E4B.
-
 ## Run the System Experiments
 
 ```bash
 cd <workspace>
-export PYTHON_BIN=${PYTHON_BIN:-/opt/venvs/vllm/bin/python}
+: "${PYTHON_BIN:?Select the manual or Docker interpreter first}"
 
 "$PYTHON_BIN" benchmarks/common/run_matrix.py \
   --groups weight kv kv-context kv-chunk --dry-run
@@ -322,7 +240,7 @@ it is not total device peak memory. Core report collection remains opt-in and
 I/O collection follows generate_report in higher-level measurement wrappers.
 
 Standalone weight/KV entrypoints retain their BM_results/pythonAPI defaults;
-pass --results-dir/--run-id for an isolated diagnostic. Matrix case identities
+pass --results-dir/--run-id to identify each paper run. Matrix case identities
 and configs record compression modes explicitly; row labels identify the
 raw/TLR representation family.
 
@@ -334,30 +252,3 @@ raw/TLR representation family.
 - benchmark_snapshots.py: bounded sampling and atomic, opt-in KV snapshot export; no inference.
 - benchmark_codec_common.py: shared internal measurement, verification and result-writing functions; no CLI.
 - benchmark_common.py / benchmark_paths.py: public API, metadata and path helpers.
-- benchmark_tlr_entropy.py: separate entropy characterization; it can generate
-  real attention KV and is not part of either lightweight group. It reuses the
-  model/cache adapter but excludes recurrent/conv state from attention entropy.
-
-Model/connector support requires server-side validation before publishing
-measurements. Matrix configuration and syntax checks alone do not establish
-CUDA correctness, throughput or model accuracy.
-
-## Local checkpoint planner ablation
-
-`benchmark_planner.py` reads existing local safetensors only and compares
-MULTI_STREAM with `enable_input_prefetch=0/1`. It never downloads weights or
-starts an inference engine. It keeps ANS/EXP, 65,536-byte chunks, workspace reuse,
-and dynamic pinned staging identical. Each configuration has one warmup and three
-measured repetitions by default, with alternating strategy order. Checkpoint
-loading, pool cleanup and optional selected-tensor bitwise verification are outside
-the synchronous compression timing; CPU output includes final D2H.
-
-```bash
-python benchmarks/pythonAPI/benchmark_planner.py --model /path/to/local/model \\
-  --fractions 0.9 0.5 --outputs cuda cpu --warmup 1 --repetitions 3 --verify
-```
-
-JSON lines on stdout contain resource snapshots, planned/executed batch sizes,
-copy counts, planner CPU times, 20-ms sampled memory peaks and latency summaries.
-Sampling can miss short allocation peaks. Use a quiet device; these observations
-are not a guarantee of globally optimal batching or transfer-window size.

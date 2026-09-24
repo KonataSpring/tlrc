@@ -367,7 +367,7 @@ maintaining a second whitelist; the default remains 128 MiB.
 | `input_staging_window_bytes` | 64/128/256/512 MiB in bytes | `134217728` | Per CPU pinned window; manual selection, independent of GPU input-slot capacity. |
 | `batch_memory_fraction` | Floating-point value in `(0, 1]` | `0.90` | Fraction of current free GPU memory considered usable for automatic byte-aware batching. |
 | `batched_codec_backend` | `LOW_LEVEL` | `LOW_LEVEL` | LOW_LEVEL uses nvCOMP C batched APIs with explicit subchunk sidecars; it is the supported backend value. |
-| `workspace_reuse` | `0`, `1` | `0` | Reuses internal stream-ordered workspaces across batches. Final package payloads never enter the workspace pool. |
+| `workspace_reuse` | `0`, `1` | `1` | Reuses internal stream-ordered workspaces across batches. Final package payloads never enter the workspace pool. |
 | `pinned_host_outputs` | `0`, `1` | `0` | Uses pinned host memory for library-owned HOST compression package payloads where applicable. |
 | `use_default_stream` | `0`, `1` | `0` | Forces use of the CUDA default stream instead of a caller-provided external stream. |
 | `external_stream` | CUDA stream handle or `None` | `None` | Lets callers bind work to a non-default CUDA stream. |
@@ -394,11 +394,18 @@ input size, not an unconditional scratch allocation. HOST input staging is
 budgeted for admitted batches; DEVICE input payloads are borrowed from the package.
 Staging and workspace capacities are accounted separately.
 Retry observability includes
-`oom_retry_count`, `oom_retry_split_count`, and `oom_retry_max_depth` for codec
+`oom_retry_count`, `oom_retry_split_count`, and `oom_retry_max_depth` for group-allocation and codec
 retries, plus `split_merge_oom_retry_count`,
 `split_merge_oom_retry_split_count`, and `split_merge_oom_retry_max_depth` for
-batched split/merge retries. `SEQUENTIAL` keeps this report disabled because it does
-not use the batched planner.
+batched split/merge retries. Both execution modes expose these counters when
+reports are enabled; disabling reports does not disable recovery.
+
+`encode` and `decode` automatically perform bounded recovery for CUDA allocation
+failures where the affected batch can be subdivided. There is no retry option or
+separate Python entry point. Group preparation, codec buffer batches and batched
+split/merge each preserve their own allocation and completion boundaries. Recovery
+uses the returned CUDA error code, preserves the selected algorithm and codec chunk
+size, and propagates failures when a batch cannot be subdivided further.
 
 ### `DecompressSelection`
 
@@ -457,6 +464,20 @@ cd python
 pip install --no-build-isolation --no-deps .
 ```
 
+The default compiles all targets supported by the installed CUDA 13 nvcc;
+it does not detect the build host's GPU. To compile only selected SMs:
+
+```bash
+pip install --no-build-isolation --no-deps \
+  --config-settings=cmake.define.TLRC_CUDA_ARCHITECTURES="86;90" .
+```
+
+Omit this override or use `all` for complete compiler-supported coverage. The
+option applies only to TLRC, not to the prebuilt Torch/nvCOMP/engine libraries.
+An existing scikit-build CMake directory retains its cached selection; explicitly
+set `TLRC_CUDA_ARCHITECTURES=all` in the config settings or use a fresh build tree
+when changing a previously restricted build back to the default.
+
 For editable development installs:
 
 ```bash
@@ -498,7 +519,7 @@ containers. They do not import benchmark runners, load model weights/datasets,
 or start inference services. No `model/`, `dataset/`, or snapshot directory is
 required. The largest source fixture is approximately 256 KiB; the explicit
 allocator-churn buffer is 1 MiB. Native codec scratch/context memory is separate.
-Docker's pytest execution stages are network-disabled.
+Docker builds do not run pytest; runtime validation is user-invoked.
 
 In the project Docker image, use the uv-managed vLLM environment and stop on the
 first failure. Do not run this suite alongside serving/benchmark GPU jobs:
@@ -508,16 +529,25 @@ cd /workspace/src/tlrc/python
 /opt/venvs/vllm/bin/python -m pytest -q -x -ra --require-cuda tests
 ```
 
+This is the maintained user-runnable Python functional suite. pytest and user
+configuration determine cache and temporary-file locations; fixtures clean up
+their generated files. Developer scripts and validation logs belong in `.tmp/`,
+not `BM_results/`. Public C++ tests use the separate GoogleTest + CTest suite in
+`../tests/`.
+
 The tests require the current compiled TLRC extension. GPU tests require CUDA;
 the cross-device lifetime test additionally requires two visible GPUs and is
 skipped on a single-card system. CPU assertion/default-option tests do not
 launch GPU work, but still import the installed extension and its runtime libraries.
 
-Docker image builds run `pytest -m "not cuda"` automatically (both uv environments
-in the deployment image). That is CPU validation only. The `cuda` marker identifies
-GPU cases; `--require-cuda` rejects a missing GPU or a selection with no GPU tests.
-For GPU-backed image-build validation, see
-[Core Pytest Validation](../../../docker/README.md#core-pytest-validation).
+Docker images install pytest and both TLRC packages (Python and native C++ with
+ATen), and always compile the CTest programs. They do not execute tests during
+the build. Users can run pytest after installation as the default functional check
+of the Python API and its native core. The `cuda` marker identifies GPU cases;
+`--require-cuda` rejects a missing GPU or a selection with no GPU tests.
+See [optional runtime validation](../../../docker/README.md#recommended-optional-python-validation)
+for commands using either serving environment or the standalone image. C++/ATen
+CTest validation is separately available and is not required by the Python workflow.
 
 Coverage includes:
 
@@ -781,7 +811,7 @@ result = tlrc.encode(
 )
 ```
 
-When `scheduler.workspace_reuse = 1`, the underlying C++ core reuses
+Workspace reuse is enabled by default (`scheduler.workspace_reuse = 1`). The C++ core reuses
 `tlrc`-managed device temporaries through a per-device pool, plus pinned codec
 control slabs through a bounded cache (8 MiB and 32 cached slabs process-wide).
 Pinned slabs have device affinity and cannot be reused before their DMA completes.
@@ -790,6 +820,10 @@ bounded process-wide to two windows at the latest effective window size (after
 planner clipping or allocation-failure shrinkage). Geometry/device changes evict
 idle incompatible windows and reject late returns. `shutdown_workspace_pool()` clears
 both caches. No final package payload is cached or aliased to an input window.
+`pinned_host_outputs` remains a separate, default-off choice for final
+library-owned CPU package payloads. It does not control pinned input staging.
+When `destination_allocator` supplies output segments, that allocator owns their
+memory type; LMCache's pinned blob allocation does not require this flag.
 Task arenas, input slots and RAW temporaries may reuse up to 50% larger cached
 blocks only within planner-approved headroom shared across the round. Necessary
 batch/prefetch work is reserved first; physical capacity remains fully accounted.
@@ -1011,6 +1045,7 @@ prevent overwriting a slot. Completion failures propagate rather than becoming
 optional-prefetch failures. `restore_progress_completions`,
 `restore_decode_lease_release_count` and `restore_merge_lease_release_count` report
 batch progress and lease-release phases (not a guarantee of hardware overlap).
-Python packages still require both sections on the same memory location. Mixed
-section locations are covered at the native API boundary, not enabled implicitly
-by the Python adapter.
+Python package sections are converted independently and may reside on CPU or on
+the selected CUDA device. A DEVICE raw field stays borrowed while the HOST encoded
+field uses bounded input staging; the package retains its payload tensor owners.
+Mixed-location restore preserves the same bit-exact and synchronous-return contract.

@@ -16,7 +16,7 @@ namespace {
 
 inline void check_cuda(cudaError_t err, const char* msg) {
   if (err != cudaSuccess) {
-    throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
+    throw common::CudaError(err, msg);
   }
 }
 
@@ -478,26 +478,6 @@ void upload_tiled_group_and_launch(
   check_cuda(cudaGetLastError(), "batched split/merge kernel launch failed");
 }
 
-bool is_probable_cuda_oom_exception(const std::exception& e) {
-  const cudaError_t last_err = cudaPeekAtLastError();
-  if (last_err == cudaErrorMemoryAllocation) {
-    return true;
-  }
-  std::string msg = e.what();
-  std::transform(msg.begin(), msg.end(), msg.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return msg.find("out of memory") != std::string::npos ||
-         msg.find("cudaerrormemoryallocation") != std::string::npos ||
-         msg.find("memory allocation") != std::string::npos ||
-         msg.find("cudamalloc") != std::string::npos ||
-         msg.find("cuda malloc") != std::string::npos;
-}
-
-void clear_cuda_error_after_oom() {
-  cudaGetLastError();
-}
-
 void launch_split_fp32(
     const DeviceSplitTensorDescriptor* d,
     const DeviceTileDescriptor* t,
@@ -574,360 +554,335 @@ void launch_merge_bf16_contig_pack8(
       <<<g, kBlockSize, 0, s>>>(d, t, c);
 }
 
-void split_tensors_cuda_batched_retry_impl(
-    const std::vector<SplitTensorDescriptor>& tensors,
-    cudaStream_t stream,
-    SplitMergeRetryStats* retry_stats,
-    std::size_t depth) {
-  try {
-    split_tensors_cuda_batched(tensors, stream);
-  } catch (const std::exception& e) {
-    if (!is_probable_cuda_oom_exception(e) || tensors.size() <= 1) {
-      throw;
-    }
-    clear_cuda_error_after_oom();
-    if (retry_stats != nullptr) {
-      retry_stats->oom_retry_count += 1;
-      retry_stats->oom_retry_split_count += 1;
-      retry_stats->oom_retry_max_depth =
-          std::max(retry_stats->oom_retry_max_depth, depth + 1);
-    }
-    const std::size_t mid = tensors.size() / 2;
-    std::vector<SplitTensorDescriptor> left(tensors.begin(), tensors.begin() + static_cast<std::ptrdiff_t>(mid));
-    std::vector<SplitTensorDescriptor> right(tensors.begin() + static_cast<std::ptrdiff_t>(mid), tensors.end());
-    split_tensors_cuda_batched_retry_impl(left, stream, retry_stats, depth + 1);
-    split_tensors_cuda_batched_retry_impl(right, stream, retry_stats, depth + 1);
-  }
-}
-
-void merge_tensors_cuda_batched_retry_impl(
-    const std::vector<MergeTensorDescriptor>& tensors,
-    cudaStream_t stream,
-    SplitMergeRetryStats* retry_stats,
-    std::size_t depth) {
-  try {
-    merge_tensors_cuda_batched(tensors, stream);
-  } catch (const std::exception& e) {
-    if (!is_probable_cuda_oom_exception(e) || tensors.size() <= 1) {
-      throw;
-    }
-    clear_cuda_error_after_oom();
-    if (retry_stats != nullptr) {
-      retry_stats->oom_retry_count += 1;
-      retry_stats->oom_retry_split_count += 1;
-      retry_stats->oom_retry_max_depth =
-          std::max(retry_stats->oom_retry_max_depth, depth + 1);
-    }
-    const std::size_t mid = tensors.size() / 2;
-    std::vector<MergeTensorDescriptor> left(tensors.begin(), tensors.begin() + static_cast<std::ptrdiff_t>(mid));
-    std::vector<MergeTensorDescriptor> right(tensors.begin() + static_cast<std::ptrdiff_t>(mid), tensors.end());
-    merge_tensors_cuda_batched_retry_impl(left, stream, retry_stats, depth + 1);
-    merge_tensors_cuda_batched_retry_impl(right, stream, retry_stats, depth + 1);
-  }
-}
+struct TransformRange { std::size_t begin, end, depth; };
 
 } // namespace
 
 void split_tensors_cuda_batched(
-    const std::vector<SplitTensorDescriptor>& tensors,
-    cudaStream_t stream) {
-  TiledHostGroup<DeviceSplitTensorDescriptor> fp32;
-  TiledHostGroup<DeviceSplitTensorDescriptor> fp16;
-  TiledHostGroup<DeviceSplitTensorDescriptor> bf16;
-  TiledHostGroup<DeviceSplitTensorDescriptor> fp32_contig_pack4;
-  TiledHostGroup<DeviceSplitTensorDescriptor> fp8_e5m2;
-  TiledHostGroup<DeviceSplitTensorDescriptor> fp8_e4m3fn;
-  TiledHostGroup<DeviceSplitTensorDescriptor> bf16_contig_pack8;
-  for (const auto& t : tensors) {
-    const int64_t numel = static_cast<int64_t>(t.layout.numel());
-    static_cast<void>(t.layout.required_storage_elems());
-    static_cast<void>(split_encoding_for_precision(t.precision));
-    if (numel == 0) continue;
-    if (!t.d_input || !t.d_exp || !t.d_sm) {
-      throw std::runtime_error("split_tensors_cuda_batched: null pointer");
-    }
-    DeviceSplitTensorDescriptor d{};
-    d.input = t.d_input;
-    d.exp = t.d_exp;
-    d.sm = t.d_sm;
-    d.rank = t.layout.rank == 0 ? 1 : t.layout.rank;
-    d.storage_offset = t.layout.storage_offset;
-    d.is_contiguous = t.layout.is_contiguous ? 1 : 0;
-    d.numel = numel;
-    for (int i = 0; i < TensorLayout::kMaxRank; ++i) {
-      d.sizes[i] = t.layout.sizes[i];
-      d.strides[i] = t.layout.strides[i];
-    }
-    // Execution-only scalar mapping; persisted rank, shape and storage offset stay unchanged.
-    if (t.layout.rank == 0) {
-      d.sizes[0] = 1;
-      d.strides[0] = 1;
-    }
-    switch (t.precision) {
-      case TensorPrecision::FP32:
-        if (d.is_contiguous != 0 &&
-            d.numel >= kFp32VectorWidth &&
-            can_vectorize_fp32_split(
-                static_cast<const float*>(d.input) + d.storage_offset,
-                d.exp,
-                d.sm)) {
-          add_descriptor_to_group(
-              fp32_contig_pack4,
-              d,
-              kFp32VectorTileElements);
-        } else {
-          add_descriptor_to_group(fp32, d, kScalarTileElements);
+    const std::vector<SplitTensorDescriptor>& input,
+    cudaStream_t stream, SplitMergeRetryStats* retry_stats) {
+  if (retry_stats) *retry_stats = {};
+  std::vector<TransformRange> pending{{0, input.size(), 0}};
+  while (!pending.empty()) {
+    const auto range = pending.back();
+    pending.pop_back();
+    const std::vector<SplitTensorDescriptor> tensors(
+        input.begin() + range.begin, input.begin() + range.end);
+    bool submitted = false;
+    try {
+      TiledHostGroup<DeviceSplitTensorDescriptor> fp32;
+      TiledHostGroup<DeviceSplitTensorDescriptor> fp16;
+      TiledHostGroup<DeviceSplitTensorDescriptor> bf16;
+      TiledHostGroup<DeviceSplitTensorDescriptor> fp32_contig_pack4;
+      TiledHostGroup<DeviceSplitTensorDescriptor> fp8_e5m2;
+      TiledHostGroup<DeviceSplitTensorDescriptor> fp8_e4m3fn;
+      TiledHostGroup<DeviceSplitTensorDescriptor> bf16_contig_pack8;
+      for (const auto& t : tensors) {
+        const int64_t numel = static_cast<int64_t>(t.layout.numel());
+        static_cast<void>(t.layout.required_storage_elems());
+        static_cast<void>(split_encoding_for_precision(t.precision));
+        if (numel == 0) continue;
+        if (!t.d_input || !t.d_exp || !t.d_sm) {
+          throw std::runtime_error("split_tensors_cuda_batched: null pointer");
         }
-        break;
-      case TensorPrecision::FP16:
-        add_descriptor_to_group(fp16, d, kBlockSize * Fp16Cluster::kWidth);
-        break;
-      case TensorPrecision::FP8_E5M2:
-        add_descriptor_to_group(fp8_e5m2, d, kBlockSize * Fp8E5M2Cluster::kWidth);
-        break;
-      case TensorPrecision::FP8_E4M3FN:
-        add_descriptor_to_group(fp8_e4m3fn, d, kBlockSize * Fp8E4M3FNCluster::kWidth);
-        break;
-      case TensorPrecision::BF16:
-        if (d.is_contiguous != 0 &&
-            d.numel >= kBf16VectorWidth &&
-            can_vectorize_bf16_split(
-                static_cast<const uint16_t*>(d.input) + d.storage_offset,
-                d.exp,
-                d.sm)) {
-          add_descriptor_to_group(
-              bf16_contig_pack8,
-              d,
-              kBf16VectorTileElements);
-        } else {
-          add_descriptor_to_group(bf16, d, kScalarTileElements);
+        DeviceSplitTensorDescriptor d{};
+        d.input = t.d_input;
+        d.exp = t.d_exp;
+        d.sm = t.d_sm;
+        d.rank = t.layout.rank == 0 ? 1 : t.layout.rank;
+        d.storage_offset = t.layout.storage_offset;
+        d.is_contiguous = t.layout.is_contiguous ? 1 : 0;
+        d.numel = numel;
+        for (int i = 0; i < TensorLayout::kMaxRank; ++i) {
+          d.sizes[i] = t.layout.sizes[i];
+          d.strides[i] = t.layout.strides[i];
         }
-        break;
+        // Execution-only scalar mapping; persisted rank, shape and storage offset stay unchanged.
+        if (t.layout.rank == 0) {
+          d.sizes[0] = 1;
+          d.strides[0] = 1;
+        }
+        switch (t.precision) {
+          case TensorPrecision::FP32:
+            if (d.is_contiguous != 0 &&
+                d.numel >= kFp32VectorWidth &&
+                can_vectorize_fp32_split(
+                    static_cast<const float*>(d.input) + d.storage_offset,
+                    d.exp,
+                    d.sm)) {
+              add_descriptor_to_group(
+                  fp32_contig_pack4,
+                  d,
+                  kFp32VectorTileElements);
+            } else {
+              add_descriptor_to_group(fp32, d, kScalarTileElements);
+            }
+            break;
+          case TensorPrecision::FP16:
+            add_descriptor_to_group(fp16, d, kBlockSize * Fp16Cluster::kWidth);
+            break;
+          case TensorPrecision::FP8_E5M2:
+            add_descriptor_to_group(fp8_e5m2, d, kBlockSize * Fp8E5M2Cluster::kWidth);
+            break;
+          case TensorPrecision::FP8_E4M3FN:
+            add_descriptor_to_group(fp8_e4m3fn, d, kBlockSize * Fp8E4M3FNCluster::kWidth);
+            break;
+          case TensorPrecision::BF16:
+            if (d.is_contiguous != 0 &&
+                d.numel >= kBf16VectorWidth &&
+                can_vectorize_bf16_split(
+                    static_cast<const uint16_t*>(d.input) + d.storage_offset,
+                    d.exp,
+                    d.sm)) {
+              add_descriptor_to_group(
+                  bf16_contig_pack8,
+                  d,
+                  kBf16VectorTileElements);
+            } else {
+              add_descriptor_to_group(bf16, d, kScalarTileElements);
+            }
+            break;
+        }
+      }
+
+      const std::size_t desc_bytes = max_desc_bytes(
+          fp32,
+          fp16,
+          bf16,
+          fp32_contig_pack4,
+          fp8_e5m2,
+          fp8_e4m3fn,
+          bf16_contig_pack8);
+      const std::size_t tile_bytes = max_tile_bytes(
+          fp32,
+          fp16,
+          bf16,
+          fp32_contig_pack4,
+          fp8_e5m2,
+          fp8_e4m3fn,
+          bf16_contig_pack8);
+      if (desc_bytes == 0 || tile_bytes == 0) continue;
+
+      DeviceSplitTensorDescriptor* d_descs = nullptr;
+      DeviceTileDescriptor* d_tiles = nullptr;
+      check_cuda(
+          cudaMallocAsync(reinterpret_cast<void**>(&d_descs), desc_bytes, stream),
+          "cudaMallocAsync batched split descriptors failed");
+      AsyncDeviceAllocationGuard desc_guard{d_descs, stream};
+      check_cuda(
+          cudaMallocAsync(reinterpret_cast<void**>(&d_tiles), tile_bytes, stream),
+          "cudaMallocAsync batched split tiles failed");
+      AsyncDeviceAllocationGuard tile_guard{d_tiles, stream};
+
+      submitted = true;
+      upload_tiled_group_and_launch(
+          fp32, d_descs, d_tiles, stream, launch_split_fp32);
+      upload_tiled_group_and_launch(
+          fp16, d_descs, d_tiles, stream, launch_split_cluster<Fp16Cluster>);
+      upload_tiled_group_and_launch(
+          bf16, d_descs, d_tiles, stream, launch_split_bf16);
+      upload_tiled_group_and_launch(
+          fp32_contig_pack4,
+          d_descs,
+          d_tiles,
+          stream,
+          launch_split_fp32_contig_pack4);
+      upload_tiled_group_and_launch(
+          fp8_e5m2, d_descs, d_tiles, stream, launch_split_cluster<Fp8E5M2Cluster>);
+      upload_tiled_group_and_launch(
+          fp8_e4m3fn, d_descs, d_tiles, stream, launch_split_cluster<Fp8E4M3FNCluster>);
+      upload_tiled_group_and_launch(
+          bf16_contig_pack8,
+          d_descs,
+          d_tiles,
+          stream,
+          launch_split_bf16_contig_pack8);
+
+      check_cuda(
+          cudaFreeAsync(d_tiles, stream),
+          "cudaFreeAsync batched split tiles failed");
+      tile_guard.release();
+      check_cuda(
+          cudaFreeAsync(d_descs, stream),
+          "cudaFreeAsync batched split descriptors failed");
+      desc_guard.release();
+    } catch (const common::CudaError& error) {
+      if (submitted || error.status() != cudaErrorMemoryAllocation || range.end - range.begin <= 1) throw;
+      cudaGetLastError();
+      const auto middle = range.begin + (range.end - range.begin) / 2;
+      pending.push_back({middle, range.end, range.depth + 1});
+      pending.push_back({range.begin, middle, range.depth + 1});
+      if (retry_stats) {
+        ++retry_stats->oom_retry_count;
+        ++retry_stats->oom_retry_split_count;
+        retry_stats->oom_retry_max_depth = std::max(retry_stats->oom_retry_max_depth, range.depth + 1);
+      }
     }
   }
-
-  const std::size_t desc_bytes = max_desc_bytes(
-      fp32,
-      fp16,
-      bf16,
-      fp32_contig_pack4,
-      fp8_e5m2,
-      fp8_e4m3fn,
-      bf16_contig_pack8);
-  const std::size_t tile_bytes = max_tile_bytes(
-      fp32,
-      fp16,
-      bf16,
-      fp32_contig_pack4,
-      fp8_e5m2,
-      fp8_e4m3fn,
-      bf16_contig_pack8);
-  if (desc_bytes == 0 || tile_bytes == 0) return;
-
-  DeviceSplitTensorDescriptor* d_descs = nullptr;
-  DeviceTileDescriptor* d_tiles = nullptr;
-  check_cuda(
-      cudaMallocAsync(reinterpret_cast<void**>(&d_descs), desc_bytes, stream),
-      "cudaMallocAsync batched split descriptors failed");
-  AsyncDeviceAllocationGuard desc_guard{d_descs, stream};
-  check_cuda(
-      cudaMallocAsync(reinterpret_cast<void**>(&d_tiles), tile_bytes, stream),
-      "cudaMallocAsync batched split tiles failed");
-  AsyncDeviceAllocationGuard tile_guard{d_tiles, stream};
-
-  upload_tiled_group_and_launch(
-      fp32, d_descs, d_tiles, stream, launch_split_fp32);
-  upload_tiled_group_and_launch(
-      fp16, d_descs, d_tiles, stream, launch_split_cluster<Fp16Cluster>);
-  upload_tiled_group_and_launch(
-      bf16, d_descs, d_tiles, stream, launch_split_bf16);
-  upload_tiled_group_and_launch(
-      fp32_contig_pack4,
-      d_descs,
-      d_tiles,
-      stream,
-      launch_split_fp32_contig_pack4);
-  upload_tiled_group_and_launch(
-      fp8_e5m2, d_descs, d_tiles, stream, launch_split_cluster<Fp8E5M2Cluster>);
-  upload_tiled_group_and_launch(
-      fp8_e4m3fn, d_descs, d_tiles, stream, launch_split_cluster<Fp8E4M3FNCluster>);
-  upload_tiled_group_and_launch(
-      bf16_contig_pack8,
-      d_descs,
-      d_tiles,
-      stream,
-      launch_split_bf16_contig_pack8);
-
-  check_cuda(
-      cudaFreeAsync(d_tiles, stream),
-      "cudaFreeAsync batched split tiles failed");
-  tile_guard.release();
-  check_cuda(
-      cudaFreeAsync(d_descs, stream),
-      "cudaFreeAsync batched split descriptors failed");
-  desc_guard.release();
 }
 
 void merge_tensors_cuda_batched(
-    const std::vector<MergeTensorDescriptor>& tensors,
-    cudaStream_t stream) {
-  TiledHostGroup<DeviceMergeTensorDescriptor> fp32;
-  TiledHostGroup<DeviceMergeTensorDescriptor> fp16;
-  TiledHostGroup<DeviceMergeTensorDescriptor> bf16;
-  TiledHostGroup<DeviceMergeTensorDescriptor> fp32_contig_pack4;
-  TiledHostGroup<DeviceMergeTensorDescriptor> fp8_e5m2;
-  TiledHostGroup<DeviceMergeTensorDescriptor> fp8_e4m3fn;
-  TiledHostGroup<DeviceMergeTensorDescriptor> bf16_contig_pack8;
-  for (const auto& t : tensors) {
-    const int64_t numel = static_cast<int64_t>(t.layout.numel());
-    static_cast<void>(t.layout.required_storage_elems());
-    static_cast<void>(split_encoding_for_precision(t.precision));
-    if (numel == 0) continue;
-    if (!t.d_exp || !t.d_sm || !t.d_output) {
-      throw std::runtime_error("merge_tensors_cuda_batched: null pointer");
-    }
-    DeviceMergeTensorDescriptor d{};
-    d.exp = t.d_exp;
-    d.sm = t.d_sm;
-    d.output = t.d_output;
-    d.rank = t.layout.rank == 0 ? 1 : t.layout.rank;
-    d.storage_offset = t.layout.storage_offset;
-    d.is_contiguous = t.layout.is_contiguous ? 1 : 0;
-    d.numel = numel;
-    for (int i = 0; i < TensorLayout::kMaxRank; ++i) {
-      d.sizes[i] = t.layout.sizes[i];
-      d.strides[i] = t.layout.strides[i];
-    }
-    // Execution-only scalar mapping; persisted rank, shape and storage offset stay unchanged.
-    if (t.layout.rank == 0) {
-      d.sizes[0] = 1;
-      d.strides[0] = 1;
-    }
-    switch (t.precision) {
-      case TensorPrecision::FP32:
-        if (d.is_contiguous != 0 &&
-            d.numel >= kFp32VectorWidth &&
-            can_vectorize_fp32_merge(
-                d.exp,
-                d.sm,
-                static_cast<float*>(d.output) + d.storage_offset)) {
-          add_descriptor_to_group(
-              fp32_contig_pack4,
-              d,
-              kFp32VectorTileElements);
-        } else {
-          add_descriptor_to_group(fp32, d, kScalarTileElements);
+    const std::vector<MergeTensorDescriptor>& input,
+    cudaStream_t stream, SplitMergeRetryStats* retry_stats) {
+  if (retry_stats) *retry_stats = {};
+  std::vector<TransformRange> pending{{0, input.size(), 0}};
+  while (!pending.empty()) {
+    const auto range = pending.back();
+    pending.pop_back();
+    const std::vector<MergeTensorDescriptor> tensors(
+        input.begin() + range.begin, input.begin() + range.end);
+    bool submitted = false;
+    try {
+      TiledHostGroup<DeviceMergeTensorDescriptor> fp32;
+      TiledHostGroup<DeviceMergeTensorDescriptor> fp16;
+      TiledHostGroup<DeviceMergeTensorDescriptor> bf16;
+      TiledHostGroup<DeviceMergeTensorDescriptor> fp32_contig_pack4;
+      TiledHostGroup<DeviceMergeTensorDescriptor> fp8_e5m2;
+      TiledHostGroup<DeviceMergeTensorDescriptor> fp8_e4m3fn;
+      TiledHostGroup<DeviceMergeTensorDescriptor> bf16_contig_pack8;
+      for (const auto& t : tensors) {
+        const int64_t numel = static_cast<int64_t>(t.layout.numel());
+        static_cast<void>(t.layout.required_storage_elems());
+        static_cast<void>(split_encoding_for_precision(t.precision));
+        if (numel == 0) continue;
+        if (!t.d_exp || !t.d_sm || !t.d_output) {
+          throw std::runtime_error("merge_tensors_cuda_batched: null pointer");
         }
-        break;
-      case TensorPrecision::FP16:
-        add_descriptor_to_group(fp16, d, kBlockSize * Fp16Cluster::kWidth);
-        break;
-      case TensorPrecision::FP8_E5M2:
-        add_descriptor_to_group(fp8_e5m2, d, kBlockSize * Fp8E5M2Cluster::kWidth);
-        break;
-      case TensorPrecision::FP8_E4M3FN:
-        add_descriptor_to_group(fp8_e4m3fn, d, kBlockSize * Fp8E4M3FNCluster::kWidth);
-        break;
-      case TensorPrecision::BF16:
-        if (d.is_contiguous != 0 &&
-            d.numel >= kBf16VectorWidth &&
-            can_vectorize_bf16_merge(
-                d.exp,
-                d.sm,
-                static_cast<uint16_t*>(d.output) + d.storage_offset)) {
-          add_descriptor_to_group(
-              bf16_contig_pack8,
-              d,
-              kBf16VectorTileElements);
-        } else {
-          add_descriptor_to_group(bf16, d, kScalarTileElements);
+        DeviceMergeTensorDescriptor d{};
+        d.exp = t.d_exp;
+        d.sm = t.d_sm;
+        d.output = t.d_output;
+        d.rank = t.layout.rank == 0 ? 1 : t.layout.rank;
+        d.storage_offset = t.layout.storage_offset;
+        d.is_contiguous = t.layout.is_contiguous ? 1 : 0;
+        d.numel = numel;
+        for (int i = 0; i < TensorLayout::kMaxRank; ++i) {
+          d.sizes[i] = t.layout.sizes[i];
+          d.strides[i] = t.layout.strides[i];
         }
-        break;
+        // Execution-only scalar mapping; persisted rank, shape and storage offset stay unchanged.
+        if (t.layout.rank == 0) {
+          d.sizes[0] = 1;
+          d.strides[0] = 1;
+        }
+        switch (t.precision) {
+          case TensorPrecision::FP32:
+            if (d.is_contiguous != 0 &&
+                d.numel >= kFp32VectorWidth &&
+                can_vectorize_fp32_merge(
+                    d.exp,
+                    d.sm,
+                    static_cast<float*>(d.output) + d.storage_offset)) {
+              add_descriptor_to_group(
+                  fp32_contig_pack4,
+                  d,
+                  kFp32VectorTileElements);
+            } else {
+              add_descriptor_to_group(fp32, d, kScalarTileElements);
+            }
+            break;
+          case TensorPrecision::FP16:
+            add_descriptor_to_group(fp16, d, kBlockSize * Fp16Cluster::kWidth);
+            break;
+          case TensorPrecision::FP8_E5M2:
+            add_descriptor_to_group(fp8_e5m2, d, kBlockSize * Fp8E5M2Cluster::kWidth);
+            break;
+          case TensorPrecision::FP8_E4M3FN:
+            add_descriptor_to_group(fp8_e4m3fn, d, kBlockSize * Fp8E4M3FNCluster::kWidth);
+            break;
+          case TensorPrecision::BF16:
+            if (d.is_contiguous != 0 &&
+                d.numel >= kBf16VectorWidth &&
+                can_vectorize_bf16_merge(
+                    d.exp,
+                    d.sm,
+                    static_cast<uint16_t*>(d.output) + d.storage_offset)) {
+              add_descriptor_to_group(
+                  bf16_contig_pack8,
+                  d,
+                  kBf16VectorTileElements);
+            } else {
+              add_descriptor_to_group(bf16, d, kScalarTileElements);
+            }
+            break;
+        }
+      }
+
+      const std::size_t desc_bytes = max_desc_bytes(
+          fp32,
+          fp16,
+          bf16,
+          fp32_contig_pack4,
+          fp8_e5m2,
+          fp8_e4m3fn,
+          bf16_contig_pack8);
+      const std::size_t tile_bytes = max_tile_bytes(
+          fp32,
+          fp16,
+          bf16,
+          fp32_contig_pack4,
+          fp8_e5m2,
+          fp8_e4m3fn,
+          bf16_contig_pack8);
+      if (desc_bytes == 0 || tile_bytes == 0) continue;
+
+      DeviceMergeTensorDescriptor* d_descs = nullptr;
+      DeviceTileDescriptor* d_tiles = nullptr;
+      check_cuda(
+          cudaMallocAsync(reinterpret_cast<void**>(&d_descs), desc_bytes, stream),
+          "cudaMallocAsync batched merge descriptors failed");
+      AsyncDeviceAllocationGuard desc_guard{d_descs, stream};
+      check_cuda(
+          cudaMallocAsync(reinterpret_cast<void**>(&d_tiles), tile_bytes, stream),
+          "cudaMallocAsync batched merge tiles failed");
+      AsyncDeviceAllocationGuard tile_guard{d_tiles, stream};
+
+      submitted = true;
+      upload_tiled_group_and_launch(
+          fp32, d_descs, d_tiles, stream, launch_merge_fp32);
+      upload_tiled_group_and_launch(
+          fp16, d_descs, d_tiles, stream, launch_merge_cluster<Fp16Cluster>);
+      upload_tiled_group_and_launch(
+          bf16, d_descs, d_tiles, stream, launch_merge_bf16);
+      upload_tiled_group_and_launch(
+          fp32_contig_pack4,
+          d_descs,
+          d_tiles,
+          stream,
+          launch_merge_fp32_contig_pack4);
+      upload_tiled_group_and_launch(
+          fp8_e5m2, d_descs, d_tiles, stream, launch_merge_cluster<Fp8E5M2Cluster>);
+      upload_tiled_group_and_launch(
+          fp8_e4m3fn, d_descs, d_tiles, stream, launch_merge_cluster<Fp8E4M3FNCluster>);
+      upload_tiled_group_and_launch(
+          bf16_contig_pack8,
+          d_descs,
+          d_tiles,
+          stream,
+          launch_merge_bf16_contig_pack8);
+
+      check_cuda(
+          cudaFreeAsync(d_tiles, stream),
+          "cudaFreeAsync batched merge tiles failed");
+      tile_guard.release();
+      check_cuda(
+          cudaFreeAsync(d_descs, stream),
+          "cudaFreeAsync batched merge descriptors failed");
+      desc_guard.release();
+    } catch (const common::CudaError& error) {
+      if (submitted || error.status() != cudaErrorMemoryAllocation || range.end - range.begin <= 1) throw;
+      cudaGetLastError();
+      const auto middle = range.begin + (range.end - range.begin) / 2;
+      pending.push_back({middle, range.end, range.depth + 1});
+      pending.push_back({range.begin, middle, range.depth + 1});
+      if (retry_stats) {
+        ++retry_stats->oom_retry_count;
+        ++retry_stats->oom_retry_split_count;
+        retry_stats->oom_retry_max_depth = std::max(retry_stats->oom_retry_max_depth, range.depth + 1);
+      }
     }
   }
-
-  const std::size_t desc_bytes = max_desc_bytes(
-      fp32,
-      fp16,
-      bf16,
-      fp32_contig_pack4,
-      fp8_e5m2,
-      fp8_e4m3fn,
-      bf16_contig_pack8);
-  const std::size_t tile_bytes = max_tile_bytes(
-      fp32,
-      fp16,
-      bf16,
-      fp32_contig_pack4,
-      fp8_e5m2,
-      fp8_e4m3fn,
-      bf16_contig_pack8);
-  if (desc_bytes == 0 || tile_bytes == 0) return;
-
-  DeviceMergeTensorDescriptor* d_descs = nullptr;
-  DeviceTileDescriptor* d_tiles = nullptr;
-  check_cuda(
-      cudaMallocAsync(reinterpret_cast<void**>(&d_descs), desc_bytes, stream),
-      "cudaMallocAsync batched merge descriptors failed");
-  AsyncDeviceAllocationGuard desc_guard{d_descs, stream};
-  check_cuda(
-      cudaMallocAsync(reinterpret_cast<void**>(&d_tiles), tile_bytes, stream),
-      "cudaMallocAsync batched merge tiles failed");
-  AsyncDeviceAllocationGuard tile_guard{d_tiles, stream};
-
-  upload_tiled_group_and_launch(
-      fp32, d_descs, d_tiles, stream, launch_merge_fp32);
-  upload_tiled_group_and_launch(
-      fp16, d_descs, d_tiles, stream, launch_merge_cluster<Fp16Cluster>);
-  upload_tiled_group_and_launch(
-      bf16, d_descs, d_tiles, stream, launch_merge_bf16);
-  upload_tiled_group_and_launch(
-      fp32_contig_pack4,
-      d_descs,
-      d_tiles,
-      stream,
-      launch_merge_fp32_contig_pack4);
-  upload_tiled_group_and_launch(
-      fp8_e5m2, d_descs, d_tiles, stream, launch_merge_cluster<Fp8E5M2Cluster>);
-  upload_tiled_group_and_launch(
-      fp8_e4m3fn, d_descs, d_tiles, stream, launch_merge_cluster<Fp8E4M3FNCluster>);
-  upload_tiled_group_and_launch(
-      bf16_contig_pack8,
-      d_descs,
-      d_tiles,
-      stream,
-      launch_merge_bf16_contig_pack8);
-
-  check_cuda(
-      cudaFreeAsync(d_tiles, stream),
-      "cudaFreeAsync batched merge tiles failed");
-  tile_guard.release();
-  check_cuda(
-      cudaFreeAsync(d_descs, stream),
-      "cudaFreeAsync batched merge descriptors failed");
-  desc_guard.release();
 }
-
-void split_tensors_cuda_batched_with_oom_retry(
-    const std::vector<SplitTensorDescriptor>& tensors,
-    cudaStream_t stream,
-    SplitMergeRetryStats* retry_stats) {
-  if (retry_stats != nullptr) {
-    *retry_stats = SplitMergeRetryStats{};
-  }
-  split_tensors_cuda_batched_retry_impl(tensors, stream, retry_stats, 0);
-}
-
-void merge_tensors_cuda_batched_with_oom_retry(
-    const std::vector<MergeTensorDescriptor>& tensors,
-    cudaStream_t stream,
-    SplitMergeRetryStats* retry_stats) {
-  if (retry_stats != nullptr) {
-    *retry_stats = SplitMergeRetryStats{};
-  }
-  merge_tensors_cuda_batched_retry_impl(tensors, stream, retry_stats, 0);
-}
-
 
 } // namespace tlrc::split_merge
 
@@ -935,28 +890,14 @@ namespace tlrc {
 
 void split_tensors_cuda_batched(
     const std::vector<SplitTensorDescriptor>& tensors,
-    cudaStream_t stream) {
-  split_merge::split_tensors_cuda_batched(tensors, stream);
+    cudaStream_t stream, SplitMergeRetryStats* retry_stats) {
+  split_merge::split_tensors_cuda_batched(tensors, stream, retry_stats);
 }
 
 void merge_tensors_cuda_batched(
     const std::vector<MergeTensorDescriptor>& tensors,
-    cudaStream_t stream) {
-  split_merge::merge_tensors_cuda_batched(tensors, stream);
-}
-
-void split_tensors_cuda_batched_with_oom_retry(
-    const std::vector<SplitTensorDescriptor>& tensors,
-    cudaStream_t stream,
-    SplitMergeRetryStats* retry_stats) {
-  split_merge::split_tensors_cuda_batched_with_oom_retry(tensors, stream, retry_stats);
-}
-
-void merge_tensors_cuda_batched_with_oom_retry(
-    const std::vector<MergeTensorDescriptor>& tensors,
-    cudaStream_t stream,
-    SplitMergeRetryStats* retry_stats) {
-  split_merge::merge_tensors_cuda_batched_with_oom_retry(tensors, stream, retry_stats);
+    cudaStream_t stream, SplitMergeRetryStats* retry_stats) {
+  split_merge::merge_tensors_cuda_batched(tensors, stream, retry_stats);
 }
 
 } // namespace tlrc

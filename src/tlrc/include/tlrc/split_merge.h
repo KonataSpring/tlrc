@@ -92,20 +92,14 @@ void merge_tensor_cuda(
     const TensorLayout& layout,
     cudaStream_t stream);
 
+// Enqueue bounded batches, bisecting descriptor allocation failures automatically.
+// Statistics are optional and never control recovery. No terminal wait is added.
 void split_tensors_cuda_batched(
-    const std::vector<SplitTensorDescriptor>& tensors,
-    cudaStream_t stream);
-
-void merge_tensors_cuda_batched(
-    const std::vector<MergeTensorDescriptor>& tensors,
-    cudaStream_t stream);
-
-void split_tensors_cuda_batched_with_oom_retry(
     const std::vector<SplitTensorDescriptor>& tensors,
     cudaStream_t stream,
     SplitMergeRetryStats* retry_stats = nullptr);
 
-void merge_tensors_cuda_batched_with_oom_retry(
+void merge_tensors_cuda_batched(
     const std::vector<MergeTensorDescriptor>& tensors,
     cudaStream_t stream,
     SplitMergeRetryStats* retry_stats = nullptr);

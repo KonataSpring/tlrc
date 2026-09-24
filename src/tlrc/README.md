@@ -136,10 +136,9 @@ Scalar packages use metadata version 6 and the same per-dtype packing rules
 as other tensor ranks.
 
 Scalar acceptance is covered by `python/tests/test_scalar_tensors.py` and
-`tests/test_scalar_split_merge.cpp`; the latter links only `tlrc::split_merge`
-and CUDA runtime. The optional `tests/aten/` CMake project checks an installed
-`tlrc::aten` against the selected Torch environment using `test_scalar_aten.cpp`
-and `test_aten_selection.cpp`.
+`tests/test_scalar_split_merge.cpp`; its GoogleTest target links the split/merge
+library and CUDA runtime without linking the core or nvCOMP. Optional ATen tests
+are built when `TLRC_BUILD_ATEN_ADAPTER=ON` and use that environment's Torch.
 
 ## C++ API
 
@@ -310,25 +309,22 @@ a CPU-input transfer stream exists. Existing round report fields describe serial
 compute steps, not simultaneous workers. prefetched_batch_count,
 prefetch_deferred_count and pinned_staging_peak_bytes expose the bounded pipeline.
 
-Focused acceptance (one Linux/CUDA environment, no serving workloads):
+Public functional suites (no models, datasets or serving workloads):
 
 ```bash
-cmake -S src/tlrc -B build/core -DTLRC_CUDA_ARCHITECTURES=86 -DTLRC_BUILD_CORE_TESTS=ON
+cmake -S src/tlrc -B build/core -DTLRC_BUILD_TESTS=ON
 cmake --build build/core -j2
-build/core/tlrc_execution_plan_test --planner-only
-build/core/tlrc_execution_plan_test
-build/core/tlrc_input_prefetch_test
-build/core/tlrc_segmented_output_test
-build/core/tlrc_codec_preflight_test
-build/core/tlrc_codec_control_buffers_test
-python -m pytest src/tlrc/python/tests/test_scheduler_backend_matrix.py src/tlrc/python/tests/test_report_switches.py --require-cuda -q
-# Full core/binding and optional TLRC adapter contract suite (no serving services):
+ctest --test-dir build/core --output-on-failure
+# Python package functional suite:
 python -m pytest src/tlrc/python/tests --require-cuda -q
 ```
 
-The native tests use test-executable-only CUDA allocation/copy wrapping; production
-contains no failure-injection switch. These correctness checks are not performance
-evidence and do not replace separate integration acceptance.
+The C++ suite uses GoogleTest 1.18.0 and CTest; see [test configuration and coverage](tests/README.md).
+Set `TLRC_TESTS_REQUIRE_CUDA=ON` for GPU acceptance that fails without a usable GPU.
+Tests are optional and do not add runtime dependencies to TLRC. Framework caches
+and logs follow the selected CMake build directory and pytest configuration.
+Developer-only implementation probes and performance diagnostics remain local
+under `.tmp/`; `benchmarks/` and `BM_results/` are reserved for paper runs.
 
 The main public entry points are:
 
@@ -447,7 +443,7 @@ is disabled.
 | `input_staging_window_bytes` | 64/128/256/512 MiB in bytes | `134217728` | Per CPU pinned window; manual selection, independent of GPU input-slot capacity. |
 | `batch_memory_fraction` | Floating-point value in `(0, 1]` | `0.90` | Fraction of current free GPU memory considered usable for automatic byte-aware batching. |
 | `batched_codec_backend` | `LOW_LEVEL` | `LOW_LEVEL` | LOW_LEVEL uses nvCOMP C batched APIs with explicit subchunk sidecars; it is the supported backend value. |
-| `workspace_reuse` | `0`, `1` | `0` | Reuses internal stream-ordered workspaces across batches. Final package payloads never enter the workspace pool. |
+| `workspace_reuse` | `0`, `1` | `1` | Reuses internal stream-ordered workspaces across batches. Final package payloads never enter the workspace pool. |
 | `pinned_host_outputs` | `0`, `1` | `0` | Uses pinned host memory for library-owned HOST compression package payloads where applicable. |
 | `use_default_stream` | `0`, `1` | `0` | Forces use of the CUDA default stream instead of a caller-provided external stream. |
 | `external_stream` | CUDA stream handle or `nullptr` | `nullptr` | Lets callers bind work to a non-default CUDA stream. |
@@ -472,11 +468,23 @@ fraction, and usable bytes), planned and executed batch lists,
 per-batch timing, estimated memory breakdown, real EXP/SM/stored byte totals,
 task indices, public tensor indices, names, layer names, and multistream
 compute-step planned-load summaries. Retry observability includes
-`oom_retry_count`, `oom_retry_split_count`, and `oom_retry_max_depth` for codec
+`oom_retry_count`, `oom_retry_split_count`, and `oom_retry_max_depth` for group-allocation and codec
 retries, plus `split_merge_oom_retry_count`,
 `split_merge_oom_retry_split_count`, and `split_merge_oom_retry_max_depth` for
-batched split/merge retries. `SEQUENTIAL` keeps this report disabled because it does
-not use the batched planner.
+batched split/merge retries. Both execution modes expose these counters when
+reports are enabled; disabling reports does not disable recovery.
+
+OOM recovery is part of the ordinary operations and has no enable flag.
+`split_tensors_cuda_batched` and `merge_tensors_cuda_batched` accept an optional
+`SplitMergeRetryStats*` and automatically bisect descriptor batches when allocation
+fails before kernel submission. They preserve stream-ordered asynchronous execution.
+The codec pending operation owns bounded buffer-batch recovery across launch,
+progress and finalization. A progress poll never waits for an unfinished stage;
+failed work is drained before its resources or session controls can be reused.
+Only a preserved CUDA `cudaErrorMemoryAllocation` status permits recovery;
+exception text and CUDA's unrelated last-error state do not determine eligibility.
+An indivisible batch propagates the failure. Recovery preserves algorithms, codec
+chunk sizes, input order, sidecars and output ownership.
 
 Byte-aware scheduling changes only internal execution policy (batch grouping,
 round scheduling, and OOM retry behavior). It does not change the compression
@@ -638,7 +646,7 @@ Always slice payloads through the recorded descriptor offsets and sizes.
 
 ## Workspace Reuse Notes
 
-`SchedulerOptions.workspace_reuse` controls reuse of
+`SchedulerOptions.workspace_reuse` is enabled by default and controls reuse of
 `tlrc`-managed device temporaries, pinned input windows and codec control buffers. It does not control
 nvCOMP/backend-internal scratch allocation; report-enabled scratch
 observability records those allocations separately where the backend exposes
@@ -761,17 +769,32 @@ The library does not register or replace caller-provided CPU tensors. If a
 caller passes an already-pinned CPU tensor as input or reusable output, CUDA can
 still benefit from the async transfer path naturally.
 
+`pinned_host_outputs` is independent of `workspace_reuse`: it selects the memory
+type of final library-owned HOST payloads, not temporary input staging or caching.
+For segmented output through `destination_allocator`, the caller's allocator
+determines whether the supplied memory is pinned. LMCache owns that allocation;
+this option does not register or replace its blob storage.
+
 ## Requirements
 
 - CMake 3.24+
 - A compiler toolchain with C++17 support and CUDA language support
-- CUDA Toolkit 13.x (validated target). The project still compiles against CUDA 12 in principle since `find_package(CUDAToolkit)` accepts either, but **only CUDA 13 is officially supported**; CUDA 12 builds are out of scope for our Docker image and are not regression-tested.
+- CUDA Toolkit 13.x; the CMake package requires CUDA Toolkit 13 or newer and the supported deployment uses CUDA 13.
 - NVIDIA nvCOMP for CUDA 13 (`*_cuda13-archive.tar.xz`), installed with the CMake package files available to `find_package(nvcomp REQUIRED)`
-- NVIDIA driver compatible with CUDA 13 (Linux >= 525.60.13 for nvCOMP 5.x; CUDA 13 requires a newer driver per the [CUDA Compatibility Guide](https://docs.nvidia.com/deploy/cuda-compatibility/))
+- NVIDIA driver compatible with CUDA 13; see the [CUDA Compatibility Guide](https://docs.nvidia.com/deploy/cuda-compatibility/).
 
 ### GPU Compatibility
 
-`tlrc` itself has no architecture floor beyond what nvCOMP requires. nvCOMP supports compute capability >= 6.0 (Pascal) and recommends >= 7.0 (Volta and newer). The project has been validated on Ampere (CC 8.6, e.g. RTX 3090, RTX A6000) and is expected to work on any Volta/Turing/Ampere/Ada/Hopper/Blackwell GPU paired with a matching CUDA Toolkit. Pin `TLRC_CUDA_ARCHITECTURES` to your target architectures to keep build time and binary size in check.
+TLRC defaults to all architectures supported by the selected CUDA 13 compiler,
+using the native nvcc `-arch=all` policy. CUDA 13 supports offline compilation for
+Turing (SM 75) and newer; Maxwell, Pascal and Volta are not CUDA 13 build targets.
+The exact set comes from the compiler, rather than a hand-maintained project list
+or the GPUs visible on the build host. See the [nvcc architecture documentation](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-compiler-driver-nvcc/index.html#gpu-architecture-arch).
+
+This is code-generation coverage, not a claim that every GPU supports every
+nvCOMP algorithm or serving engine. Runtime capability checks and the supplied
+vendor binaries still apply. All-target builds take more time and produce larger
+binaries; explicit subsets are supported below.
 
 ## Installation
 
@@ -817,51 +840,35 @@ cmake in the next step.
 
 #### Build the C++ core
 
-The recommended default for single-machine local builds is to let CMake match
-the host's GPUs automatically:
+Both native C++ and Python builds default to `TLRC_CUDA_ARCHITECTURES=all`.
+No GPU must be visible at build time, including Docker and CI builds:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CUDA_ARCHITECTURES=native
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/nvcomp
 cmake --build build -j
 ```
 
-`CMAKE_CUDA_ARCHITECTURES=native` (CMake 3.24+) is forwarded to `nvcc`, which
-queries every GPU visible to the build host through `cudaGetDeviceProperties`
-and emits SASS for each unique compute capability. On a multi-GPU box this is
-sufficient - for example a workstation with both an RTX 3090 and an RTX 6000
-Ada will produce one binary that contains both `sm_86` and `sm_89` code paths.
-Do note that any GPU hidden by `CUDA_VISIBLE_DEVICES` will be excluded, and a
-build host without a GPU at all cannot use this mode.
-
-If you installed nvCOMP under a custom prefix and did not export
-`CMAKE_PREFIX_PATH` in step 1, pass it here instead:
+To build only selected architectures, use SM numbers separated by semicolons:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_PREFIX_PATH=/path/to/nvcomp \
-    -DCMAKE_CUDA_ARCHITECTURES=native
-cmake --build build -j
+cmake -S . -B build-selected -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_PREFIX_PATH=/opt/nvcomp -DTLRC_CUDA_ARCHITECTURES="86;90"
+cmake --build build-selected -j
 ```
 
-`/path/to/nvcomp` is the extraction prefix you used, for example `/opt/nvcomp`.
-
-For build-once-deploy-many workflows, where the build host's GPUs are
-different from (or absent compared to) the deployment hosts, pin the target
-architectures explicitly through this project's `TLRC_CUDA_ARCHITECTURES`
-cache variable (defined in [`CMakeLists.txt`](CMakeLists.txt)):
+The equivalent Python override is:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-    -DTLRC_CUDA_ARCHITECTURES="80;86;89;90"
-cmake --build build -j
+pip install --no-build-isolation --no-deps \
+  --config-settings=cmake.define.TLRC_CUDA_ARCHITECTURES="86;90" ./python
 ```
 
-If neither variable is provided, CMake falls back to nvcc's compiler-baked
-default architecture (which under CUDA 13 is the toolkit's minimum supported
-SM, currently `sm_75` - Turing). The build will succeed but the resulting
-SASS will not target your actual GPUs, so we still recommend setting one of
-the two variables above explicitly.
+Use `all` to restore complete compiler-supported coverage. Existing CMake build
+directories retain their cached choice; reconfigure with
+`-DTLRC_CUDA_ARCHITECTURES=all` or use a fresh build directory.
+TLRC's option controls its kernels only. Imported Torch metadata is prevented
+from substituting GPU auto-detection or its own architecture list; prebuilt Torch,
+nvCOMP and engine binaries are not rebuilt by this option.
 
 #### Install the C++ core
 
@@ -985,7 +992,7 @@ Useful build arguments:
 | --- | --- | --- |
 | `NGC_PYTORCH_TAG` | `25.11-py3` | Pin a specific NGC PyTorch container tag. |
 | `NVIDIA_DOWNLOAD_BASE_URL` | `https://developer.download.nvidia.com` | Base URL for downloading the nvCOMP tarball. Use `https://developer.download.nvidia.cn` on networks where the China endpoint is faster. |
-| `TLRC_CUDA_ARCHS` | `86` | CUDA architectures forwarded to `TLRC_CUDA_ARCHITECTURES`. RTX 3090 and RTX A6000 are both Ampere CC 8.6, so the default suffices for both targets. Use an explicit list such as `"80;86;89;90"` for broader coverage. Avoid `native` in normal Docker builds because GPUs are not exposed to the build container. |
+| `TLRC_CUDA_ARCHS` | `all` | All nvcc-supported targets by default; use e.g. `"86;90"` to narrow only TLRC. |
 | `NVCOMP_VERSION` | `5.3.0.16` | Archive version for the nvCOMP 5.3.0 CUDA 13 release. |
 | `TARGETARCH` | auto from BuildKit | Selects `linux-x86_64` for amd64/x86_64 builds and `linux-sbsa` for arm64/aarch64 builds. |
 | `NVCOMP_SHA256_AMD64` | (matches `NVCOMP_VERSION`) | SHA-256 of the nvCOMP `linux-x86_64` tarball; the `RUN` step rejects the download if this does not match. |
@@ -999,7 +1006,7 @@ Useful build arguments:
 > upgrade must also update the exact CMake dependency in the core and exported
 > package config. Only the CUDA 13 archive is wired into this image.
 
-For example, to build a single image that covers RTX 3090 / RTX A6000 (Ampere) and also Hopper, run:
+For example, to narrow the standalone image to SM 86 and SM 90 only:
 
 ```bash
 docker build \
@@ -1009,18 +1016,10 @@ docker build \
     src/tlrc
 ```
 
-##### A note on `native` inside `docker build`
-
-The local build path (see [Build the C++ core](#build-the-c-core)) can use
-`-DCMAKE_CUDA_ARCHITECTURES=native` because nvcc can directly probe the host's
-GPUs. Normal `docker build` does not expose GPUs to the build container, so
-`native` is not a reliable Docker default. Use an explicit architecture list
-instead, for example `--build-arg TLRC_CUDA_ARCHS="86;90"`.
-
-If you need true GPU-visible build steps, use Docker Buildx with a CDI-enabled
-GPU builder and adapt the Dockerfile for that environment. That is an advanced
-path; the supported Docker workflow for this project is build-once with an
-explicit architecture list, then run with `docker run --gpus all`.
+The default `all` and explicit subsets both work without GPUs during image
+construction. Use `docker run --gpus all` when later running CUDA workloads.
+ATen and CTest programs are required build artifacts in the image; no functional
+tests execute during image construction.
 
 #### Running the container
 

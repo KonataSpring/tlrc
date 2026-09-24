@@ -93,9 +93,9 @@ struct Batch {
   nc::PendingBatchedCompression compress_pending;
   nc::PendingBatchedDecompression decompress_pending;
   nc::BatchedCodecRetryStats retries;
+  SplitMergeRetryStats transform_retries;
   std::optional<common::ScopedEventPair> transform_events;
   std::optional<common::ScopedEventPair> codec_events;
-  bool completed = false;
   bool finalized = false;
   bool completion_submitted = false;
   bool aligned_copy = false;
@@ -163,10 +163,10 @@ bool prepare_round(const pl::ExecutionPlan& execution, const std::vector<pl::Bat
       }
       b.aligned_copy = !split && needs_arena;
     }
-  } catch (const std::exception& error) {
-    if (!nc::is_probable_cuda_oom_exception(error)) throw;
+  } catch (const common::CudaError& error) {
+    if (error.status() != cudaErrorMemoryAllocation) throw;
     common::check_cuda(cudaStreamSynchronize(compute), "drain before arena retry");
-    nc::clear_cuda_error_after_oom();
+    cudaGetLastError();
     if (memory) {
       for (auto& batch : active) {
         std::vector<void*> pointers;
@@ -247,6 +247,7 @@ struct PendingReport {
   std::size_t round;
   nc::ScratchStats scratch;
   nc::BatchedCodecRetryStats retries;
+  SplitMergeRetryStats transform_retries;
   std::vector<std::size_t> stored;
   double finalize_ms;
   std::optional<common::ScopedEventPair> transform;
@@ -256,7 +257,7 @@ struct PendingReport {
 };
 void defer_report(std::vector<PendingReport>& pending, const pl::BatchPlan& item, Batch& batch,
                   std::size_t round) {
-  pending.push_back({item, round, batch.result.scratch, batch.retries,
+  pending.push_back({item, round, batch.result.scratch, batch.retries, batch.transform_retries,
                      batch.result.compressed.compressed_bytes, batch.result.finalize_sync_ms,
                      std::move(batch.transform_events), std::move(batch.codec_events),
                      std::move(batch.input_events), std::move(batch.output_events)});
@@ -264,6 +265,11 @@ void defer_report(std::vector<PendingReport>& pending, const pl::BatchPlan& item
 void collect_reports(LibraryRunReport& report, const pl::ExecutionPlan& plan,
                      const std::vector<PendingReport>& pending, pl::BatchMemoryOperation operation) {
   for (const auto& row : pending) {
+    auto& planner = report.batch_planner;
+    planner.split_merge_oom_retry_count += row.transform_retries.oom_retry_count;
+    planner.split_merge_oom_retry_split_count += row.transform_retries.oom_retry_split_count;
+    planner.split_merge_oom_retry_max_depth = std::max(
+        planner.split_merge_oom_retry_max_depth, row.transform_retries.oom_retry_max_depth);
     const auto input_ms = event_ms(row.input);
     report.summary.host_to_device_stage_ms += input_ms;
     report.summary.read_ms += input_ms;
@@ -277,59 +283,29 @@ void collect_reports(LibraryRunReport& report, const pl::ExecutionPlan& plan,
 }
 
 void compress_batch(Batch& batch, const pl::CodecRun& run, Session& session) {
-  try {
-    batch.compress_pending = nc::launch_compress_device_buffers_batched(
-        batch.inputs, run.options, batch.stream, session.low.get());
-  } catch (const std::exception& e) {
-    if (!nc::is_probable_cuda_oom_exception(e)) throw;
-    nc::clear_cuda_error_after_oom();
-    batch.result = nc::compress_device_buffers_batched_with_oom_retry(
-        batch.inputs, run.options, batch.stream, &batch.retries, session.low.get());
-    batch.completed = true;
-  }
+  batch.compress_pending = nc::launch_compress_device_buffers_batched(
+      batch.inputs, run.options, batch.stream, session.low.get());
 }
 
-void finish_compress(Batch& batch, const pl::CodecRun& run, Session& session,
-                     bool ready = false) {
+void finish_compress(Batch& batch, bool ready = false) {
   if (batch.finalized) return;
-  if (!batch.completed) {
-    try {
-      batch.result =
-          nc::finalize_compress_device_buffers_batched(batch.compress_pending, batch.stream, ready);
-    } catch (const std::exception& e) {
-      if (!nc::is_probable_cuda_oom_exception(e)) throw;
-      nc::clear_cuda_error_after_oom();
-      batch.result = nc::compress_device_buffers_batched_with_oom_retry(
-          batch.inputs, run.options, batch.stream, &batch.retries, session.low.get());
-    }
-  }
+  batch.result = nc::finalize_compress_device_buffers_batched(
+      batch.compress_pending, batch.stream, ready, &batch.retries);
   event_stop(batch.codec_events, batch.stream);
   batch.finalized = true;
 }
 
-void finish_decompress(Batch& batch, const pl::CodecRun& run, Session& session,
-                       bool ready, bool metrics) {
+void finish_decompress(Batch& batch, bool ready, bool metrics) {
   if (batch.finalized) return;
   const auto begin = metrics ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  if (!batch.completed) {
-    try {
-      batch.result.scratch = nc::finalize_decompress_device_buffers_batched(
-          batch.decompress_pending, batch.stream, ready);
-    } catch (const std::exception& error) {
-      if (!nc::is_probable_cuda_oom_exception(error)) throw;
-      nc::clear_cuda_error_after_oom();
-      // This retry may read the compressed input again. Do not release its lease
-      // until both normal finalization and any retry have completed successfully.
-      nc::decompress_device_buffers_batched_with_oom_retry(batch.borrowed, batch.outputs,
-          batch.sizes, run.options, batch.stream, &batch.retries, session.low.get());
-    }
-  }
-  if (metrics && !ready && !batch.completed)
+  batch.result.scratch = nc::finalize_decompress_device_buffers_batched(
+      batch.decompress_pending, batch.stream, ready, &batch.retries);
+  if (metrics && !ready)
     batch.result.finalize_sync_ms = common::wall_elapsed_ms(begin, std::chrono::steady_clock::now());
   event_stop(batch.codec_events, batch.stream);
   batch.finalized = true;
 }
-}  // namespace
+} // namespace
 
 EncodeResult compress_tensors(const EncodeRequest& req) {
   const auto* destination_allocator = req.destination_allocator ? &req.destination_allocator : nullptr;
@@ -541,7 +517,7 @@ EncodeResult compress_tensors(const EncodeRequest& req) {
           const auto& d = descs.front();
           split_tensor_cuda(d.d_input, d.d_exp, d.d_sm, d.precision, d.layout, b.stream);
         } else {
-          split_tensors_cuda_batched_with_oom_retry(descs, b.stream, nullptr);
+          split_tensors_cuda_batched(descs, b.stream, &b.transform_retries);
         }
         event_stop(b.transform_events, b.stream);
         b.staged->mark_consumed(b.stream);
@@ -573,25 +549,19 @@ EncodeResult compress_tensors(const EncodeRequest& req) {
       bool compute_progress_failed = false;
       try {
         auto& batch = *active.front();
-        const auto& item = current.front();
         StagedInputs::ReadyEvent codec_ready;
-        if (!batch.completed) {
-          common::check_cuda(cudaEventCreateWithFlags(&codec_ready.event, cudaEventDisableTiming),
-                             "create codec progress event");
-          // launch includes sizes/status D2H. This control event is independent
-          // of reports and precedes all later compute submissions.
-          common::check_cuda(cudaEventRecord(codec_ready.event, batch.stream), "record codec progress");
-        }
+        common::check_cuda(cudaEventCreateWithFlags(&codec_ready.event, cudaEventDisableTiming),
+                           "create codec progress event");
+        // Launch includes sizes/status D2H. Recovery remains owned by the pending
+        // codec operation; this event describes its currently submitted batch.
+        common::check_cuda(cudaEventRecord(codec_ready.event, batch.stream), "record codec progress");
         const auto progress = [&] {
           if (batch.finalized) return;
-          if (!batch.completed) {
-            const auto status = cudaEventQuery(codec_ready.event);
-            if (status == cudaErrorNotReady) {
-              return;
-            } else common::check_cuda(status, "query codec progress");
-          }
+          const auto status = cudaEventQuery(codec_ready.event);
+          if (status == cudaErrorNotReady) return;
+          common::check_cuda(status, "query codec progress");
           try {
-            finish_compress(batch, execution.runs[item.run], *sessions[item.run], true);
+            finish_compress(batch, true);
           } catch (...) {
             compute_progress_failed = true;
             throw;
@@ -599,11 +569,11 @@ EncodeResult compress_tensors(const EncodeRequest& req) {
         };
         ahead = prefetch.stage(input_spans(pending.front()), memory, metrics, progress);
         if (metrics) ++report.batch_planner.prefetched_batch_count;
-      } catch (const std::exception& error) {
+      } catch (const common::CudaError& error) {
         if (compute_progress_failed) throw;
-        if (!nc::is_probable_cuda_oom_exception(error)) throw;
+        if (error.status() != cudaErrorMemoryAllocation) throw;
         prefetch.drain();
-        nc::clear_cuda_error_after_oom();
+        cudaGetLastError();
         memory.collect();
         ++prefetch.slot_fallbacks;
         prefetch.fallback_reason = "prefetch_allocation_failure";
@@ -621,7 +591,7 @@ EncodeResult compress_tensors(const EncodeRequest& req) {
       const auto& run = execution.runs[item.run];
       const auto& range = item.range;
       auto& b = *active[k];
-      finish_compress(b, run, *sessions[item.run]);
+      finish_compress(b);
       for (auto j = range.begin; j < range.end; ++j) {
         const auto local = j - range.begin;
         const auto& job = run.jobs[j];
@@ -999,19 +969,8 @@ DecodeResult decompress_tensors(const DecodeRequest& req) {
         for (std::size_t j = 0; j < b.outputs.size(); ++j)
           if (b.staged_parts[j]) b.outputs[j].ptr = batch_arena_ptr(b.arena, b.layout, j);
       }
-      {
-        try {
-          b.decompress_pending = nc::launch_decompress_device_buffers_batched(
-              b.borrowed, b.outputs, b.sizes, run.options, b.stream, sessions[item.run]->low.get());
-        } catch (const std::exception& e) {
-          if (!nc::is_probable_cuda_oom_exception(e)) throw;
-          nc::clear_cuda_error_after_oom();
-          nc::decompress_device_buffers_batched_with_oom_retry(b.borrowed, b.outputs, b.sizes,
-                                                               run.options, b.stream, &b.retries,
-                                                               sessions[item.run]->low.get());
-          b.completed = true;
-        }
-      }
+      b.decompress_pending = nc::launch_decompress_device_buffers_batched(
+          b.borrowed, b.outputs, b.sizes, run.options, b.stream, sessions[item.run]->low.get());
     }
     const auto complete_restore = [&](std::size_t k, bool ready) {
       const auto& item = current[k];
@@ -1019,7 +978,7 @@ DecodeResult decompress_tensors(const DecodeRequest& req) {
       const auto& range = item.range;
       auto& b = *active[k];
       if (b.completion_submitted) return;
-      finish_decompress(b, run, *sessions[item.run], ready, metrics);
+      finish_decompress(b, ready, metrics);
       const bool leased = !b.staged->owners.empty();
       const bool staged_raw = std::any_of(item.groups.begin(), item.groups.end(), [&](auto ti) {
         const auto& d = selected.tensors[ti];
@@ -1079,7 +1038,7 @@ DecodeResult decompress_tensors(const DecodeRequest& req) {
           const auto& d = merges.front();
           merge_tensor_cuda(d.d_exp, d.d_sm, d.d_output, d.precision, d.layout, b.stream);
         } else {
-          merge_tensors_cuda_batched_with_oom_retry(merges, b.stream, nullptr);
+          merge_tensors_cuda_batched(merges, b.stream, &b.transform_retries);
         }
         event_stop(b.transform_events, b.stream);
       }
@@ -1110,22 +1069,8 @@ DecodeResult decompress_tensors(const DecodeRequest& req) {
             if (active[k]->completion_submitted) continue;
             try {
               auto& batch = *active[k];
-              if (!batch.completed) {
-                try {
-                  if (!nc::progress_decompress_device_buffers_batched(batch.decompress_pending,
-                                                                      batch.stream)) continue;
-                } catch (const std::exception& error) {
-                  if (!nc::is_probable_cuda_oom_exception(error)) throw;
-                  // Drain before reusing the failed pending stage's session controls.
-                  batch.decompress_pending = {};
-                  nc::clear_cuda_error_after_oom();
-                  const auto& item = current[k];
-                  nc::decompress_device_buffers_batched_with_oom_retry(
-                      batch.borrowed, batch.outputs, batch.sizes, execution.runs[item.run].options,
-                      batch.stream, &batch.retries, sessions[item.run]->low.get());
-                  batch.completed = true;
-                }
-              }
+              if (!nc::progress_decompress_device_buffers_batched(
+                      batch.decompress_pending, batch.stream)) continue;
               complete_restore(k, true);
               if (metrics) ++report.batch_planner.restore_progress_completions;
             } catch (...) {
@@ -1137,10 +1082,10 @@ DecodeResult decompress_tensors(const DecodeRequest& req) {
         progress();
         ahead = prefetch.stage(input_spans(pending.front()), memory, metrics, progress);
         if (metrics) ++report.batch_planner.prefetched_batch_count;
-      } catch (const std::exception& error) {
-        if (compute_progress_failed || !nc::is_probable_cuda_oom_exception(error)) throw;
+      } catch (const common::CudaError& error) {
+        if (compute_progress_failed || error.status() != cudaErrorMemoryAllocation) throw;
         prefetch.drain();
-        nc::clear_cuda_error_after_oom();
+        cudaGetLastError();
         memory.collect();
         ++prefetch.slot_fallbacks;
         prefetch.fallback_reason = "restore_prefetch_allocation_failure";

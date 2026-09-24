@@ -10,6 +10,12 @@ container:
 - `/opt/venvs/vllm`: vLLM + LMCache + TLRC
 - `/opt/venvs/sglang`: SGLang + LMCache + TLRC
 
+Both environments currently use CPython 3.12.14. We will migrate the Docker
+environments to CPython 3.13.16 in a future update, once that release is available
+through the selected uv installer and the serving dependencies and native
+extensions have been validated against it. Python 3.13.16 is the planned target,
+not the current build default or a verified configuration.
+
 Do not use upstream vLLM/SGLang Dockerfiles for this deployment path. The
 reproducible build entry point is the workspace-level Dockerfile above.
 
@@ -42,7 +48,9 @@ This Dockerfile uses:
   `TARGETARCH`;
 - released vLLM and SGLang wheels installed from Python package indexes;
 - local LMCache and TLRC source trees copied from this workspace;
-- explicit source-tree version override for LMCache.
+- explicit source-tree version override for LMCache;
+- required ATen-enabled native SDKs and required GoogleTest/CTest program builds,
+  without executing tests.
 
 Local CUDA/C++ packages are built independently in each environment with the
 uv wheel cache disabled for that source-install step. This prevents the SGLang
@@ -70,7 +78,6 @@ Run from the repository root, referred to as `<workspace>` in this documentation
 DOCKER_BUILDKIT=1 docker build \
   -t tlrc_e2e:local \
   -f docker/Dockerfile.tlrc_e2e \
-  --build-arg TLRC_CUDA_ARCHS="86" \
   .
 ```
 
@@ -80,16 +87,14 @@ emulation configured. Otherwise the first `RUN` step can fail with
 `exec /bin/bash: exec format error` because the builder cannot execute the
 arm64 image.
 
-For an ARM64/SBSA deployment host, run the build on an ARM64 builder and pass a
-real CUDA architecture list for that GPU generation. For example, Grace Hopper
-uses Hopper SM 90:
+For an ARM64/SBSA deployment host, use an ARM64 builder. GPU architecture coverage
+still defaults to all nvcc targets; CPU platform selection is independent:
 
 ```bash
 DOCKER_BUILDKIT=1 docker build \
   --platform linux/arm64 \
   -t tlrc_e2e:arm64 \
   -f docker/Dockerfile.tlrc_e2e \
-  --build-arg TLRC_CUDA_ARCHS="90" \
   .
 ```
 
@@ -101,18 +106,23 @@ The Dockerfile currently maps nvCOMP archives as follows:
 The official uv image and uv-managed Python installation automatically follow
 the Docker target architecture.
 
-For multi-GPU fleets, pass the architecture list explicitly:
+TLRC and the project-owned LMCache build all CUDA 13 compiler-supported targets
+by default. To reduce build time and binary size for a specific deployment, narrow
+one or both components explicitly. For SM 86 and SM 90 only:
 
 ```bash
 DOCKER_BUILDKIT=1 docker build \
   -t tlrc_e2e:local \
   -f docker/Dockerfile.tlrc_e2e \
-  --build-arg TLRC_CUDA_ARCHS="80;86;89;90" \
+  --build-arg TLRC_CUDA_ARCHS="86;90" \
+  --build-arg LMCACHE_TORCH_CUDA_ARCH_LIST="8.6;9.0" \
   .
 ```
 
-Do not use `native` for normal Docker builds. Docker build usually has no stable
-view of the final deployment GPU.
+Both defaults use nvcc's `-arch=all` coverage without inspecting visible GPUs.
+The list follows the installed CUDA 13 compiler, including minor SM variants;
+it is not limited to one architecture per generation. Build-time coverage does
+not override the capabilities of nvCOMP or the serving-engine wheels.
 
 vLLM and SGLang are installed from released wheels by default:
 
@@ -137,19 +147,22 @@ the PyPI sdist is only a downloader stub. FlashInfer cubins are installed from
 `https://flashinfer.ai/whl` in both environments to avoid fetching them at first use.
 
 Each serving framework is resolved together with LMCache's build and runtime
-requirements. Both stacks use Torch 2.13.0, but their other pins differ, so keep
-the two environments separate. LMCache and TLRC are compiled against the Torch
+requirements. The default vLLM 0.29.0 and SGLang 0.5.20 releases both declare
+`torch==2.13.0`, transitively pinning the PyTorch version in both environments.
+The CUDA index is cu132; record the installed wheel's build suffix and provenance
+separately. Other dependency pins differ, so keep the environments separate.
+LMCache and TLRC are compiled against the Torch
 already installed in each environment. All dependency-install steps use the
 BuildKit uv cache; a failed network download does not discard previously cached
 wheels. GPU indexes are never exported globally to venv creation.
 
-Keep `LMCACHE_TORCH_CUDA_ARCH_LIST` and `TLRC_CUDA_ARCHS` aligned with
-the same deployment GPU target. `LMCACHE_TORCH_CUDA_ARCH_LIST` is also exported
-as `TORCH_CUDA_ARCH_LIST` while building TLRC, because PyTorch's CMake
-files otherwise try to autodetect GPU architectures during Docker build and may
-add unsupported targets such as `compute_50` on CUDA 13. For example, use
-`LMCACHE_TORCH_CUDA_ARCH_LIST="8.6"` with `TLRC_CUDA_ARCHS="86"`, or
-`LMCACHE_TORCH_CUDA_ARCH_LIST="9.0"` with `TLRC_CUDA_ARCHS="90"`.
+Architecture options are component-local. `TLRC_CUDA_ARCHS` accepts `all` or
+semicolon-separated SM numbers such as `86;90`. `LMCACHE_TORCH_CUDA_ARCH_LIST`
+accepts `all` or numeric capabilities such as `8.6;9.0+PTX`, and is passed only
+to LMCache source installation. TLRC's CMake owner handles its own CUDA targets,
+including the import of Torch build metadata. No architecture overrides are
+applied while installing vLLM, SGLang or other third-party Python dependencies.
+nvCOMP remains the explicit CUDA 13 prebuilt archive selected for the CPU platform.
 
 If `apt-get update` times out on `archive.ubuntu.com`,
 `security.ubuntu.com`, or `developer.download.nvidia.com`, the build machine
@@ -160,7 +173,6 @@ Use reachable mirrors explicitly. For example:
 DOCKER_BUILDKIT=1 docker build \
   -t tlrc_e2e:local \
   -f docker/Dockerfile.tlrc_e2e \
-  --build-arg TLRC_CUDA_ARCHS="86" \
   --build-arg UBUNTU_APT_MIRROR="https://mirrors.tuna.tsinghua.edu.cn/ubuntu" \
   --build-arg PYPI_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple" \
   --build-arg NVIDIA_DOWNLOAD_BASE_URL="https://developer.download.nvidia.cn" \
@@ -188,7 +200,6 @@ If downloading the nvCOMP archive from NVIDIA CDN times out during the
 DOCKER_BUILDKIT=1 docker build --network=host \
   -t tlrc_e2e:local \
   -f docker/Dockerfile.tlrc_e2e \
-  --build-arg TLRC_CUDA_ARCHS="86" \
   --build-arg NVIDIA_DOWNLOAD_BASE_URL="https://developer.download.nvidia.cn" \
   .
 ```
@@ -247,7 +258,7 @@ tlrc-sglang python -c \
   "import sglang, lmcache, tlrc; print('sglang env ok')"
 ```
 
-The wrappers set `VIRTUAL_ENV` and `PATH` only for the launched command. Direct
+The wrappers set `VIRTUAL_ENV`, `PATH` and `TLRC_NATIVE_PREFIX` for the launched command. Direct
 interpreter paths are also available as `/opt/venvs/vllm/bin/python` and
 `/opt/venvs/sglang/bin/python`.
 
@@ -328,82 +339,96 @@ tlrc-sglang python -m sglang.launch_server \
 This Dockerfile installs released vLLM/SGLang wheels. The custom behavior comes
 from the locally built LMCache and TLRC packages.
 
-## Core Pytest Validation
+## Installed C++ packages and optional tests
 
-Core pytest is self-contained: no model weights, datasets, benchmark snapshots,
-Transformers model construction, serving processes, or external downloads are
-needed. Inputs are small synthetic tensors/bit patterns; file-I/O cases generate
-their own temporary TLR containers. The larger source is 65,537 FP32 elements
-(256 KiB + 4 bytes), and allocator-churn cases use a 1 MiB scratch tensor.
-CUDA/nvCOMP workspace and context memory are additional; these input sizes are
-not a claim about total GPU memory or runtime. No model-scale stress or performance
-sweep is part of this suite.
+Every project Docker image installs both the Python package and the C++ SDK,
+including `tlrc::core`, `tlrc::split_merge` and `tlrc::aten`. ATen is required in
+these images. The Python wheel embeds its own native core; the separately installed
+SDK supplies headers, static libraries and CMake package exports for C++ consumers.
 
-All pytest RUN steps use `--network=none`, including the optional GPU validation
-image. Only dependency installation/download stages use the network. Model and
-dataset mounts are not needed to run core pytest.
+| Image/environment | Native SDK prefix | Ready-to-run CTest build tree |
+| --- | --- | --- |
+| Serving / vLLM | `/opt/tlrc/native/vllm` | `/opt/tlrc/build/vllm` |
+| Serving / SGLang | `/opt/tlrc/native/sglang` | `/opt/tlrc/build/sglang` |
+| Standalone core | `/usr/local` | `/opt/tlrc/build/core` |
 
-The normal deployment image build installs pytest and runs the TLRC **CPU
-test subset in both uv environments** after dependency/import checks. Test
-failures fail the build. CUDA is hidden for this step, GPU tests are explicitly
-deselected with `-m "not cuda"`, and third-party pytest plugin autoload is disabled.
-Build success therefore does **not** mean the CUDA regression suite passed.
-JUnit reports are saved inside the image at:
+The serving SDKs and test programs are compiled separately against each
+environment's resolved Torch. The wrappers expose the corresponding
+`TLRC_NATIVE_PREFIX`. C++ consumers requesting the `aten` component must supply
+that prefix and the same environment's `torch.utils.cmake_prefix_path` to CMake.
+Do not mix native artifacts or Python extension wheels across environments.
 
-```text
-/opt/tlrc/test-results/cpu-vllm.xml
-/opt/tlrc/test-results/cpu-sglang.xml
-```
+Building and retaining the CTest programs is mandatory in both Docker paths;
+`TLRC_BUILD_ATEN_ADAPTER=ON` and `TLRC_BUILD_TESTS=ON` are fixed build settings.
+Only running the tests is optional. pytest 8.4.2, CMake/CTest and GoogleTest 1.18.0
+are supplied for user-invoked validation.
+The GoogleTest source archive and SHA-256 are owned by `src/tlrc/tests/CMakeLists.txt`;
+CMake builds it from source with the native tests for the selected Torch ABI;
+Docker does not reuse a base image's precompiled GoogleTest package. Its sources and build products stay in each
+test build tree. No pytest, CTest, import-smoke check or serving process executes
+during image construction. Build success establishes installation/compilation,
+not a functional test result.
 
-The standalone `src/tlrc/Dockerfile` also runs its CPU subset, using the NGC
-image's Python, and saves `cpu-core.xml` in the same results directory.
+### Recommended optional Python validation
 
-For a normal GPU-enabled container, run the installed core's matching frozen tests:
+Use pytest to check the installed Python package and the native core it invokes.
+The suite uses synthetic tensors and generated temporary files: no models,
+datasets or inference services are required.
 
 ```bash
 docker run --rm --gpus all --ipc=host \
   -e PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-  tlrc_e2e:local tlrc-vllm python -m pytest -q -x -ra --require-cuda \
+  tlrc_e2e:local tlrc-vllm python -m pytest -q -ra --require-cuda \
+  -c /opt/tlrc/tlrc/python/pyproject.toml /opt/tlrc/tlrc/python/tests
+
+docker run --rm --gpus all --ipc=host \
+  -e PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  tlrc_e2e:local tlrc-sglang python -m pytest -q -ra --require-cuda \
   -c /opt/tlrc/tlrc/python/pyproject.toml /opt/tlrc/tlrc/python/tests
 ```
 
-Use `tlrc-sglang` to validate the other environment. `--require-cuda` fails when
-CUDA is unavailable or no CUDA tests are selected, rather than accepting a
-CPU-only result. A single-GPU run still skips the explicitly two-device test;
-read the skip summary. These are core regression tests, not serving E2E tests.
+Without a GPU, omit `--gpus all`, replace `--require-cuda` with `-m "not cuda"`,
+and report the result as CPU-only. Required CUDA runs fail when CUDA is unavailable
+or no CUDA cases are selected; the explicitly two-device test skips on one GPU.
+pytest manages its cache and temporary files. A passing core suite is not a
+serving-performance result.
 
-An optional [GPU validation Dockerfile](Dockerfile.tlrc_gpu_tests) runs the full
-suite in both environments as a build step and fails if either run fails. It
-uses Dockerfile frontend 1.27 and `RUN --device`; the ordinary Dockerfile remains
-on 1.7 and does not require this feature. Prerequisites are a GPU/CDI-enabled
-BuildKit builder (BuildKit >= 0.20) and device entitlement enabled both on the
-builder and for the build request. See Docker's
-[RUN --device reference](https://docs.docker.com/reference/dockerfile/#run---device)
-and [CDI setup](https://docs.docker.com/build/building/cdi/).
+For the standalone image:
 
 ```bash
-# TEST_IMAGE must be visible to the selected builder. A separate docker-container
-# builder may need a registry image, not just a tag in the local Docker daemon.
-TEST_IMAGE=tlrc_e2e:local
-docker buildx build --builder gpu-builder --allow device --no-cache \
-  --build-arg TEST_IMAGE="$TEST_IMAGE" \
-  -f docker/Dockerfile.tlrc_gpu_tests -t tlrc_e2e:gpu-tested --load .
+docker run --rm --gpus all --ipc=host \
+  -e PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  tlrc:cu13 python -m pytest -q -ra --require-cuda \
+  -c /opt/tlrc_src/python/pyproject.toml /opt/tlrc_src/python/tests
 ```
 
-Replace `gpu-builder` with your configured builder. `--no-cache` is intentional:
-cached RUN layers are not fresh validation on the current GPU. Build architectures
-must include the validation GPU. Reports are `cuda-vllm.xml` and `cuda-sglang.xml`
-under `/opt/tlrc/test-results/` in the validated image. No Docker build or GPU test
-was run during the local, static-only implementation of this change.
+### Optional C++ validation
+
+The C++ programs are already built, including the ATen group. They are available
+when users need direct C++ API validation and are not part of the default pytest
+workflow. Run them explicitly:
+
+```bash
+docker run --rm --gpus all --ipc=host tlrc_e2e:local \
+  tlrc-vllm ctest --test-dir /opt/tlrc/build/vllm --output-on-failure --no-tests=error
+docker run --rm --gpus all --ipc=host tlrc_e2e:local \
+  tlrc-sglang ctest --test-dir /opt/tlrc/build/sglang --output-on-failure --no-tests=error
+docker run --rm --gpus all --ipc=host tlrc:cu13 \
+  ctest --test-dir /opt/tlrc/build/core --output-on-failure --no-tests=error
+```
+
+CTest manages its records under the selected build tree. Use labels `cpu`, `cuda`,
+`aten` and `multi_gpu` to select cases, and inspect skipped cases. These commands
+do not run automatically when building or starting the image.
 
 ## Build Arguments
 
 | Argument | Default | Purpose |
 | --- | --- | --- |
-| `BASE_IMAGE` | `nvidia/cuda:13.0.2-devel-ubuntu22.04` | CUDA/toolchain base image. |
+| `BASE_IMAGE` | `nvidia/cuda:13.2.1-devel-ubuntu24.04` | CUDA/toolchain base image. |
 | `TARGETARCH` | auto from BuildKit | Selects amd64/x86_64 or arm64/SBSA downloads. |
 | `UV_VERSION` | `0.11.28` | uv release copied from the official multi-architecture image. |
-| `PYTHON_VERSION` | `3.12.13` | Exact uv-managed CPython version used by both isolated environments. |
+| `PYTHON_VERSION` | `3.12.14` | Exact uv-managed CPython version used by both isolated environments. |
 | `UV_PYTHON_INSTALL_MIRROR` | empty | Optional mirror for uv's `python-build-standalone` downloads. |
 | `UBUNTU_APT_MIRROR` | empty | Optional replacement for Ubuntu apt endpoints, useful when `archive.ubuntu.com` or `security.ubuntu.com` is unreachable. |
 | `NVIDIA_DOWNLOAD_BASE_URL` | `https://developer.download.nvidia.com` | Base URL for NVIDIA downloads, including nvCOMP tarballs. Can be set to `https://developer.download.nvidia.cn` on networks where that endpoint is faster. |
@@ -413,14 +438,15 @@ was run during the local, static-only implementation of this change.
 | `NVIDIA_PYPI_INDEX_URL` | `https://pypi.nvidia.com` | NVIDIA wheel index required for cuda-tile; scoped to GPU dependency installs, not venv creation. |
 | `FLASHINFER_INDEX_URL` | `https://flashinfer.ai/whl` | Released FlashInfer cubin wheel index. |
 | `FLASHINFER_VERSION` | `0.6.18` | Cubin version matching both serving frameworks' FlashInfer dependency. |
-| `CUDA_SHORT` | `130` | CUDA wheel index suffix. |
+| `CUDA_SHORT` | `132` | CUDA wheel index suffix. |
 | `VLLM_VERSION` | `0.29.0` | Released vLLM wheel version installed into `/opt/venvs/vllm`. |
 | `SGLANG_VERSION` | `0.5.20` | Released SGLang wheel version installed into `/opt/venvs/sglang`. |
 | `DATASETS_VERSION` | `4.8.5` | Hugging Face `datasets` version installed for the LongBench-based E2E benchmark scripts. |
 | `FSSPEC_VERSION` | `2026.2.0` | `fsspec` version pinned to satisfy `datasets` while preventing later dependency installs from upgrading it. |
-| `PYTEST_VERSION` | `8.4.2` | Pytest installed in both uv environments for build-time CPU checks and GPU regression runs. |
-| `LMCACHE_TORCH_CUDA_ARCH_LIST` | `8.6` | CUDA architectures compiled by LMCache, using PyTorch format such as `8.6` or `8.0;8.6;9.0`. |
-| `TLRC_CUDA_ARCHS` | `86` | CUDA architectures for TLRC. |
+| `PYTEST_VERSION` | `8.4.2` | Pytest installed in both uv environments for user-invoked validation. |
+| `LMCACHE_TORCH_CUDA_ARCH_LIST` | `all` | All nvcc targets for our LMCache; optionally e.g. `8.6;9.0+PTX`. |
+| `TLRC_CUDA_ARCHS` | `all` | All nvcc targets for TLRC; optionally e.g. `86;90`. |
+| `TLRC_BUILD_JOBS` | `4` | Parallel native C++/ATen/test build jobs; compilation only. |
 | `NVCOMP_VERSION` | `5.3.0.16` | Official archive version for nvCOMP release 5.3.0, CUDA 13. |
 | `NVCOMP_SHA256_AMD64` | pinned digest | Verifies nvCOMP `linux-x86_64` archive. |
 | `NVCOMP_SHA256_ARM64` | pinned digest | Verifies nvCOMP `linux-sbsa` archive. |
@@ -448,16 +474,12 @@ was run during the local, static-only implementation of this change.
   LMCache enables compression through `--tlrc-mode`. Packages and cache blobs
   use `TLRPK001` containers with `TLRMTA01` metadata version 6.
 
-- TLRC is built once inside each uv-managed environment so the extension
-  links against that environment's exact Torch installation.
-- LMCache is likewise rebuilt for each environment, then `uv pip check` and
-  import smoke checks validate both dependency stacks during the image build.
-  Import checks run from `/workspace` with Python `-I`, so neither the source
-  checkout nor `PYTHONPATH` can shadow the installed wheels. They explicitly
-  import `lmcache_native`, `cuda_ops`, `device_ops`, and each serving connector,
-  and print the installed LMCache path. Missing native extensions remain fatal;
-  LMCache's CLI-only fallback is not accepted as a successful installation.
-  TLRC's CPU pytest subset is then run in each environment; CUDA coverage is separate.
+- TLRC's Python extension, native C++/ATen SDK and required test executables
+  are built independently for each serving environment. LMCache is likewise rebuilt
+  from the project-owned source tree with `--no-build-isolation --no-deps`.
+- Dependency/import checks and functional tests are optional runtime commands.
+  Users can run `uv pip check --python "$VLLM_PYTHON"` or the matching SGLang
+  interpreter when diagnosing an installation. No validation suite is a build gate.
 - uv, managed Python, and nvCOMP downloads support `linux/amd64` and
   `linux/arm64`. The full vLLM/SGLang dependency stack may still contain
   third-party wheels that are less available on arm64; if an arm64 build fails,
@@ -469,10 +491,11 @@ was run during the local, static-only implementation of this change.
   intentionally not copied into the image. Mount the runtime inputs you need
   explicitly.
 
-## Regression test targets
+## Benchmark entry point
 
-The ordinary image runs both core and focused LMCache CPU tests in each serving
-environment. The optional GPU test image additionally runs both CUDA suites and
-uses a 1 GiB shared-memory mount for real allocator tests. These test targets do
-not start vLLM or SGLang model servers. Test results distinguish CPU, CUDA and
-service-level E2E validation; passing one does not imply passing the others.
+See [the benchmark environment and launch guide](../benchmarks/README.md#environment-options)
+for manual-install and Docker commands. Benchmark drivers manage their own serving
+processes; do not start the example servers concurrently with a paper run.
+The supported engine versions are vLLM 0.29.0 and SGLang 0.5.20, together with this
+repository's LMCache 0.5.5 source. Other engine versions are not guaranteed to
+produce consistent compatibility, behavior or measurements.

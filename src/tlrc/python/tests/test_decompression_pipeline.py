@@ -34,9 +34,15 @@ def test_restore_releases_input_at_last_reader(mode, output_device, reports, pre
 
 
 @pytest.mark.parametrize("mode,raw_part", [("exp", "sm_payload"), ("sm", "exp_payload")])
-def test_python_mixed_package_locations_remain_rejected(mode, raw_part):
+@pytest.mark.parametrize("output_device", ["cpu", "cuda"])
+@pytest.mark.parametrize("reports", [False, True])
+def test_mixed_package_locations_restore_bit_exact(mode, raw_part, output_device, reports):
     source = {"x": torch.arange(1027, dtype=torch.float16)}
     package = tlrc.encode(source, compression_mode=mode, output_location="cpu").package
-    setattr(package, raw_part, getattr(package, raw_part).cuda())
-    with pytest.raises(RuntimeError, match="both be CPU.*both be CUDA"):
-        tlrc.decode(package, generate_report=True)
+    raw = getattr(package, raw_part).cuda()
+    setattr(package, raw_part, raw)
+    outputs = {name: torch.empty_like(value, device=output_device) for name, value in source.items()}
+    result = tlrc.decode(package, outputs=outputs, generate_report=reports)
+    assert_selected_equal(source, result.entries)
+    assert getattr(package, raw_part).data_ptr() == raw.data_ptr()
+    assert (result.report is not None) == reports

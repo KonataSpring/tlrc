@@ -32,6 +32,7 @@ deployment configuration:
 |   |   |   |-- nvcomp_codec/     # nvCOMP low-level codecs and batch facade
 |   |   |   `-- top/              # execution, planning, and package orchestration
 |   |   |-- python/               # pybind bindings, Python package, and tests
+|   |   |-- tests/                # public GoogleTest + CTest functional suite
 |   |   `-- cmake/                # CMake package configuration
 |   `-- LMCache-v0.5.5/           # LMCache v0.5.5 runtime with TLRC integration
 |-- benchmarks/
@@ -42,7 +43,6 @@ deployment configuration:
 |   `-- helper/                   # dataset preparation helpers
 |-- docker/
 |   |-- Dockerfile.tlrc_e2e
-|   |-- Dockerfile.tlrc_gpu_tests  # explicit GPU validation image
 |   `-- README.md                 # image build and deployment guide
 |-- LICENSE
 `-- README.md
@@ -58,7 +58,8 @@ have the following additional directories:
 |   `-- prv/                      # private working notes
 |-- model/                        # locally supplied model repositories
 |-- dataset/                      # locally prepared benchmark datasets
-|-- BM_results/                   # generated benchmark results and logs
+|-- BM_results/                   # paper-run results and associated artifacts
+|-- .tmp/                         # local developer tests, diagnostics and results
 `-- .venvs/                       # optional non-Docker uv environments
 ```
 
@@ -69,7 +70,14 @@ Private design notes and experiment instructions live in `futurework/prv/`.
 The local `AGENTS.md` independently defines the current technology stack,
 version declarations, coding conventions, and work boundaries. The entire
 `futurework/` directory and `AGENTS.md` are excluded from version control and
-Docker build contexts.
+Docker build contexts. `.tmp/` is also excluded from Git and Docker contexts.
+
+User-runnable functional suites are maintained separately: Python uses pytest in
+`src/tlrc/python/tests/`; C++ uses GoogleTest + CTest in `src/tlrc/tests/`.
+See the [C++ test guide](src/tlrc/tests/README.md). Their caches and build outputs
+follow framework defaults and user configuration. `benchmarks/` contains paper-run
+performance workloads and required support tools; developer checks and performance
+experiments keep scripts and results together in `.tmp/`.
 
 ## Core Library
 
@@ -122,8 +130,13 @@ It builds two isolated uv-managed Python environments in one container:
 - `/opt/venvs/vllm`: vLLM + LMCache + TLRC
 - `/opt/venvs/sglang`: SGLang + LMCache + TLRC
 
-See `docker/README.md` for build arguments, architecture notes, and runtime
-commands.
+Each environment also has its own installed C++ SDK with ATen and prebuilt
+GoogleTest/CTest programs. Builds install/compile only; pytest is the recommended
+optional runtime validation and C++ tests remain user-invoked.
+TLRC and the project-owned LMCache default to all targets supported by the CUDA 13
+compiler. Component-local subset overrides are documented in the Docker guide;
+the prebuilt engine/Torch wheels and nvCOMP CUDA 13 archive are unaffected.
+See `docker/README.md` for build arguments, SDK prefixes and test commands.
 
 ## Benchmarks
 

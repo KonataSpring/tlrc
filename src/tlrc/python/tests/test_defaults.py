@@ -20,7 +20,7 @@ def test_public_default_options_match_core_policy() -> None:
     assert scheduler.pinned_memory_fraction == 0.90
     assert scheduler.input_staging_window_bytes == 128 * 1024**2
     assert scheduler.batched_codec_backend == tlrc.BatchedCodecBackend.LOW_LEVEL
-    assert scheduler.workspace_reuse == 0
+    assert scheduler.workspace_reuse == 1
     assert tlrc.TlrPackageMeta().version == 6
     assert tlrc.TlrPackageMeta().compression_mode == tlrc.CompressionMode.EXP
     assert tlrc.CodecOptions().cascaded_rles == 4
@@ -39,11 +39,9 @@ def test_public_encode_decode_names_and_distribution() -> None:
     from importlib.metadata import version
     assert version("tlrc") == "0.3.0"
     assert callable(tlrc.encode) and callable(tlrc.decode)
-    for name in ("tensors_split_compress", "tensors_decompress_merge",
-                 "CompressionPackage", "CompressionResult", "DecompressionResult"):
-        assert not hasattr(tlrc, name)
-    for name in ("_tensors_split_compress", "_tensors_decompress_merge"):
-        assert not hasattr(tlrc._C, name)
+    assert {"encode", "decode", "TlrPackage", "EncodeResult", "DecodeResult"} <= set(tlrc.__all__)
+    assert callable(tlrc._C._encode) and callable(tlrc._C._decode)
+    assert tlrc.TlrPackage is tlrc._C.TlrPackage
 
 
 @pytest.mark.cuda

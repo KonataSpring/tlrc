@@ -736,8 +736,6 @@ def parse_args_to_config(
     Returns:
         StorageManagerConfig: The configuration object.
     """
-    if hasattr(args, "bftc_mode"):
-        raise ValueError("bftc_mode is not accepted; configure tlrc_mode explicitly")
     shm_name = getattr(args, "shm_name", None)
     if shm_name is None:
         memory_config = L1MemoryManagerConfig(

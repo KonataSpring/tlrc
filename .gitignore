@@ -7,7 +7,7 @@
 /dataset/
 /model/
 /ref/
-/tmp/
+/.tmp/
 
 # Local environments and secrets
 /.venv/
@@ -40,6 +40,8 @@ _skbuild/
 wheelhouse/
 **/CMakeFiles/
 **/CMakeCache.txt
+**/CTestTestfile.cmake
+**/Testing/
 **/cmake_install.cmake
 **/compile_commands.json
 **/.ninja_*

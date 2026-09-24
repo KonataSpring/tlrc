@@ -9,6 +9,7 @@ kernels, Cascade-AC encode/decode, position kernels, and event recorders.
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 import os
+import re
 import shutil
 
 if TYPE_CHECKING:
@@ -95,6 +96,32 @@ def resolve_build_parallelism() -> tuple[int, int, bool]:
     return jobs, threads, export_jobs
 
 
+def cuda_architecture_flags() -> list[str]:
+    """TLRC fork: build every nvcc target by default, without GPU detection.
+
+    Explicit TORCH_CUDA_ARCH_LIST values use numeric capabilities, optionally
+    with +PTX. Pass flags directly so PyTorch's architecture-name table cannot
+    omit targets supported by the installed compiler (for example SM 88).
+    nvcc owns validation of whether a requested target exists in this toolkit.
+    """
+    requested = os.environ.get("TORCH_CUDA_ARCH_LIST", "all").strip() or "all"
+    if requested == "all":
+        return ["-arch=all"]
+    flags: list[str] = []
+    for capability in re.split(r"[;\s]+", requested):
+        match = re.fullmatch(r"([1-9][0-9]*)\.([0-9])([af]?)(\+PTX)?", capability)
+        if match is None:
+            raise ValueError(
+                "TORCH_CUDA_ARCH_LIST must be all or numeric capabilities "
+                "such as 8.6;9.0+PTX"
+            )
+        target = "".join(match.group(i) for i in (1, 2, 3))
+        flags.append(f"-gencode=arch=compute_{target},code=sm_{target}")
+        if match.group(4):
+            flags.append(f"-gencode=arch=compute_{target},code=compute_{target}")
+    return list(dict.fromkeys(flags))
+
+
 class CudaProfile(BuildProfile):
     """CUDA GPU extension build profile."""
 
@@ -145,7 +172,7 @@ class CudaProfile(BuildProfile):
             "CUDA build parallelism: MAX_JOBS=%d NVCC_THREADS=%d"
             % (max_jobs, nvcc_threads)
         )
-        nvcc_flags = [flag_cxx_abi]
+        nvcc_flags = [flag_cxx_abi, *cuda_architecture_flags()]
         # --threads=1 is a no-op; omit it to keep the historical command line.
         if nvcc_threads > 1:
             nvcc_flags.append(f"--threads={nvcc_threads}")

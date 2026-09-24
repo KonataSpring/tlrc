@@ -43,7 +43,7 @@ After preparing datasets and each model's tokenizer/config, run from the workspa
 
 ```bash
 cd <workspace>
-/opt/venvs/vllm/bin/python benchmarks/helper/prepare_e2e_samples.py
+"${PYTHON_BIN:?Select the benchmark Python environment first}" benchmarks/helper/prepare_e2e_samples.py
 ```
 
 This performs tokenization and dataset processing only. It does not load model

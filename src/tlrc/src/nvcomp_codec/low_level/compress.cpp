@@ -17,7 +17,7 @@
 
 namespace tlrc::nvcomp_codec::low_level {
 
-PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
+std::shared_ptr<PendingBatchedCompressionImpl> launch_compress_device_buffers_batched_low_level(
     const std::vector<BatchedInputBufferView>& inputs,
     const BatchedCodecOptions& opts,
     cudaStream_t stream,
@@ -58,9 +58,7 @@ PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
     impl->completed_result.compressed.low_level_subchunk_compressed_sizes.assign(
         inputs.size(),
         std::vector<std::uint32_t>{});
-    PendingBatchedCompression pending;
-    pending.impl = std::move(impl);
-    return pending;
+    return impl;
   }
   validate_low_level_subchunk_inputs(subchunks, opts.codec_opts, alignment);
   impl->low_level_pending = 1;
@@ -157,9 +155,7 @@ PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
       controls.output_sizes(), controls.statuses(), stream);
   controls.download_compress();
 
-  PendingBatchedCompression pending;
-  pending.impl = std::move(impl);
-  return pending;
+  return impl;
 }
 
 BatchedCodecResult finalize_compress_device_buffers_batched_low_level(

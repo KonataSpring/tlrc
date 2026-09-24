@@ -29,7 +29,7 @@ enum class CompressionMode {
 
 enum class ExecutionMode {
   SEQUENTIAL = 0,
-  // Value 1 (retired SINGLE_STREAM) is not accepted.
+  // Wire value 1 is reserved.
   MULTI_STREAM = 2
 };
 
@@ -98,7 +98,7 @@ struct SplitMergeOptions {
 struct SchedulerOptions {
   ExecutionMode execution_mode = ExecutionMode::MULTI_STREAM;
   // Disable only lookahead/transfer overlap, retaining the same batched compute
-  // and pinned staging mechanisms. Does not restore the retired SINGLE_STREAM.
+  // and pinned staging mechanisms.
   int enable_input_prefetch = 1;
   // Fraction of available CPU RAM reserved for the two reusable pinned windows.
   double pinned_memory_fraction = 0.90;
@@ -110,14 +110,14 @@ struct SchedulerOptions {
 
   BatchedCodecBackend batched_codec_backend = BatchedCodecBackend::LOW_LEVEL;
 
-  // Defaults to disabled to minimize peak memory. When enabled, tlrc
+  // Enabled by default. When enabled, tlrc
   // may keep stream-ordered internal temporary workspaces between batches.
   // Temporary codec buffers can be retained in the workspace pool:
   //   acquire from the workspace buffer pool, release with the producing stream,
   //   and keep final package payloads outside the pool.
   // It does not change package ownership or make final EXP/SM payloads reusable.
   // Completed input windows may be cached (two windows at the effective size).
-  int workspace_reuse = 0;
+  int workspace_reuse = 1;
   // Opt-in pinned HOST allocations for library-owned HOST compression package
   // payloads. External caller-provided HOST buffers are never registered or
   // replaced.

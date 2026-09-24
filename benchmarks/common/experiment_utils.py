@@ -141,12 +141,18 @@ def device_monitor(gpu: int, path: Path):
         "exact_peak": False})
 
 MATRIX_MANIFEST_SCHEMA_VERSION = 2
+_MATRIX_MANIFEST_FIELDS = frozenset({
+    "schema_version", "config", "cases", "python", "input_file_metadata",
+    "snapshot_export",
+})
 
 
 def validate_matrix_manifest(manifest: dict) -> None:
-    """Accept only the current matrix contract; old runs need a new directory."""
+    """Accept only the current matrix schema and its declared fields."""
     if (not isinstance(manifest, dict)
             or type(manifest.get("schema_version")) is not int
-            or manifest["schema_version"] != MATRIX_MANIFEST_SCHEMA_VERSION
-            or "benchmark_source_digest" in manifest):
-        raise ValueError("Matrix manifest requires schema_version=2 without a source digest; start a new run")
+            or manifest["schema_version"] != MATRIX_MANIFEST_SCHEMA_VERSION):
+        raise ValueError("Matrix manifest requires schema_version=2")
+    unknown_fields = manifest.keys() - _MATRIX_MANIFEST_FIELDS
+    if unknown_fields:
+        raise ValueError(f"Unsupported matrix manifest fields: {sorted(unknown_fields)}")

@@ -1,0 +1,2 @@
+# Benchmark entrypoints are executed by Bash, including Windows bind mounts.
+/benchmarks/**/*.sh text eol=lf

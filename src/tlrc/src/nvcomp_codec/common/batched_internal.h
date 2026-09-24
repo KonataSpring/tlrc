@@ -106,14 +106,8 @@ PendingBatchedCompression launch_compress_device_buffers_batched(
 BatchedCodecResult finalize_compress_device_buffers_batched(
     PendingBatchedCompression& pending,
     cudaStream_t stream,
-    bool stream_already_synchronized = false);
-
-BatchedCodecResult compress_device_buffers_batched_with_oom_retry(
-    const std::vector<BatchedInputBufferView>& inputs,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream,
-    BatchedCodecRetryStats* retry_stats,
-    LowLevelBatchedSession* low_level_session = nullptr);
+    bool stream_already_synchronized = false,
+    BatchedCodecRetryStats* retry_stats = nullptr);
 
 PendingBatchedDecompression launch_decompress_device_buffers_batched(
     const BatchedCompressedBuffer& compressed,
@@ -126,21 +120,13 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched(
 ScratchStats finalize_decompress_device_buffers_batched(
     PendingBatchedDecompression& pending,
     cudaStream_t stream,
-    bool stream_already_synchronized = false);
+    bool stream_already_synchronized = false,
+    BatchedCodecRetryStats* retry_stats = nullptr);
 
 // Advance only completed stages. Checks preflight before submitting decode;
 // true means the final status check has passed, not merely that work was queued.
 bool progress_decompress_device_buffers_batched(
     PendingBatchedDecompression& pending, cudaStream_t stream);
-
-void decompress_device_buffers_batched_with_oom_retry(
-    const BatchedCompressedBuffer& compressed,
-    const std::vector<BatchedOutputBufferView>& outputs,
-    const std::vector<std::size_t>& uncompressed_bytes,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream,
-    BatchedCodecRetryStats* retry_stats,
-    LowLevelBatchedSession* low_level_session = nullptr);
 
 void free_batched_compressed_buffer(
     BatchedCompressedBuffer& buf,

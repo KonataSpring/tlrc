@@ -1756,15 +1756,26 @@ def source_selection_spec(args: argparse.Namespace) -> dict[str, Any]:
     return spec
 
 
+_SOURCE_MANIFEST_FIELDS = frozenset({
+    "schema_version", "selection_spec", "selection_policy", "resolved_input_tokens",
+    "resolved_max_model_len", "sources", "request_lengths", "requests",
+    "tokenizer_class", "tokenizer_versions", "source_ids",
+})
+
+
 def load_selected_sources(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
     path = resolve_workspace_path(args.source_manifest)
     manifest = json.loads(path.read_text(encoding="utf-8"))
-    if manifest.get("schema_version") != 3 or manifest.get("selection_spec") != source_selection_spec(args):
+    if (not isinstance(manifest, dict)
+            or type(manifest.get("schema_version")) is not int
+            or manifest["schema_version"] != 3
+            or manifest.get("selection_spec") != source_selection_spec(args)):
         raise ValueError(f"Source manifest requires schema v3 and matching settings: {path}; prepare a new manifest")
+    unknown_fields = manifest.keys() - _SOURCE_MANIFEST_FIELDS
+    if unknown_fields:
+        raise ValueError(f"Unsupported source manifest fields: {sorted(unknown_fields)}")
     if manifest.get("tokenizer_class") != type(tokenizer).__name__:
         raise ValueError("Tokenizer class differs from the fixed source selection")
-    if "tokenizer_identity" in manifest or "selection_reused_from_model" in manifest:
-        raise ValueError("Legacy source fingerprint fields are unsupported; prepare a schema v3 manifest")
     sources = [SourceText(**row) for row in manifest["sources"]]
     expected = (args.mrc_session_count or args.sample_limit) if args.workload == "multi-round-chat" else args.sample_limit
     if len(sources) != expected or len({source.source_id for source in sources}) != expected:

@@ -1,294 +1,133 @@
+#include "nvcomp_codec/batched/pending_internal.h"
 #include "nvcomp_codec/common/batched_error.h"
-#include "common/common_internal.h"
 #include "nvcomp_codec/common/batched_options.h"
 #include "nvcomp_codec/common/batched_validation.h"
-#include "nvcomp_codec/batched/pending_internal.h"
 #include "nvcomp_codec/low_level/batched_state.h"
 
-#include <algorithm>
-#include <cstdint>
-#include <optional>
-#include <string>
-
-namespace tlrc::nvcomp_codec::batched {
+namespace tlrc::nvcomp_codec {
 namespace {
-struct BatchedDecompressOnceResult { ScratchStats scratch{}; };
-BatchedDecompressOnceResult decompress_device_buffers_batched_once(
-    const BatchedCompressedBuffer& compressed,
-    const std::vector<BatchedOutputBufferView>& outputs,
-    const std::vector<std::size_t>& uncompressed_bytes,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream,
-    LowLevelBatchedSession* low_level_session) {
-  auto pending = launch_decompress_device_buffers_batched(
-      compressed,
-      outputs,
-      uncompressed_bytes,
-      opts,
-      stream,
-      low_level_session);
-  BatchedDecompressOnceResult result;
-  result.scratch =
-      finalize_decompress_device_buffers_batched(
-          pending,
-          stream,
-          false);
-  return result;
-}
+struct DecompressionOperation {
+  BatchedCompressedBuffer compressed;
+  std::vector<BatchedOutputBufferView> outputs;
+  std::vector<std::size_t> sizes;
+  BatchedCodecOptions options;
+  cudaStream_t stream;
+  std::unique_ptr<LowLevelBatchedSession> owned_session;
+  LowLevelBatchedSession* session;
+  std::shared_ptr<PendingBatchedDecompressionImpl> submitted;
+  CodecBatchProgress progress;
+  ScratchStats scratch;
 
-void record_retry_leaf(
-    BatchedCodecRetryStats* stats,
-    std::size_t base,
-    std::size_t count,
-    std::size_t depth,
-    int from_oom_retry,
-    const ScratchStats& scratch) {
-  if (stats == nullptr) {
-    return;
-  }
-  stats->leaves.push_back(BatchedCodecRetryLeaf{
-      base,
-      base + count,
-      depth,
-      from_oom_retry,
-      scratch});
-}
-
-BatchedCompressedBuffer slice_compressed_buffer(
-    const BatchedCompressedBuffer& compressed,
-    std::size_t begin,
-    std::size_t end) {
-  BatchedCompressedBuffer out;
-  out.device_chunks.reserve(end - begin);
-  out.compressed_bytes.reserve(end - begin);
-  if (!compressed.low_level_subchunk_compressed_sizes.empty()) {
-    out.low_level_subchunk_compressed_sizes.reserve(end - begin);
-  }
-  for (std::size_t i = begin; i < end; ++i) {
-    out.device_chunks.push_back(compressed.device_chunks[i]);
-    out.compressed_bytes.push_back(compressed.compressed_bytes[i]);
-    if (!compressed.low_level_subchunk_compressed_sizes.empty()) {
-      out.low_level_subchunk_compressed_sizes.push_back(
-          compressed.low_level_subchunk_compressed_sizes[i]);
+  DecompressionOperation(const BatchedCompressedBuffer& source,
+                         const std::vector<BatchedOutputBufferView>& targets,
+                         const std::vector<std::size_t>& bytes,
+                         const BatchedCodecOptions& opts, cudaStream_t s,
+                         LowLevelBatchedSession* borrowed)
+      : outputs(targets), sizes(bytes), options(opts), stream(s), session(borrowed),
+        progress(source.device_chunks.size()) {
+    // Borrow the payload; retain only the immutable views and sidecars here.
+    compressed.device_chunks = source.device_chunks;
+    compressed.compressed_bytes = source.compressed_bytes;
+    compressed.low_level_subchunk_compressed_sizes = source.low_level_subchunk_compressed_sizes;
+    if (!session && low_level_manager_session_needed(options)) {
+      int device = -1;
+      check_cuda(cudaGetDevice(&device), "codec operation device");
+      owned_session = std::make_unique<LowLevelBatchedSession>(options, stream, device);
+      session = owned_session.get();
     }
   }
-  return out;
-}
+  ~DecompressionOperation() noexcept { submitted.reset(); }
 
-std::vector<BatchedOutputBufferView> slice_outputs(
-    const std::vector<BatchedOutputBufferView>& outputs,
-    std::size_t begin,
-    std::size_t end) {
-  return std::vector<BatchedOutputBufferView>(
-      outputs.begin() + static_cast<std::ptrdiff_t>(begin),
-      outputs.begin() + static_cast<std::ptrdiff_t>(end));
-}
-
-std::vector<std::size_t> slice_sizes(
-    const std::vector<std::size_t>& sizes,
-    std::size_t begin,
-    std::size_t end) {
-  return std::vector<std::size_t>(
-      sizes.begin() + static_cast<std::ptrdiff_t>(begin),
-      sizes.begin() + static_cast<std::ptrdiff_t>(end));
-}
-
-void decompress_device_buffers_batched_retry_impl(
-    const BatchedCompressedBuffer& compressed,
-    const std::vector<BatchedOutputBufferView>& outputs,
-    const std::vector<std::size_t>& uncompressed_bytes,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream,
-    BatchedCodecRetryStats* retry_stats,
-    std::size_t base,
-    std::size_t depth,
-    int from_oom_retry,
-    nvcomp_codec::LowLevelBatchedSession* low_level_session) {
-  try {
-    const BatchedDecompressOnceResult result = decompress_device_buffers_batched_once(
-        compressed,
-        outputs,
-        uncompressed_bytes,
-        opts,
-        stream,
-        low_level_session);
-    record_retry_leaf(
-        retry_stats,
-        base,
-        compressed.device_chunks.size(),
-        depth,
-        from_oom_retry,
-        result.scratch);
-    return;
-  } catch (const std::exception& e) {
-    if (!nvcomp_codec::is_probable_cuda_oom_exception(e) ||
-        compressed.device_chunks.size() <= 1) {
-      throw;
+  void submit() {
+    while (!submitted && !progress.pending.empty()) {
+      const auto range = progress.pending.back();
+      BatchedCompressedBuffer view;
+      view.device_chunks.assign(compressed.device_chunks.begin() + range.begin,
+                                compressed.device_chunks.begin() + range.end);
+      view.compressed_bytes.assign(compressed.compressed_bytes.begin() + range.begin,
+                                   compressed.compressed_bytes.begin() + range.end);
+      if (!compressed.low_level_subchunk_compressed_sizes.empty())
+        view.low_level_subchunk_compressed_sizes.assign(
+            compressed.low_level_subchunk_compressed_sizes.begin() + range.begin,
+            compressed.low_level_subchunk_compressed_sizes.begin() + range.end);
+      try {
+        submitted = launch_decompress_device_buffers_batched_low_level(
+            view, {outputs.begin() + range.begin, outputs.begin() + range.end},
+            {sizes.begin() + range.begin, sizes.begin() + range.end}, options, stream, session);
+      } catch (const common::CudaError& error) {
+        if (error.status() != cudaErrorMemoryAllocation || !progress.bisect()) throw;
+        cudaGetLastError();
+      }
     }
-
-    nvcomp_codec::clear_cuda_error_after_oom();
-    if (retry_stats != nullptr) {
-      retry_stats->oom_retry_count += 1;
-      retry_stats->oom_retry_split_count += 1;
-      retry_stats->oom_retry_max_depth =
-          std::max(retry_stats->oom_retry_max_depth, depth + 1);
-    }
-
-    const std::size_t mid = compressed.device_chunks.size() / 2;
-    BatchedCompressedBuffer left_compressed =
-        slice_compressed_buffer(compressed, 0, mid);
-    BatchedCompressedBuffer right_compressed =
-        slice_compressed_buffer(compressed, mid, compressed.device_chunks.size());
-    std::vector<BatchedOutputBufferView> left_outputs =
-        slice_outputs(outputs, 0, mid);
-    std::vector<BatchedOutputBufferView> right_outputs =
-        slice_outputs(outputs, mid, outputs.size());
-    std::vector<std::size_t> left_uncompressed =
-        slice_sizes(uncompressed_bytes, 0, mid);
-    std::vector<std::size_t> right_uncompressed =
-        slice_sizes(uncompressed_bytes, mid, uncompressed_bytes.size());
-
-    decompress_device_buffers_batched_retry_impl(
-        left_compressed,
-        left_outputs,
-        left_uncompressed,
-        opts,
-        stream,
-        retry_stats,
-        base,
-        depth + 1,
-        1,
-        low_level_session);
-    decompress_device_buffers_batched_retry_impl(
-        right_compressed,
-        right_outputs,
-        right_uncompressed,
-        opts,
-        stream,
-        retry_stats,
-        base + mid,
-        depth + 1,
-        1,
-        low_level_session);
   }
-}
 
+  bool advance(bool wait, bool stream_already_synchronized) {
+    while (!progress.pending.empty()) {
+      if (!submitted) {
+        submit();
+        stream_already_synchronized = false;
+      }
+      try {
+        if (!low_level::progress_decompress_device_buffers_batched_low_level(
+                *submitted, stream, wait, stream_already_synchronized)) return false;
+      } catch (const common::CudaError& error) {
+        submitted.reset();
+        if (error.status() != cudaErrorMemoryAllocation || !progress.bisect()) throw;
+        cudaGetLastError();
+        stream_already_synchronized = false;
+        // A poll never waits for a newly submitted preflight/decode stage.
+        if (!wait) return false;
+        continue;
+      }
+      scratch = combine_scratch_stats(scratch, submitted->low_level_scratch);
+      progress.complete(submitted->low_level_scratch);
+      submitted.reset();
+      stream_already_synchronized = false;
+      if (!wait && !progress.pending.empty()) {
+        submit();
+        return false;
+      }
+    }
+    return true;
+  }
+};
 } // namespace
 
 PendingBatchedDecompression launch_decompress_device_buffers_batched(
     const BatchedCompressedBuffer& compressed,
     const std::vector<BatchedOutputBufferView>& outputs,
-    const std::vector<std::size_t>& uncompressed_bytes,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream,
-    nvcomp_codec::LowLevelBatchedSession* low_level_session) {
-  nvcomp_codec::validate_batched_outputs(compressed, outputs, uncompressed_bytes);
-  nvcomp_codec::resolve_batched_codec_backend_checked(opts);
-  return nvcomp_codec::launch_decompress_device_buffers_batched_low_level(
-      compressed, outputs, uncompressed_bytes, opts, stream, low_level_session);
+    const std::vector<std::size_t>& uncompressed_bytes, const BatchedCodecOptions& opts,
+    cudaStream_t stream, LowLevelBatchedSession* session) {
+  validate_batched_outputs(compressed, outputs, uncompressed_bytes);
+  resolve_batched_codec_backend_checked(opts);
+  auto operation = std::make_shared<DecompressionOperation>(
+      compressed, outputs, uncompressed_bytes, opts, stream, session);
+  operation->submit();
+  return {std::move(operation)};
 }
 
-ScratchStats finalize_decompress_device_buffers_batched(
-    PendingBatchedDecompression& pending,
-    cudaStream_t stream,
-    bool stream_already_synchronized) {
-  if (!pending.impl) nvcomp_codec::throw_invalid("empty pending decompress state");
-  auto impl = std::static_pointer_cast<nvcomp_codec::PendingBatchedDecompressionImpl>(pending.impl);
-  pending.impl.reset();
-  if (impl->completed_sync) return {};
-  nvcomp_codec::finalize_decompress_device_buffers_batched_low_level(*impl, stream, stream_already_synchronized);
-  impl->finalized = true;
-  return impl->low_level_scratch;
-}
-
-void decompress_device_buffers_batched_with_oom_retry(
-    const BatchedCompressedBuffer& compressed,
-    const std::vector<BatchedOutputBufferView>& outputs,
-    const std::vector<std::size_t>& uncompressed_bytes,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream,
-    BatchedCodecRetryStats* retry_stats,
-    LowLevelBatchedSession* low_level_session) {
-  if (retry_stats != nullptr) {
-    *retry_stats = BatchedCodecRetryStats{};
-  }
-  int device = -1;
-  nvcomp_codec::check_cuda(
-      cudaGetDevice(&device),
-      "cudaGetDevice failed for batched decompression retry");
-  std::optional<nvcomp_codec::LowLevelBatchedSession> owned_low_level_session;
-  if (low_level_session == nullptr &&
-      nvcomp_codec::low_level_manager_session_needed(opts)) {
-    owned_low_level_session.emplace(opts, stream, device);
-    low_level_session = &*owned_low_level_session;
-  }
-  decompress_device_buffers_batched_retry_impl(
-      compressed,
-      outputs,
-      uncompressed_bytes,
-      opts,
-      stream,
-      retry_stats,
-      0,
-      0,
-      0,
-      low_level_session);
-}
-
-} // namespace tlrc::nvcomp_codec::batched
-
-namespace tlrc::nvcomp_codec {
-
-bool progress_decompress_device_buffers_batched(
-    PendingBatchedDecompression& pending, cudaStream_t stream) {
+bool progress_decompress_device_buffers_batched(PendingBatchedDecompression& pending,
+                                               cudaStream_t stream) {
   if (!pending.impl) throw_invalid("empty pending decompress state");
-  auto& impl = *std::static_pointer_cast<PendingBatchedDecompressionImpl>(pending.impl);
-  if (impl.completed_sync) return true;
-  return low_level::progress_decompress_device_buffers_batched_low_level(impl, stream, false);
-}
-
-PendingBatchedDecompression launch_decompress_device_buffers_batched(
-    const BatchedCompressedBuffer& compressed,
-    const std::vector<BatchedOutputBufferView>& outputs,
-    const std::vector<std::size_t>& uncompressed_bytes,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream,
-    nvcomp_codec::LowLevelBatchedSession* low_level_session) {
-  return batched::launch_decompress_device_buffers_batched(
-      compressed,
-      outputs,
-      uncompressed_bytes,
-      opts,
-      stream,
-      low_level_session);
+  auto operation = std::static_pointer_cast<DecompressionOperation>(pending.impl);
+  if (operation->stream != stream) throw_invalid("pending decompression stream mismatch");
+  try {
+    return operation->advance(false, false);
+  } catch (...) {
+    pending.impl.reset();
+    throw;
+  }
 }
 
 ScratchStats finalize_decompress_device_buffers_batched(
-    PendingBatchedDecompression& pending,
-    cudaStream_t stream,
-    bool stream_already_synchronized) {
-  return batched::finalize_decompress_device_buffers_batched(
-      pending,
-      stream,
-      stream_already_synchronized);
+    PendingBatchedDecompression& pending, cudaStream_t stream,
+    bool stream_already_synchronized, BatchedCodecRetryStats* retry_stats) {
+  if (!pending.impl) throw_invalid("empty pending decompress state");
+  auto operation = std::static_pointer_cast<DecompressionOperation>(pending.impl);
+  if (operation->stream != stream) throw_invalid("pending decompression stream mismatch");
+  pending.impl.reset();
+  operation->advance(true, stream_already_synchronized);
+  if (retry_stats) *retry_stats = std::move(operation->progress.retries);
+  return operation->scratch;
 }
-
-void decompress_device_buffers_batched_with_oom_retry(
-    const BatchedCompressedBuffer& compressed,
-    const std::vector<BatchedOutputBufferView>& outputs,
-    const std::vector<std::size_t>& uncompressed_bytes,
-    const BatchedCodecOptions& opts,
-    cudaStream_t stream,
-    BatchedCodecRetryStats* retry_stats,
-    nvcomp_codec::LowLevelBatchedSession* low_level_session) {
-  batched::decompress_device_buffers_batched_with_oom_retry(
-      compressed,
-      outputs,
-      uncompressed_bytes,
-      opts,
-      stream,
-      retry_stats,
-      low_level_session);
-}
-
 } // namespace tlrc::nvcomp_codec

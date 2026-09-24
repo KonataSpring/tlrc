@@ -65,7 +65,7 @@ enum class DeflateAlgorithm {
 };
 
 enum class BatchedCodecBackend {
-  // Value 0 is retired; keep persisted LOW_LEVEL descriptors stable.
+  // Wire value 0 is reserved; LOW_LEVEL descriptors use ID 1.
   LOW_LEVEL = 1
 };
 

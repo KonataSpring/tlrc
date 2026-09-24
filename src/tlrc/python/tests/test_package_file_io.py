@@ -146,18 +146,19 @@ def test_memory_container_inspection_matches_file_container(tmp_path: Path) -> N
     assert info.sm_bytes == package.meta.sm_payload_bytes
     assert info.meta.tensor_count == package.meta.tensor_count
 
-    for offset, old_magic in ((0, b"BFTCPK01"), (64, b"BFTCMTA1")):
-        old = bytearray(file_bytes)
-        old[offset:offset + 8] = old_magic
+    for offset in (0, 64):
+        invalid = bytearray(file_bytes)
+        invalid[offset] ^= 0xFF
         with pytest.raises(ValueError, match="magic"):
-            tlrc.inspect_tlr_package_container(torch.frombuffer(old, dtype=torch.uint8))
+            tlrc.inspect_tlr_package_container(torch.frombuffer(invalid, dtype=torch.uint8))
         rejected_path = tmp_path / "rejected.tlr"
-        rejected_path.write_bytes(old)
+        rejected_path.write_bytes(invalid)
         with pytest.raises(ValueError, match="magic"):
             tlrc.load_tlr_package_from_file(rejected_path, target="host_mmap")
-    binary_meta = tlrc.serialize_tlr_package_meta_binary(package.meta)
+    binary_meta = bytearray(tlrc.serialize_tlr_package_meta_binary(package.meta))
+    binary_meta[0] ^= 0xFF
     with pytest.raises(ValueError, match="magic"):
-        tlrc.deserialize_tlr_package_meta_binary(b"BFTCMTA1" + binary_meta[8:])
+        tlrc.deserialize_tlr_package_meta_binary(bytes(binary_meta))
 
     capacity_buffer = torch.cat(
         [container, torch.zeros(127, dtype=torch.uint8)]

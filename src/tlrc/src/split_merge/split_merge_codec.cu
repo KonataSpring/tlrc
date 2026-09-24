@@ -1,3 +1,4 @@
+#include "common/cuda_error.h"
 #include "tlrc/split_merge.h"
 #include "split_merge/cluster_packing.cuh"
 
@@ -16,7 +17,7 @@ namespace {
 
 inline void check_cuda(cudaError_t err, const char* msg) {
   if (err != cudaSuccess) {
-    throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
+    throw common::CudaError(err, msg);
   }
 }
 

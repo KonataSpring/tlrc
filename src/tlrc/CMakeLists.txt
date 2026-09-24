@@ -22,14 +22,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-set(
-  TLRC_CUDA_ARCHITECTURES
-  ""
-  CACHE STRING
-  "CUDA architectures for tlrc targets. Leave empty to use the toolchain default."
-)
+include(cmake/CudaArchitectures.cmake)
+set(CMAKE_CUDA_ARCHITECTURES "${TLRC_CUDA_ARCHITECTURES}")
 
-find_package(CUDAToolkit REQUIRED)
+find_package(CUDAToolkit 13 REQUIRED)
 find_package(nvcomp 5.3.0.16 EXACT CONFIG REQUIRED)
 
 set(TLRC_PUBLIC_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -183,7 +179,7 @@ tlrc_apply_cuda_target_defaults(tlrc_core)
 
 option(TLRC_BUILD_ATEN_ADAPTER "Build the optional compiled LibTorch adapter" OFF)
 if(TLRC_BUILD_ATEN_ADAPTER)
-  find_package(Torch REQUIRED)
+  tlrc_find_torch()
   set(TLRC_ATEN_SOURCES src/aten/aten.cpp)
   add_library(tlrc_aten STATIC ${TLRC_ATEN_SOURCES})
   add_library(tlrc::aten ALIAS tlrc_aten)
@@ -259,44 +255,8 @@ if(NOT TLRC_SKIP_INSTALL_RULES)
   )
 endif()
 
-option(TLRC_BUILD_CORE_TESTS "Build focused internal execution-plan acceptance checks" OFF)
-if(TLRC_BUILD_CORE_TESTS)
-  add_executable(tlrc_codec_control_buffers_test tests/test_codec_control_buffers.cpp)
-  target_include_directories(tlrc_codec_control_buffers_test PRIVATE "${TLRC_PRIVATE_INCLUDE_DIR}")
-  target_link_libraries(tlrc_codec_control_buffers_test PRIVATE tlrc::core)
-  add_executable(tlrc_codec_preflight_test tests/test_codec_preflight.cpp)
-  target_include_directories(tlrc_codec_preflight_test PRIVATE "${TLRC_PRIVATE_INCLUDE_DIR}")
-  target_link_libraries(tlrc_codec_preflight_test PRIVATE tlrc::core)
-  foreach(codec_name ANS Bitcomp Cascaded Deflate Gdeflate LZ4 Snappy Zstd)
-    target_link_options(tlrc_codec_preflight_test PRIVATE
-      "-Wl,--wrap=nvcompBatched${codec_name}DecompressGetTempSizeSync"
-      "-Wl,--wrap=nvcompBatched${codec_name}DecompressAsync")
-  endforeach()
-  add_executable(tlrc_segmented_output_test tests/test_segmented_output.cpp)
-  target_include_directories(tlrc_segmented_output_test PRIVATE "${TLRC_PRIVATE_INCLUDE_DIR}")
-  target_link_libraries(tlrc_segmented_output_test PRIVATE tlrc::core)
-  target_link_options(tlrc_segmented_output_test PRIVATE "-Wl,--wrap=cudaMemcpyAsync")
-  add_executable(tlrc_option_domains_test tests/test_option_domains.cpp)
-  target_include_directories(tlrc_option_domains_test PRIVATE "${TLRC_PRIVATE_INCLUDE_DIR}")
-  target_link_libraries(tlrc_option_domains_test PRIVATE tlrc::core)
-  add_executable(tlrc_input_prefetch_test tests/test_input_prefetch.cpp)
-  target_include_directories(tlrc_input_prefetch_test PRIVATE "${TLRC_PRIVATE_INCLUDE_DIR}")
-  target_link_libraries(tlrc_input_prefetch_test PRIVATE tlrc::core)
-  target_link_options(tlrc_input_prefetch_test PRIVATE "-Wl,--wrap=cudaMallocHost")
-  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    message(FATAL_ERROR "Controlled CUDA allocation failure test requires Linux linker wrapping")
-  endif()
-  add_executable(tlrc_memory_planning_test tests/test_memory_planning.cpp)
-  target_include_directories(tlrc_memory_planning_test PRIVATE "${TLRC_PRIVATE_INCLUDE_DIR}")
-  target_link_libraries(tlrc_memory_planning_test PRIVATE tlrc::core)
-  target_link_options(tlrc_memory_planning_test PRIVATE "-Wl,--wrap=cudaMemGetInfo"
-    "-Wl,--wrap=cudaMalloc" "-Wl,--wrap=cudaMallocAsync"
-    "-Wl,--wrap=cudaStreamSynchronize" "-Wl,--wrap=cudaEventCreateWithFlags")
-  add_executable(tlrc_scalar_split_test tests/test_scalar_split_merge.cpp)
-  target_link_libraries(tlrc_scalar_split_test PRIVATE tlrc::split_merge)
-  add_executable(tlrc_execution_plan_test tests/test_execution_plan.cpp)
-  target_include_directories(tlrc_execution_plan_test PRIVATE "${TLRC_PRIVATE_INCLUDE_DIR}")
-  target_link_libraries(tlrc_execution_plan_test PRIVATE tlrc::core)
-  target_link_options(tlrc_execution_plan_test PRIVATE "-Wl,--wrap=cudaMallocAsync" "-Wl,--wrap=cudaEventSynchronize"
-    "-Wl,--wrap=cudaStreamSynchronize")
+option(TLRC_BUILD_TESTS "Build the public C++ functional suite (GoogleTest + CTest)" OFF)
+if(TLRC_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
 endif()

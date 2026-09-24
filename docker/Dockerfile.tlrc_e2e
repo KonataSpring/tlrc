@@ -10,12 +10,12 @@
 # other.
 
 ARG UV_VERSION=0.11.28
-ARG BASE_IMAGE=nvidia/cuda:13.0.2-devel-ubuntu22.04
+ARG BASE_IMAGE=nvidia/cuda:13.2.1-devel-ubuntu24.04
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 FROM ${BASE_IMAGE}
 
 ARG TARGETARCH
-ARG PYTHON_VERSION=3.12.13
+ARG PYTHON_VERSION=3.12.14
 ARG UV_PYTHON_INSTALL_MIRROR=""
 ARG UBUNTU_APT_MIRROR=""
 ARG NVIDIA_DOWNLOAD_BASE_URL=https://developer.download.nvidia.com
@@ -26,14 +26,15 @@ ARG PYTORCH_CUDA_INDEX_BASE_URL=https://download.pytorch.org/whl
 ARG NVIDIA_PYPI_INDEX_URL=https://pypi.nvidia.com
 ARG FLASHINFER_INDEX_URL=https://flashinfer.ai/whl
 ARG FLASHINFER_VERSION=0.6.18
-ARG CUDA_SHORT=130
+ARG CUDA_SHORT=132
 ARG VLLM_VERSION=0.29.0
 ARG SGLANG_VERSION=0.5.20
 ARG DATASETS_VERSION=4.8.5
 ARG FSSPEC_VERSION=2026.2.0
 ARG PYTEST_VERSION=8.4.2
-ARG LMCACHE_TORCH_CUDA_ARCH_LIST="8.6"
-ARG TLRC_CUDA_ARCHS="86"
+ARG LMCACHE_TORCH_CUDA_ARCH_LIST="all"
+ARG TLRC_CUDA_ARCHS="all"
+ARG TLRC_BUILD_JOBS=4
 # nvCOMP 5.3.0 release; CUDA 13 archive version/digests from redistrib_5.3.0.json.
 ARG NVCOMP_VERSION=5.3.0.16
 ARG NVCOMP_SHA256_AMD64=2c36f5af63c37e4afe13d14f912e84130e6a05f07b066547b3e028c4ca54c866
@@ -154,7 +155,7 @@ RUN set -eux; \
     ldconfig
 
 ENV nvcomp_DIR=/opt/nvcomp/lib/cmake/nvcomp \
-    CMAKE_PREFIX_PATH=/opt/nvcomp:${CMAKE_PREFIX_PATH} \
+    CMAKE_PREFIX_PATH=/opt/nvcomp \
     LD_LIBRARY_PATH=/opt/nvcomp/lib:${LD_LIBRARY_PATH}
 
 # Co-resolve each serving stack with LMCache before building either extension.
@@ -190,6 +191,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         --only-binary=sglang
 
 COPY src/tlrc /opt/tlrc/tlrc
+# Wheel builds embed the core only; the required C++/ATen SDK and CTest build
+# below are independent artifacts, not wheel contents.
 WORKDIR /opt/tlrc/tlrc/python
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --python "${VLLM_PYTHON}" \
@@ -198,9 +201,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         "pybind11>=2.12" \
         "scikit-build-core>=0.10" \
         "pytest==${PYTEST_VERSION}" \
-    && TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
-       uv pip install --python "${VLLM_PYTHON}" --no-cache -v --no-build-isolation --no-deps \
+    && uv pip install --python "${VLLM_PYTHON}" --no-cache -v --no-build-isolation --no-deps \
         --config-settings=cmake.define.TLRC_CUDA_ARCHITECTURES="${TLRC_CUDA_ARCHS}" \
+        --config-settings=cmake.define.TLRC_BUILD_ATEN_ADAPTER=OFF \
+        --config-settings=cmake.define.TLRC_BUILD_TESTS=OFF \
         . \
     && rm -rf build
 
@@ -211,11 +215,32 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         "pybind11>=2.12" \
         "scikit-build-core>=0.10" \
         "pytest==${PYTEST_VERSION}" \
-    && TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
-       uv pip install --python "${SGLANG_PYTHON}" --no-cache -v --no-build-isolation --no-deps \
+    && uv pip install --python "${SGLANG_PYTHON}" --no-cache -v --no-build-isolation --no-deps \
         --config-settings=cmake.define.TLRC_CUDA_ARCHITECTURES="${TLRC_CUDA_ARCHS}" \
+        --config-settings=cmake.define.TLRC_BUILD_ATEN_ADAPTER=OFF \
+        --config-settings=cmake.define.TLRC_BUILD_TESTS=OFF \
         . \
     && rm -rf build
+
+# Install the native SDK, including ATen, independently for each Torch ABI.
+# GoogleTest 1.18.0 is provisioned by tests/CMakeLists.txt using a verified archive.
+# CTest program compilation is mandatory; execution is user-invoked at runtime.
+RUN set -eux; \
+    original_path="${PATH}"; \
+    for engine in vllm sglang; do \
+        export VIRTUAL_ENV="/opt/venvs/${engine}"; \
+        export PATH="${VIRTUAL_ENV}/bin:${original_path}"; \
+        torch_prefix="$(python -c 'import torch; print(torch.utils.cmake_prefix_path)')"; \
+        cmake -S /opt/tlrc/tlrc -B "/opt/tlrc/build/${engine}" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${torch_prefix};/opt/nvcomp" \
+            -DCMAKE_INSTALL_PREFIX="/opt/tlrc/native/${engine}" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_GTest=ON \
+            -DTLRC_CUDA_ARCHITECTURES="${TLRC_CUDA_ARCHS}" \
+            -DTLRC_BUILD_ATEN_ADAPTER=ON -DTLRC_BUILD_TESTS=ON; \
+        cmake --build "/opt/tlrc/build/${engine}" --parallel "${TLRC_BUILD_JOBS}"; \
+        cmake --install "/opt/tlrc/build/${engine}"; \
+    done
 
 COPY src/LMCache-v0.5.5 /opt/tlrc/LMCache-v0.5.5
 WORKDIR /opt/tlrc/LMCache-v0.5.5
@@ -231,44 +256,15 @@ RUN --mount=type=cache,target=/root/.cache/uv \
        uv pip install --python "${SGLANG_PYTHON}" --no-cache --no-build-isolation --no-deps . \
     && rm -rf build
 
-# Validate installed wheels, not the source checkout (which has no built .so).
-# Isolated Python also prevents PYTHONPATH/user-site shadowing of either venv.
+# Functional validation is user-invoked after installation; no tests run at build time.
 WORKDIR /workspace
-RUN uv pip check --python "${VLLM_PYTHON}" \
-    && uv pip check --python "${SGLANG_PYTHON}" \
-    && "${VLLM_PYTHON}" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops, tlrc, vllm; from lmcache import device_ops; from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector; print('Installed LMCache:', lmcache.__file__)" \
-    && "${SGLANG_PYTHON}" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops, sglang, tlrc; from lmcache import device_ops; from lmcache.integration.sglang.multi_process_adapter import LMCacheMPConnector; print('Installed LMCache:', lmcache.__file__)"
-
-# Normal builds have no GPU entitlement. Validate the installed extension's
-# CPU contracts in both environments, without claiming CUDA validation.
-RUN --network=none mkdir -p /opt/tlrc/test-results \
-    && CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-       "${VLLM_PYTHON}" -m pytest -q -x -ra --strict-markers -m "not cuda" \
-        -c /opt/tlrc/tlrc/python/pyproject.toml \
-        --junitxml=/opt/tlrc/test-results/cpu-vllm.xml \
-        /opt/tlrc/tlrc/python/tests \
-    && CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-       "${SGLANG_PYTHON}" -m pytest -q -x -ra --strict-markers -m "not cuda" \
-        -c /opt/tlrc/tlrc/python/pyproject.toml \
-        --junitxml=/opt/tlrc/test-results/cpu-sglang.xml \
-        /opt/tlrc/tlrc/python/tests \
-    && CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-       "${VLLM_PYTHON}" -m pytest -q -x -ra --strict-markers -m "not cuda" \
-        -c /opt/tlrc/LMCache-v0.5.5/tests/pytest.ini \
-        --junitxml=/opt/tlrc/test-results/host-cpu-vllm.xml \
-        /opt/tlrc/LMCache-v0.5.5/tests \
-    && CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-       "${SGLANG_PYTHON}" -m pytest -q -x -ra --strict-markers -m "not cuda" \
-        -c /opt/tlrc/LMCache-v0.5.5/tests/pytest.ini \
-        --junitxml=/opt/tlrc/test-results/host-cpu-sglang.xml \
-        /opt/tlrc/LMCache-v0.5.5/tests \
-    && echo "TLRC and LMCache CPU pytest passed in both environments; CUDA tests were not run."
 
 RUN <<'EOF'
 cat >/usr/local/bin/tlrc-vllm <<'SCRIPT'
 #!/usr/bin/env bash
 set -e
 export VIRTUAL_ENV=/opt/venvs/vllm
+export TLRC_NATIVE_PREFIX=/opt/tlrc/native/vllm
 export PATH="${VIRTUAL_ENV}/bin:${PATH}"
 exec "$@"
 SCRIPT
@@ -276,6 +272,7 @@ cat >/usr/local/bin/tlrc-sglang <<'SCRIPT'
 #!/usr/bin/env bash
 set -e
 export VIRTUAL_ENV=/opt/venvs/sglang
+export TLRC_NATIVE_PREFIX=/opt/tlrc/native/sglang
 export PATH="${VIRTUAL_ENV}/bin:${PATH}"
 exec "$@"
 SCRIPT

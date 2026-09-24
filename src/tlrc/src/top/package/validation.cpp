@@ -53,7 +53,7 @@ std::size_t low_level_packed_bytes_from_sizes(
 }
 void validate_tlr_package_meta(const TlrPackageMeta& meta) {
   if (meta.version != kTlrPackageVersion) {
-    common::throw_invalid("package meta version must be 6 (compression modes); regenerate older packages");
+    common::throw_invalid("package meta version must be 6");
   }
   if (meta.tensor_count != meta.tensors.size()) {
     common::throw_invalid("package meta tensor_count does not match tensor descriptor count");

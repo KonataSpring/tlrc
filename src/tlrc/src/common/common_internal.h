@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tlrc/tlrc.h"
+#include "common/cuda_error.h"
 
 #include <algorithm>
 #include <cctype>
@@ -21,7 +22,7 @@ namespace tlrc::common {
 
 inline void check_cuda(cudaError_t err, const char* msg) {
   if (err != cudaSuccess) {
-    throw_runtime(std::string(msg) + ": " + cudaGetErrorString(err));
+    throw CudaError(err, std::string("[tlrc_api] ") + msg);
   }
 }
 

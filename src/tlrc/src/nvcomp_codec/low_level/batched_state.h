@@ -105,7 +105,7 @@ class LowLevelBatchedSession {
       ScratchStats* scratch_stats,
       const std::vector<std::size_t>* chunk_output_bounds = nullptr);
 
-  friend PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
+  friend std::shared_ptr<PendingBatchedCompressionImpl> launch_compress_device_buffers_batched_low_level(
       const std::vector<BatchedInputBufferView>& inputs,
       const BatchedCodecOptions& opts,
       cudaStream_t stream,
@@ -114,22 +114,18 @@ class LowLevelBatchedSession {
       PendingBatchedCompressionImpl& impl,
       cudaStream_t stream,
       bool stream_already_synchronized);
-  friend PendingBatchedDecompression launch_decompress_device_buffers_batched_low_level(
+  friend std::shared_ptr<PendingBatchedDecompressionImpl> launch_decompress_device_buffers_batched_low_level(
       const BatchedCompressedBuffer& compressed,
       const std::vector<BatchedOutputBufferView>& outputs,
       const std::vector<std::size_t>& uncompressed_bytes,
       const BatchedCodecOptions& opts,
       cudaStream_t stream,
       LowLevelBatchedSession* session);
-  friend void finalize_decompress_device_buffers_batched_low_level(
-      PendingBatchedDecompressionImpl& impl,
-      cudaStream_t stream,
-      bool stream_already_synchronized);
   friend bool progress_decompress_device_buffers_batched_low_level(
       PendingBatchedDecompressionImpl&, cudaStream_t, bool, bool);
 };
 
-PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
+std::shared_ptr<PendingBatchedCompressionImpl> launch_compress_device_buffers_batched_low_level(
     const std::vector<BatchedInputBufferView>& inputs,
     const BatchedCodecOptions& opts,
     cudaStream_t stream,
@@ -140,18 +136,13 @@ BatchedCodecResult finalize_compress_device_buffers_batched_low_level(
     cudaStream_t stream,
     bool stream_already_synchronized);
 
-PendingBatchedDecompression launch_decompress_device_buffers_batched_low_level(
+std::shared_ptr<PendingBatchedDecompressionImpl> launch_decompress_device_buffers_batched_low_level(
     const BatchedCompressedBuffer& compressed,
     const std::vector<BatchedOutputBufferView>& outputs,
     const std::vector<std::size_t>& uncompressed_bytes,
     const BatchedCodecOptions& opts,
     cudaStream_t stream,
     LowLevelBatchedSession* session);
-
-void finalize_decompress_device_buffers_batched_low_level(
-    PendingBatchedDecompressionImpl& impl,
-    cudaStream_t stream,
-    bool stream_already_synchronized);
 
 bool progress_decompress_device_buffers_batched_low_level(
     PendingBatchedDecompressionImpl& impl, cudaStream_t stream,
@@ -193,7 +184,6 @@ using low_level::LowLevelBatchedSession;
 using low_level::LowLevelPackTensorDescriptor;
 using low_level::LowLevelPackWorkspace;
 using low_level::finalize_compress_device_buffers_batched_low_level;
-using low_level::finalize_decompress_device_buffers_batched_low_level;
 using low_level::launch_compress_device_buffers_batched_low_level;
 using low_level::launch_decompress_device_buffers_batched_low_level;
 using low_level::launch_low_level_gpu_pack_async;

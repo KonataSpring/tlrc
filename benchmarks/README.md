@@ -1,13 +1,14 @@
 # TLRC Benchmarks
 
-This directory contains the benchmark suite around TLRC.
+This directory contains the paper-run performance workloads and their required
+preparation, configuration and aggregation tools. Corresponding artifacts live in
+`BM_results/`. Developer diagnostics and harness checks stay local under `.tmp/`.
 
-- [`pythonAPI/`](./pythonAPI/README.md): paired raw/TLR weight and KV-cache storage-restore benchmarks plus the small TLR entropy characterization.
+- [`pythonAPI/`](./pythonAPI/README.md): paper-run dtype, paired raw/TLR weight/KV storage-restore and codec-ablation workloads.
 - [`helper/`](./helper/README.md): dataset preparation helpers.
 - [`LMCache_e2e/`](./LMCache_e2e/README.md): online vLLM/SGLang + LMCache + TLRC end-to-end serving benchmarks.
 - `common/`: shared matrix scheduling, experiment records and result summaries.
 - `configs/`: shared experiment matrix configuration.
-- `cppAPI/`: reserved for C++ benchmark entrypoints.
 
 ```text
 benchmarks/
@@ -22,7 +23,6 @@ benchmarks/
   pythonAPI/       dtype, weight, KV and ablation entrypoints
   LMCache_e2e/     serving entrypoints
   helper/         dataset preparation
-  cppAPI/         reserved
 ```
 
 ## Workspace Layout
@@ -46,7 +46,7 @@ By default:
 - datasets are loaded from `<workspace>/dataset`
 - all benchmark results and logs are written under `<workspace>/BM_results/...`
 - matrix outputs use `<workspace>/BM_results/<run_id>/cases/<case_id>/`
-- standalone PythonAPI outputs use `<workspace>/BM_results/pythonAPI/{weight,kvcache,tlr_entropy}/...`
+- standalone weight/KV outputs use `<workspace>/BM_results/pythonAPI/{weight,kvcache}/...`
 - standalone E2E outputs use `<workspace>/BM_results/LMCache_e2e/...`
 
 Matrix scripts create a separate timestamped run directory, or use `--run-id`.
@@ -62,14 +62,54 @@ Pass `--model-name` explicitly for reproducible runs, even when a wrapper script
 
 ### Docker Path
 
-If you use the project Docker image, you can skip the manual Python package deployment below. Build or pull the image following [`../docker/README.md`](../docker/README.md), then only prepare:
+The serving image installs TLRC's Python package, the native C++/ATen SDK,
+our project-owned LMCache, and the selected vLLM/SGLang stacks. Build it from the
+repository root; building the image compiles but does not run functional tests:
 
-- `<workspace>/model`
-- `<workspace>/dataset`
-- `<workspace>/BM_results`
+Use `tlrc_e2e:local` for the complete benchmark environment. The standalone
+`tlrc:cu13` core image supplies TLRC and its tests, not the LMCache/engine stacks.
 
-Mount them at runtime together with `benchmarks/`. The `BM_results` mount keeps
-results and logs after a `--rm` container exits.
+```bash
+docker build -f docker/Dockerfile.tlrc_e2e -t tlrc_e2e:local .
+mkdir -p BM_results
+docker run --rm -it --gpus all --ipc=host \
+  -v "$PWD/benchmarks":/workspace/benchmarks \
+  -v "$PWD/model":/workspace/model \
+  -v "$PWD/dataset":/workspace/dataset \
+  -v "$PWD/BM_results":/workspace/BM_results \
+  tlrc_e2e:local
+```
+
+The default compiles all CUDA 13 nvcc targets for TLRC and our LMCache. To narrow
+them, add `--build-arg TLRC_CUDA_ARCHS="86;90"` and/or
+`--build-arg LMCACHE_TORCH_CUDA_ARCH_LIST="8.6;9.0"` to the build command. Models and datasets must already
+be prepared; the bind mounts retain benchmark artifacts after the container exits.
+Inside this container, select one installed environment:
+
+```bash
+cd /workspace
+export VLLM_PYTHON=/opt/venvs/vllm/bin/python
+export SGLANG_PYTHON=/opt/venvs/sglang/bin/python
+export ENGINE=vllm                       # or sglang
+case "$ENGINE" in
+  vllm) export PYTHON_BIN="$VLLM_PYTHON" ;;
+  sglang) export PYTHON_BIN="$SGLANG_PYTHON" ;;
+esac
+
+# Optional package/native-core validation; no benchmark or server is started.
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$PYTHON_BIN" -m pytest -q -ra --require-cuda \
+  -c /opt/tlrc/tlrc/python/pyproject.toml /opt/tlrc/tlrc/python/tests
+
+# Preview only: no model loads or serving processes.
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" --dry-run
+# Explicitly start a paper run after inputs and resource budgets are ready.
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" --run-id "paper_run_${ENGINE}_e2e"
+```
+
+Use the same environment with the PythonAPI commands in [Manual Experiment Order](#manual-experiment-order).
+C++ test programs are mandatory image-build artifacts; executing them is optional
+for this benchmark workflow. CTest commands and SDK prefixes are in the
+[Docker guide](../docker/README.md#installed-c-packages-and-optional-tests).
 
 ### Manual Path
 
@@ -80,7 +120,17 @@ For non-Docker runs, install the serving packages with the pinned versions used 
 - local `LMCache-v0.5.5`
 - local TLRC
 
-Using separate environments for vLLM and SGLang is strongly recommended because their dependency stacks are not identical.
+Install **our source tree** `src/LMCache-v0.5.5` before running the benchmark suite;
+a generic PyPI/upstream LMCache installation does not supply this project's TLRC
+host integration. The supported inference engines are **vLLM 0.29.0** and
+**SGLang 0.5.20**. With other engine versions, we do not guarantee consistent
+integration behavior or benchmark results.
+
+Use separate environments for vLLM and SGLang because their dependency stacks
+are not identical. Install CUDA 13 development tools and nvCOMP 5.3.0.16 first,
+and expose the nvCOMP CMake package (for example `nvcomp_DIR=/opt/nvcomp/lib/cmake/nvcomp`).
+The TLRC Python build compiles its native core; a separately installed C++ SDK is
+not needed merely to run Python benchmarks.
 Install the pinned uv release from the
 [official uv installation guide](https://docs.astral.sh/uv/getting-started/installation/)
 before running the following commands.
@@ -91,14 +141,15 @@ Create both environments with a fixed Python release:
 cd <workspace>
 unset UV_INDEX UV_EXTRA_INDEX_URL UV_INDEX_URL UV_INDEX_STRATEGY
 export UV_DEFAULT_INDEX=https://pypi.org/simple
-uv python install 3.12.13
-uv venv --python 3.12.13 --seed .venvs/vllm
-uv venv --python 3.12.13 --seed .venvs/sglang
+uv python install 3.12.14
+uv venv --python 3.12.14 --seed .venvs/vllm
+uv venv --python 3.12.14 --seed .venvs/sglang
 
-export VLLM_PYTHON="<workspace>/.venvs/vllm/bin/python"
-export SGLANG_PYTHON="<workspace>/.venvs/sglang/bin/python"
-CUDA_PACKAGE_INDEXES="https://download.pytorch.org/whl/cu130 https://pypi.nvidia.com https://flashinfer.ai/whl"
-LMCACHE_REQUIREMENTS="<workspace>/src/LMCache-v0.5.5/requirements"
+export WORKSPACE="$PWD"
+export VLLM_PYTHON="$WORKSPACE/.venvs/vllm/bin/python"
+export SGLANG_PYTHON="$WORKSPACE/.venvs/sglang/bin/python"
+CUDA_PACKAGE_INDEXES="https://download.pytorch.org/whl/cu132 https://pypi.nvidia.com https://flashinfer.ai/whl"
+LMCACHE_REQUIREMENTS="$WORKSPACE/src/LMCache-v0.5.5/requirements"
 ```
 
 Virtual-environment seeds and build tools use the default PyPI index. CUDA
@@ -139,20 +190,23 @@ uv pip install --python "$SGLANG_PYTHON" \
 
 SGLang's FlashAttention and cuda-tile prerelease requirements are explicit;
 there is no global prerelease opt-in. Keep these requirements aligned with
-SGLang when upgrading it. Both environments use Torch 2.13.0 but retain their
-own resolved dependencies.
+SGLang when upgrading it. Both specified engine releases require `torch==2.13.0`,
+so the default environments pin the same PyTorch version through those dependencies.
+Record the actual installed CUDA build suffix as well; the selected CUDA index is
+cu132. Other dependencies remain environment-specific, and changing an engine
+version can change its Torch requirement.
 
-Install TLRC inside each environment that will run benchmarks. Set the architecture values for your GPU; `86` / `8.6` are appropriate for RTX 3090 and RTX A6000:
+Install TLRC inside each benchmark environment. The native core defaults to all
+CUDA 13 compiler-supported targets; no architecture flag is needed for that default:
 
 ```bash
 cd <workspace>/src/tlrc/python
 for PYTHON in "$VLLM_PYTHON" "$SGLANG_PYTHON"; do
   uv pip install --python "$PYTHON" \
-    "cmake>=3.24" ninja "pybind11>=2.12" "scikit-build-core>=0.10"
-  TORCH_CUDA_ARCH_LIST="8.6" \
+    "cmake>=3.24" ninja "pybind11>=2.12" "scikit-build-core>=0.10" "pytest==8.4.2"
   uv pip install --python "$PYTHON" --no-cache -v --no-build-isolation --no-deps \
-    --config-settings=cmake.define.TLRC_CUDA_ARCHITECTURES="86" \
-    .
+    --config-settings=cmake.define.TLRC_BUILD_ATEN_ADAPTER=OFF \
+    --config-settings=cmake.define.TLRC_BUILD_TESTS=OFF .
   rm -rf build
 done
 ```
@@ -164,24 +218,63 @@ cd <workspace>/src/LMCache-v0.5.5
 for PYTHON in "$VLLM_PYTHON" "$SGLANG_PYTHON"; do
   SETUPTOOLS_SCM_PRETEND_VERSION="0.5.5+tlrc.local" \
   SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="0.5.5+tlrc.local" \
-  TORCH_CUDA_ARCH_LIST="8.6" \
   uv pip install --python "$PYTHON" --no-cache --no-build-isolation --no-deps .
   rm -rf build
 done
 
-uv pip check --python "$VLLM_PYTHON"
-uv pip check --python "$SGLANG_PYTHON"
-"$VLLM_PYTHON" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops, tlrc, vllm; from lmcache import device_ops; print(lmcache.__file__)"
-"$SGLANG_PYTHON" -I -c "import torch, lmcache.lmcache_native, lmcache.cuda_ops, sglang, tlrc; from lmcache import device_ops; print(lmcache.__file__)"
 ```
 
-The explicit interpreter paths keep both installations isolated without shell
-activation. The import checks use Python's `-I` isolated mode so the current
-LMCache source directory cannot shadow the installed package and its native
-extensions. The printed path should point into the selected environment's
-`site-packages`, not the source checkout. Disabling the uv cache only for local native source installs forces
-each environment to build against its own Torch. The E2E matrix scripts consume
-the same `VLLM_PYTHON` and `SGLANG_PYTHON` variables.
+For a restricted deployment, append
+`--config-settings=cmake.define.TLRC_CUDA_ARCHITECTURES="86;90"` to the TLRC
+installation command. Scope `TORCH_CUDA_ARCH_LIST="8.6;9.0"` to the LMCache
+installation command only, for example:
+
+```bash
+cd "$WORKSPACE/src/LMCache-v0.5.5"
+SETUPTOOLS_SCM_PRETEND_VERSION=0.5.5+tlrc.local \
+SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE=0.5.5+tlrc.local \
+TORCH_CUDA_ARCH_LIST="8.6;9.0" \
+  uv pip install --python "$VLLM_PYTHON" --no-cache --no-build-isolation --no-deps .
+```
+
+Omitting the LMCache override (or setting it to `all`) restores all-target
+compilation. These options do not change the prebuilt engine/Torch wheels or
+the nvCOMP CUDA 13 archive. All-target compilation increases build time and size.
+
+Native source installs disable wheel reuse across environments and keep the
+selected Torch unchanged. For optional dependency diagnostics use
+`uv pip check --python "$VLLM_PYTHON"` and the matching SGLang interpreter.
+
+After manual installation, launch benchmarks from the workspace using the selected
+interpreter. The commands do not require activating a shell environment:
+
+```bash
+cd "$WORKSPACE"
+export ENGINE=vllm                       # or sglang
+case "$ENGINE" in
+  vllm) export PYTHON_BIN="$VLLM_PYTHON" ;;
+  sglang) export PYTHON_BIN="$SGLANG_PYTHON" ;;
+esac
+
+# Optional functional validation of the installed TLRC package/native core.
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$PYTHON_BIN" -m pytest -q -ra --require-cuda \
+  -c src/tlrc/python/pyproject.toml src/tlrc/python/tests
+
+# Check the selected matrix without loading models or starting servers.
+"$PYTHON_BIN" benchmarks/common/run_matrix.py --groups weight kv --dry-run
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" --dry-run
+
+# Start only the desired paper-run groups once local inputs are ready.
+bash benchmarks/pythonAPI/run_weight_matrix.sh --run-id "paper_run_${ENGINE}_weight"
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" --run-id "paper_run_${ENGINE}_e2e"
+```
+
+The matrix starts/stops its serving processes itself. Do not start another vLLM,
+SGLang or LMCache server on the same ports. Functional pytest and performance
+benchmarks are separate commands; a successful installation never auto-launches
+either workload. The following input-preparation and paper-run commands work for
+both installation paths once `PYTHON_BIN`, `VLLM_PYTHON`, `SGLANG_PYTHON` and `ENGINE`
+refer to the chosen environment.
 
 ## Models
 
@@ -342,7 +435,7 @@ After the datasets and model tokenizer/config files are available:
 
 ```bash
 cd <workspace>
-/opt/venvs/vllm/bin/python benchmarks/helper/prepare_e2e_samples.py
+"$PYTHON_BIN" benchmarks/helper/prepare_e2e_samples.py
 ```
 
 This CPU-only step needs no model weights or GPU. It freezes source IDs and
@@ -425,14 +518,17 @@ See [E2E protocols](LMCache_e2e/README.md#sample-and-request-counts).
 
 ### Prepare the Shell
 
-Run these commands inside the project Docker environment, with benchmarks,
-model and dataset directories mounted at the workspace. Change the Python path
-for a non-Docker installation.
+Use the environment variables from either installation path above. Inside
+Docker the workspace is `/workspace`; outside Docker it is your checkout root.
 
 ```bash
 cd <workspace>
-export PYTHON_BIN=/opt/venvs/vllm/bin/python
-export VLLM_PYTHON="$PYTHON_BIN"
+export ENGINE="${ENGINE:-vllm}"
+case "$ENGINE" in
+  vllm) export PYTHON_BIN="${VLLM_PYTHON:?Set VLLM_PYTHON for this installation}" ;;
+  sglang) export PYTHON_BIN="${SGLANG_PYTHON:?Set SGLANG_PYTHON for this installation}" ;;
+  *) echo "ENGINE must be vllm or sglang" >&2; exit 1 ;;
+esac
 export PYTHONUNBUFFERED=1
 set -o pipefail
 
@@ -521,7 +617,7 @@ retention comparison uses two representative models and is included in the
 default command below.
 
 ```bash
-bash benchmarks/LMCache_e2e/run_e2e_matrix.sh \
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" \
   --run-id "${RUN}_e2e"
 ```
 
@@ -564,7 +660,7 @@ cleanup remain in place.
 
 ```bash
 # Retention-only diagnostic, already included in the default; no extra run needed.
-bash benchmarks/LMCache_e2e/run_e2e_matrix.sh \
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" \
   --groups e2e-retention \
   --run-id "${RUN}_retention"
 ```
@@ -616,14 +712,14 @@ regenerate a completed run's summary without rerunning measurements:
 Resume requires the same configuration, case list, interpreter, input-file
 inventory and snapshot settings recorded in the run manifest.
 
-Entropy characterization is a separate diagnostic, not a sixth main category.
 See [Python API experiments](pythonAPI/README.md) and
 [E2E experiments](LMCache_e2e/README.md) for detailed measurement boundaries.
 
 ## Manifest contracts
 
-Matrix manifests use `schema_version=2`. Resume and summarization validate the
-schema; `benchmark_source_digest` is not an accepted field. Resume compares
+Matrix manifests use `schema_version=2` and accept only `schema_version`,
+`config`, `cases`, `python`, `input_file_metadata` and `snapshot_export` fields.
+Resume and summarization validate this contract. Resume compares
 configuration, cases, interpreter, input-file size/mtime inventory and snapshot
 settings. Source code is not content-hashed. Configuration changes require a
 separate run directory. Case IDs and request/body SHA records identify measured
@@ -631,7 +727,11 @@ cases and inputs.
 
 Source-selection manifests use schema v3. Each model has an independently
 prepared selection with tokenizer class/version, source IDs and token lengths;
-tokenizer and chat-template contents are not hashed.
+tokenizer and chat-template contents are not hashed. Accepted fields are
+`schema_version`, `selection_spec`, `selection_policy`, `resolved_input_tokens`,
+`resolved_max_model_len`, `sources`, `request_lengths`, `requests`,
+`tokenizer_class`, `tokenizer_versions` and `source_ids`. Both manifest readers
+reject fields outside their current schema.
 
 ## Logical bytes and scalar checkpoints
 
@@ -644,8 +744,3 @@ must pass through uint8 before NumPy export. Raw container metadata preserves
 scalar `shape=[]`; checkpoint scalars are not filtered out. Bounded snapshot
 sampling includes complete scalars when their dtype width fits the remaining
 byte budget, while retaining leading-row sampling for non-scalar tensors.
-
-`pythonAPI/tests/test_scalar_weight_flow.py` creates only synthetic safetensors
-checkpoints, exercises raw and TLRC weight flows, and checks raw-container byte
-I/O. It requires no model downloads or model services. Weight-flow failure logs
-retain the original traceback; byte-comparison errors identify tensor layout.

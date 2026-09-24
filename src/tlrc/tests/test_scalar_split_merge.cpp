@@ -1,4 +1,5 @@
 #include "tlrc/split_merge.h"
+#include "test_support.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -80,13 +81,6 @@ void primitives() {
   }
 }
 }
-int main(int argc, char** argv) {
-  try {
-    layouts();
-    if (argc < 2 || std::string(argv[1]) != "--layout-only") primitives();
-    std::cout << "Scalar layouts and standalone split/merge checks passed\n";
-  } catch (const std::exception& error) {
-    std::cerr << error.what() << '\n';
-    return 1;
-  }
-}
+TEST(SplitMergeCpu, ScalarLayoutValidation) { layouts(); }
+using SplitMergeCuda = tlrc::test::CudaTest;
+TEST_F(SplitMergeCuda, ScalarPrimitiveRoundTrip) { primitives(); }

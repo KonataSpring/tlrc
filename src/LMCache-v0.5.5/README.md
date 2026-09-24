@@ -292,7 +292,6 @@ export PYTHON=/path/to/serving-environment/bin/python
 
 SETUPTOOLS_SCM_PRETEND_VERSION=0.5.5+tlrc.local \
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE=0.5.5+tlrc.local \
-TORCH_CUDA_ARCH_LIST=8.6 \
   uv pip install --python "$PYTHON" --no-cache \
     --no-build-isolation --no-deps .
 
@@ -306,8 +305,18 @@ the wheel's compiled extensions are not present. The printed path should be
 inside the serving environment's `site-packages`.
 
 TLRC must be installed in the same Python environment before enabling
-`tlrc_mode`. Replace `TORCH_CUDA_ARCH_LIST=8.6` with the compute
-capability of the target GPU.
+`tlrc_mode`. CUDA source builds default to nvcc `-arch=all`, covering the
+compiler's supported targets without a visible GPU. The wheel-build configuration
+uses the same default. To narrow this extension only, prefix its install command
+with `TORCH_CUDA_ARCH_LIST="8.6;9.0"` (numeric capabilities separated by semicolons).
+Use `+PTX` when explicitly requesting an additional virtual target, for example
+`8.6;9.0+PTX`. Invalid numeric targets are rejected by nvcc, not replaced with a
+default. Do not export this setting into third-party package installs.
+
+The architecture flag owner is `setup_extensions/build_profiles/cuda.py`.
+It passes the selected flags only to `lmcache.cuda_ops`; the CUDA compiler
+validates the requested targets. The cibuildwheel environment does not carry a
+separate architecture list.
 
 Persisted compressed objects must be canonical `TLRPK001` containers with
 metadata v6 and valid descriptors. CPU L1 objects have process-local lifetimes.
