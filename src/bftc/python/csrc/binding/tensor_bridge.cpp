@@ -267,6 +267,32 @@ std::optional<int> shared_cuda_device_for_specs(
 
 } // namespace
 
+namespace {
+void convert_segments(const std::vector<PyPayloadSegment>& source,
+    std::vector<bftc::PayloadSegment>& target, std::optional<int>& gpu) {
+    for (const auto& segment : source) {
+      const auto& tensor = segment.buffer;
+      if (!tensor.defined() || tensor.scalar_type() != torch::kUInt8 || !tensor.is_contiguous())
+        throw std::invalid_argument("payload segment buffer must be contiguous uint8");
+      if (tensor.is_cuda()) {
+        if (gpu && *gpu != tensor.get_device()) throw std::invalid_argument("payload segments must share one GPU");
+        gpu = tensor.get_device();
+      }
+      bftc::PayloadSegment out;
+      out.offset = segment.offset;
+      out.buffer.ptr = tensor.data_ptr();
+      out.buffer.bytes = tensor.numel();
+      out.buffer.location = memory_location_for_tensor(tensor);
+      out.buffer.device = tensor.is_cuda() ? tensor.get_device() : -1;
+      out.buffer.ownership = BufferOwnership::EXTERNAL;
+      out.buffer.owner = std::make_shared<torch::Tensor>(tensor);
+      out.host_registration_offset = segment.host_registration_offset;
+      out.host_registration_bytes = segment.host_registration_bytes;
+      target.push_back(std::move(out));
+    }
+}
+}  // namespace
+
 CompressBindingResult compress_entries_to_package(
     const py::object& entries_obj,
     const py::object& layer_names_obj,
@@ -274,7 +300,7 @@ CompressBindingResult compress_entries_to_package(
     const SchedulerOptions& scheduler_opts,
     MemoryLocation output_location,
     bool generate_report,
-    CompressionMode compression_mode) {
+    CompressionMode compression_mode, const py::object& destination_allocator) {
   const auto marshal_t0 = generate_report
                               ? std::chrono::steady_clock::now()
                               : std::chrono::steady_clock::time_point{};
@@ -299,7 +325,7 @@ CompressBindingResult compress_entries_to_package(
   request.report_opts.generate_report = generate_report ? 1 : 0;
   request.tensors.reserve(specs.size());
   std::shared_ptr<PyTorchPackageBufferState> torch_package_buffers;
-  if (output_location == MemoryLocation::DEVICE) {
+  if (output_location == MemoryLocation::DEVICE && destination_allocator.is_none()) {
     torch_package_buffers = make_torch_package_buffer_state();
     request.package_buffer_allocator =
         make_torch_package_buffer_allocator(
@@ -332,6 +358,31 @@ CompressBindingResult compress_entries_to_package(
   // installs a LibTorch allocator callback so the core can allocate
   // PyTorch-owned payload tensors; keep the GIL for that path to avoid
   // crossing Python/PyTorch ownership boundaries under a released GIL.
+  if (!destination_allocator.is_none()) {
+    const PayloadSegmentAllocator allocate = [&](const CompressionPackageMeta& meta) {
+      py::gil_scoped_acquire gil;
+      const auto selected = destination_allocator(CompressionPackageMeta(meta)).cast<PyPayloadDestinations>();
+      PayloadDestinations output;
+      std::optional<int> gpu;
+      convert_segments(selected.exp_segments, output.exp_segments, gpu);
+      convert_segments(selected.sm_segments, output.sm_segments, gpu);
+      output.discarded_tensor_indices = selected.discarded_tensor_indices;
+      return output;
+    };
+    CompressToSegmentsResult result;
+    {
+      py::gil_scoped_release release_gil;
+      result = bftc::tensors_split_compress_to_segments(request, allocate);
+    }
+    CompressBindingResult out;
+    out.package.meta = std::move(result.meta);
+    out.report = std::move(result.report);
+    if (out.report) {
+      out.report->summary.python_marshal_ms += python_marshal_ms;
+      out.report->summary.total_ms += python_marshal_ms;
+    }
+    return out;
+  }
   bftc::CompressTensorViewsResult result;
   if (torch_package_buffers) {
     result = bftc::tensors_split_compress(request);
@@ -362,54 +413,10 @@ CompressBindingResult compress_entries_to_package(
   return out;
 }
 
-py::list decompress_package_to_entries(
-    const PyCompressionPackage& package,
-    const DecompressSelection& selection,
-    const py::object& outputs_obj,
-    const SchedulerOptions& scheduler_opts,
-    bool generate_report,
-    std::optional<LibraryRunReport>* report_out) {
-  const auto marshal_t0 = generate_report
-                              ? std::chrono::steady_clock::now()
-                              : std::chrono::steady_clock::time_point{};
-  if (package.exp_payload.scalar_type() != torch::kUInt8 ||
-      package.sm_payload.scalar_type() != torch::kUInt8) {
-    throw std::runtime_error("exp_payload and sm_payload must be torch.uint8 tensors.");
-  }
-  if (!package.exp_payload.is_contiguous() || !package.sm_payload.is_contiguous()) {
-    throw std::runtime_error("exp_payload and sm_payload must be contiguous torch.uint8 tensors.");
-  }
-
-  auto gpu = shared_package_gpu(package.exp_payload, package.sm_payload);
-
-  bftc::CompressionPackage core_package;
-  core_package.exp_payload.ptr = package.exp_payload.data_ptr();
-  core_package.exp_payload.bytes =
-      static_cast<std::size_t>(package.exp_payload.numel()) *
-      package.exp_payload.element_size();
-  core_package.exp_payload.location = memory_location_for_tensor(package.exp_payload);
-  core_package.exp_payload.ownership = BufferOwnership::EXTERNAL;
-  core_package.exp_payload.device = package.exp_payload.is_cuda()
-      ? package.exp_payload.get_device()
-      : -1;
-  core_package.sm_payload.ptr = package.sm_payload.data_ptr();
-  core_package.sm_payload.bytes =
-      static_cast<std::size_t>(package.sm_payload.numel()) *
-      package.sm_payload.element_size();
-  core_package.sm_payload.location = memory_location_for_tensor(package.sm_payload);
-  core_package.sm_payload.ownership = BufferOwnership::EXTERNAL;
-  core_package.sm_payload.device = package.sm_payload.is_cuda()
-      ? package.sm_payload.get_device()
-      : -1;
-  core_package.meta = package.meta;
-
-  bftc::DecompressIntoTensorViewsRequest request;
-  request.package = std::move(core_package);
-  request.selection = selection;
-  request.scheduler_opts = scheduler_opts;
-  request.report_opts.generate_report = generate_report ? 1 : 0;
-  request.split_merge_opts.gpu = gpu.value_or(current_cuda_device());
-
+namespace {
+py::list decompress_request_to_entries(bftc::DecompressIntoTensorViewsRequest request,
+    const DecompressSelection& selection, const py::object& outputs_obj, bool generate_report,
+    std::optional<LibraryRunReport>* report_out, std::chrono::steady_clock::time_point marshal_t0) {
   const auto alloc_t0 = generate_report
                             ? std::chrono::steady_clock::now()
                             : std::chrono::steady_clock::time_point{};
@@ -540,11 +547,10 @@ py::list decompress_package_to_entries(
                 output_alloc_ms
           : 0.0;
 
-  // Release the GIL across the CUDA work. `request` holds only raw pointers;
-  // the torch::Tensor refs that keep the underlying storages alive are held
-  // by `out_entries` (Python side) and the local `output_specs` (when
-  // reusable outputs were provided), which both outlive this scope. We must
-  // not touch any py::object until the GIL is reacquired.
+  // Release the GIL across CUDA work. Output tensors remain in out_entries;
+  // source tensors remain in the package argument or native segment owners.
+  // Allocator read locks remain the external caller's responsibility. Do not
+  // touch any py::object until the GIL is reacquired.
   bftc::DecompressIntoTensorViewsResult result;
   {
     py::gil_scoped_release release_gil;
@@ -559,6 +565,74 @@ py::list decompress_package_to_entries(
     }
   }
   return out_entries;
+}
+}  // namespace
+
+py::list decompress_package_to_entries(
+    const PyCompressionPackage& package,
+    const DecompressSelection& selection,
+    const py::object& outputs_obj,
+    const SchedulerOptions& scheduler_opts,
+    bool generate_report,
+    std::optional<LibraryRunReport>* report_out) {
+  const auto marshal_t0 = generate_report ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  if (package.exp_payload.scalar_type() != torch::kUInt8 ||
+      package.sm_payload.scalar_type() != torch::kUInt8) {
+    throw std::runtime_error("exp_payload and sm_payload must be torch.uint8 tensors.");
+  }
+  if (!package.exp_payload.is_contiguous() || !package.sm_payload.is_contiguous()) {
+    throw std::runtime_error("exp_payload and sm_payload must be contiguous torch.uint8 tensors.");
+  }
+
+  auto gpu = shared_package_gpu(package.exp_payload, package.sm_payload);
+
+  bftc::CompressionPackage core_package;
+  core_package.exp_payload.ptr = package.exp_payload.data_ptr();
+  core_package.exp_payload.bytes =
+      static_cast<std::size_t>(package.exp_payload.numel()) *
+      package.exp_payload.element_size();
+  core_package.exp_payload.location = memory_location_for_tensor(package.exp_payload);
+  core_package.exp_payload.ownership = BufferOwnership::EXTERNAL;
+  core_package.exp_payload.device = package.exp_payload.is_cuda()
+      ? package.exp_payload.get_device()
+      : -1;
+  core_package.sm_payload.ptr = package.sm_payload.data_ptr();
+  core_package.sm_payload.bytes =
+      static_cast<std::size_t>(package.sm_payload.numel()) *
+      package.sm_payload.element_size();
+  core_package.sm_payload.location = memory_location_for_tensor(package.sm_payload);
+  core_package.sm_payload.ownership = BufferOwnership::EXTERNAL;
+  core_package.sm_payload.device = package.sm_payload.is_cuda()
+      ? package.sm_payload.get_device()
+      : -1;
+  core_package.meta = package.meta;
+
+  bftc::DecompressIntoTensorViewsRequest request;
+  request.package = std::move(core_package);
+  request.selection = selection;
+  request.scheduler_opts = scheduler_opts;
+  request.report_opts.generate_report = generate_report ? 1 : 0;
+  request.split_merge_opts.gpu = gpu.value_or(current_cuda_device());
+
+  return decompress_request_to_entries(std::move(request), selection, outputs_obj, generate_report, report_out, marshal_t0);
+}
+
+py::list decompress_segments_to_entries(
+    const CompressionPackageMeta& meta, const std::vector<PyPayloadSegment>& exp,
+    const std::vector<PyPayloadSegment>& sm, const DecompressSelection& selection,
+    const py::object& outputs, const SchedulerOptions& scheduler, bool metrics,
+    std::optional<LibraryRunReport>* report) {
+  const auto marshal_t0 = metrics ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  bftc::DecompressIntoTensorViewsRequest request;
+  request.package.meta = meta;
+  request.selection = selection;
+  request.scheduler_opts = scheduler;
+  request.report_opts.generate_report = metrics;
+  std::optional<int> gpu;
+  convert_segments(exp, request.exp_segments, gpu);
+  convert_segments(sm, request.sm_segments, gpu);
+  request.split_merge_opts.gpu = gpu.value_or(current_cuda_device());
+  return decompress_request_to_entries(std::move(request), selection, outputs, metrics, report, marshal_t0);
 }
 
 } // namespace bftc::python

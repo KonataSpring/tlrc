@@ -1,4 +1,5 @@
 #include "top/execution/input_prefetch.h"
+#include "top/execution/pinned_windows.h"
 #include "common/memory.h"
 #include "common/host_memory.h"
 #include "top/planner/input_staging_layout.h"
@@ -7,8 +8,15 @@
 #include <unordered_set>
 
 namespace bftc::top::execution {
-StagedInputs::Allocation::Allocation(std::size_t bytes, cudaStream_t stream)
-    : buffer(bytes, stream, true) {
+StagedInputs::Allocation::Allocation(std::size_t bytes, cudaStream_t stream, bool workspace_reuse,
+                                    std::size_t max_bytes) {
+  if (workspace_reuse) {
+    int device = 0;
+    common::check_cuda(cudaGetDevice(&device), "query input-slot device");
+    buffer = common::DeviceBufferOwner::make_reusable_stream_allocation(bytes, device, stream, max_bytes);
+  } else {
+    buffer = common::DeviceBufferOwner(bytes, stream, true);
+  }
   common::check_cuda(cudaEventCreateWithFlags(&consumed, cudaEventDisableTiming),
                      "create input-slot consumption event");
 }
@@ -52,6 +60,7 @@ std::unique_ptr<StagedInputs> StagedInputs::take(const std::vector<std::size_t>&
   owners = std::move(remaining_owners);
   bytes -= out->bytes;
   out->ready = ready;
+  out->ready_stream = ready_stream;
   out->ready_owner = ready_owner;
   out->timing = std::move(timing);
   timing.reset();
@@ -61,7 +70,8 @@ void StagedInputs::consume(cudaStream_t compute) {
   for (const auto& entry : allocation_views)
     if (entry.second.generation != entry.second.allocation->generation)
       common::throw_runtime("stale input-slot generation");
-  if (ready) common::check_cuda(cudaStreamWaitEvent(compute, ready, 0), "wait for input prefetch");
+  if (ready && ready_stream != compute)
+    common::check_cuda(cudaStreamWaitEvent(compute, ready, 0), "wait for input prefetch");
   // The wait precedes every reader and subsequent async free on compute.
   for (auto& owner : owners) owner->buffer.stream = compute;
 }
@@ -89,30 +99,43 @@ void StagedInputs::mark_consumed(cudaStream_t compute) {
   bytes = 0;
 }
 InputPrefetch::InputPrefetch(bool enabled, cudaStream_t compute, std::size_t window_bytes,
-                             std::size_t slot_limit)
-    : enabled_(enabled), transfer_(compute), window_bytes_(window_bytes), slot_limit_(slot_limit) {
-  if (enabled_) {
-    common::check_cuda(cudaStreamCreateWithFlags(&transfer_, cudaStreamNonBlocking),
+                             std::size_t slot_limit, bool workspace_reuse)
+    : enabled_(false), workspace_reuse_(workspace_reuse), compute_(compute), transfer_(compute),
+      window_bytes_(window_bytes), slot_limit_(slot_limit) {
+  if (enabled) enable_transfer();
+}
+void InputPrefetch::enable_transfer() {
+  if (!enabled_) {
+    cudaStream_t transfer = nullptr;
+    cudaEvent_t dependency = nullptr;
+    common::check_cuda(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking),
                        "create input prefetch stream");
     try {
-      common::check_cuda(cudaEventCreateWithFlags(&initial_dependency_, cudaEventDisableTiming),
+      common::check_cuda(cudaEventCreateWithFlags(&dependency, cudaEventDisableTiming),
                          "create prefetch producer dependency");
-      common::check_cuda(cudaEventRecord(initial_dependency_, compute), "record input producer");
-      common::check_cuda(cudaStreamWaitEvent(transfer_, initial_dependency_, 0),
+      common::check_cuda(cudaEventRecord(dependency, compute_), "record input producer");
+      common::check_cuda(cudaStreamWaitEvent(transfer, dependency, 0),
                          "order prefetch after caller producer");
     } catch (...) {
-      if (initial_dependency_) cudaEventDestroy(initial_dependency_);
-      cudaStreamDestroy(transfer_);
+      if (dependency) cudaEventDestroy(dependency);
+      cudaStreamDestroy(transfer);
       throw;
     }
+    transfer_ = transfer;
+    initial_dependency_ = dependency;
+    enabled_ = true;
   }
 }
 InputPrefetch::~InputPrefetch() {
+  bool transfer_complete = complete_;
   if (!complete_) {
-    if (cudaStreamSynchronize(transfer_) != cudaSuccess) cudaGetLastError();
+    transfer_complete = cudaStreamSynchronize(transfer_) == cudaSuccess;
+    if (!transfer_complete) cudaGetLastError();
   }
   for (auto& slot : bounce_) {
     if (slot.done) cudaEventDestroy(slot.done);
+    if (workspace_reuse_ && transfer_complete)
+      cache_pinned_input_window(slot.buffer, window_cache_generation_);
     free_owned_buffer(slot.buffer);
   }
   // Exceptional callers drain compute before this owner. Join recorded readers
@@ -136,8 +159,11 @@ void InputPrefetch::initialize_windows() {
   window_bytes_ = std::min(window_bytes_, common::query_host_memory().available_bytes / 2);
   if (!window_bytes_) common::throw_runtime("no host memory available for pinned staging");
   for (;;) {
+    if (workspace_reuse_) window_cache_generation_ = configure_pinned_input_windows(window_bytes_);
     bool retry = false;
     for (auto& slot : bounce_) {
+      if (workspace_reuse_) slot.buffer = take_pinned_input_window(window_bytes_, window_cache_generation_);
+      if (slot.buffer.ptr) continue;
       const auto status = cudaMallocHost(&slot.buffer.ptr, window_bytes_);
       if (status == cudaErrorMemoryAllocation) {
         cudaGetLastError();
@@ -236,7 +262,9 @@ std::shared_ptr<StagedInputs::Allocation> InputPrefetch::acquire_slot(
     memory.collect();
     ++slot_growths;
   }
-  auto slot = std::make_shared<StagedInputs::Allocation>(bytes, transfer_);
+  auto slot = std::make_shared<StagedInputs::Allocation>(bytes, transfer_, workspace_reuse_,
+                                                        memory.reusable_capacity_limit(bytes));
+  memory.charge_reuse_surplus(bytes, slot->buffer.bytes);
   ++slot->generation;
   memory.observe(slot->buffer.ptr, slot->buffer.bytes, MemoryRole::STAGING);
   slots_.push_back(slot);
@@ -246,6 +274,11 @@ std::shared_ptr<StagedInputs::Allocation> InputPrefetch::acquire_slot(
   return slot;
 }
 void InputPrefetch::report(BatchPlannerReport& report) const {
+  report.stream_count = enabled_ ? 2 : 1;
+  report.stream_planned_batch_counts.resize(report.stream_count);
+  report.stream_planned_tensor_counts.resize(report.stream_count);
+  report.stream_planned_variable_bytes.resize(report.stream_count);
+  report.stream_planned_total_bytes.resize(report.stream_count);
   report.effective_pinned_window_bytes = bounce_[0].buffer.bytes;
   report.input_slot_count = peak_slot_capacities_.size();
   report.input_slot_capacities = peak_slot_capacities_;
@@ -291,14 +324,52 @@ std::unique_ptr<StagedInputs> InputPrefetch::stage(const std::vector<InputSpan>&
       out->timing.emplace();
       common::check_cuda(cudaEventRecord(out->timing->start, transfer_), "start input transfer");
     }
-    std::size_t offset = 0;
-    for (const auto* spans : {&pageable, &pinned}) {
-      for (const auto& input : *spans) {
-        const auto charged = planner::input_staging_bytes(input.bytes);
-        out->bases.emplace(input.key, static_cast<const std::uint8_t*>(owner->buffer.ptr) + offset);
-        out->allocation_views.emplace(input.key, StagedInputs::AllocationView{owner.get(), charged, owner->generation});
-        offset = common::checked_add(offset, charged, "input slot offset");
+    struct TransferRun {
+      InputSpan span;
+      std::vector<InputSpan> fields;
+      std::size_t charged = 0;
+    };
+    std::stable_sort(pinned.begin(), pinned.end(), [](const auto& a, const auto& b) {
+      return reinterpret_cast<std::uintptr_t>(a.ptr) < reinterpret_cast<std::uintptr_t>(b.ptr);
+    });
+    std::vector<TransferRun> runs;
+    for (const auto& input : pinned) {
+      const auto charge = planner::input_staging_bytes(input.bytes);
+      if (!runs.empty() && input.source_region) {
+        auto& last = runs.back();
+        const auto displacement = reinterpret_cast<std::uintptr_t>(input.ptr) -
+                                  reinterpret_cast<std::uintptr_t>(last.span.ptr);
+        const auto end = common::checked_add(displacement, input.bytes, "pinned transfer end");
+        if (input.source_region == last.span.source_region &&
+            displacement >= last.span.bytes && displacement <= last.charged &&
+            end <= common::checked_add(last.charged, charge, "pinned coalesced capacity") &&
+            displacement % std::max<std::size_t>(1, input.alignment) == 0 &&
+            input.registration_bytes == last.span.registration_bytes &&
+            (!input.registration_bytes || input.registration_offset ==
+                common::checked_add(last.span.registration_offset, displacement, "pinned region position"))) {
+          last.span.bytes = end;
+          last.charged += charge;
+          last.fields.push_back(input);
+          continue;
+        }
       }
+      runs.push_back({input, {input}, charge});
+    }
+    std::size_t offset = 0;
+    const auto place = [&](const InputSpan& input, std::size_t destination) {
+      const auto charged = planner::input_staging_bytes(input.bytes);
+      out->bases.emplace(input.key, static_cast<const std::uint8_t*>(owner->buffer.ptr) + destination);
+      out->allocation_views.emplace(input.key, StagedInputs::AllocationView{owner.get(), charged, owner->generation});
+    };
+    for (const auto& input : pageable) {
+      place(input, offset);
+      offset = common::checked_add(offset, planner::input_staging_bytes(input.bytes), "pageable slot offset");
+    }
+    for (const auto& run : runs) {
+      for (const auto& field : run.fields)
+        place(field, offset + reinterpret_cast<std::uintptr_t>(field.ptr) -
+                             reinterpret_cast<std::uintptr_t>(run.span.ptr));
+      offset = common::checked_add(offset, run.charged, "pinned slot offset");
     }
     std::vector<std::size_t> sizes;
     for (const auto& input : pageable) sizes.push_back(input.bytes);
@@ -326,9 +397,21 @@ std::unique_ptr<StagedInputs> InputPrefetch::stage(const std::vector<InputSpan>&
         bounce.busy = true;
       }
     }
-    for (const auto& input : pinned) {
-      if (progress) progress();
-      submit_copy(const_cast<std::uint8_t*>(out->bases.at(input.key)), input.ptr, input.bytes);
+    for (const auto& run : runs) {
+      const auto& input = run.span;
+      for (std::size_t offset = 0; offset < input.bytes;) {
+        if (progress) progress();
+        auto bytes = input.bytes - offset;
+        // Bound each DMA submission and never cross a host registration region.
+        if (window_bytes_) bytes = std::min(bytes, window_bytes_);
+        if (input.registration_bytes) {
+          const auto position = common::checked_add(input.registration_offset, offset, "registered input offset");
+          bytes = std::min(bytes, input.registration_bytes - position % input.registration_bytes);
+        }
+        submit_copy(const_cast<std::uint8_t*>(out->bases.at(input.key)) + offset,
+                    static_cast<const std::uint8_t*>(input.ptr) + offset, bytes);
+        offset += bytes;
+      }
     }
     if (out->timing)
       common::check_cuda(cudaEventRecord(out->timing->stop, transfer_), "finish input transfer");
@@ -336,6 +419,7 @@ std::unique_ptr<StagedInputs> InputPrefetch::stage(const std::vector<InputSpan>&
     common::check_cuda(cudaEventCreateWithFlags(&out->ready_owner->event, cudaEventDisableTiming),
                        "create input readiness event");
     out->ready = out->ready_owner->event;
+    out->ready_stream = transfer_;
     common::check_cuda(cudaEventRecord(out->ready, transfer_), "record input ready");
     return out;
   } catch (...) {

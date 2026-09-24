@@ -171,22 +171,7 @@ BatchStats collect_batch_stats(
 
 
 std::size_t low_level_aux_device_bytes(std::size_t chunk_count) {
-  if (chunk_count == 0) return 0;
-  const std::size_t pointer_array_bytes =
-      common::checked_mul(2, sizeof(void*), "LOW_LEVEL aux pointer arrays");
-  const std::size_t size_array_bytes =
-      common::checked_mul(3, sizeof(std::size_t), "LOW_LEVEL aux size arrays");
-  const std::size_t bytes_per_chunk = common::checked_add(
-      common::checked_add(
-          pointer_array_bytes,
-          size_array_bytes,
-          "LOW_LEVEL aux pointer+size arrays"),
-      sizeof(nvcompStatus_t),
-      "LOW_LEVEL aux status array");
-  return common::checked_mul(
-      chunk_count,
-      bytes_per_chunk,
-      "LOW_LEVEL aux device bytes");
+  return nvcomp_codec::low_level::ControlLayout(chunk_count).device_bytes;
 }
 
 std::size_t compress_split_phase_bytes(

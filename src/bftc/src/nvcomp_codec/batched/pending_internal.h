@@ -3,6 +3,7 @@
 #include "nvcomp_codec/common/alloc_internal.h"
 #include "nvcomp_codec/common/batched_internal.h"
 #include "common/cuda_utils.h"
+#include "nvcomp_codec/low_level/control_buffers.h"
 
 #include <cuda_runtime.h>
 #include <nvcomp.h>
@@ -36,9 +37,7 @@ struct PendingBatchedCompressionImpl {
   ScratchStats low_level_scratch{};
   std::vector<std::pair<std::size_t, std::size_t>> low_level_tensor_ranges;
   std::size_t low_level_subchunk_count = 0;
-  PinnedSizeBuffer low_level_h_output_sizes;
   std::size_t* low_level_h_output_sizes_ptr = nullptr;
-  PinnedByteBuffer low_level_h_statuses;
   nvcompStatus_t* low_level_h_statuses_ptr = nullptr;
   // Non-session LOW_LEVEL owns one contiguous intermediate output slab;
   // low_level_owned_chunk_outputs contains non-owning per-subchunk views.
@@ -46,15 +45,12 @@ struct PendingBatchedCompressionImpl {
   std::vector<DeviceBuffer> low_level_owned_chunk_outputs;
   LowLevelBatchedSession* low_level_session = nullptr;
   std::optional<CodecDeviceBufferOwner> low_level_owned_temp;
-  std::optional<CodecDeviceBufferOwner> low_level_owned_input_ptrs;
-  std::optional<CodecDeviceBufferOwner> low_level_owned_input_sizes;
-  std::optional<CodecDeviceBufferOwner> low_level_owned_output_ptrs;
-  std::optional<CodecDeviceBufferOwner> low_level_owned_output_sizes;
-  std::optional<CodecDeviceBufferOwner> low_level_owned_statuses;
-  std::optional<PinnedByteBuffer> low_level_owned_descriptors;
+  low_level::ControlBuffers low_level_owned_controls;
 
   ~PendingBatchedCompressionImpl();
 };
+
+enum class DecompressionStage { PREFLIGHT, DECODE, COMPLETE };
 
 struct PendingBatchedDecompressionImpl {
   bool completed_sync = false;
@@ -71,15 +67,12 @@ struct PendingBatchedDecompressionImpl {
   ScratchStats low_level_scratch{};
   LowLevelBatchedSession* low_level_session = nullptr;
   std::optional<CodecDeviceBufferOwner> low_level_owned_temp;
-  std::optional<CodecDeviceBufferOwner> low_level_owned_comp_ptrs;
-  std::optional<CodecDeviceBufferOwner> low_level_owned_comp_sizes;
-  std::optional<CodecDeviceBufferOwner> low_level_owned_uncomp_ptrs;
-  std::optional<CodecDeviceBufferOwner> low_level_owned_uncomp_sizes;
-  std::optional<CodecDeviceBufferOwner> low_level_owned_actual_uncomp_sizes;
-  std::optional<CodecDeviceBufferOwner> low_level_owned_statuses;
-  std::optional<PinnedByteBuffer> low_level_owned_descriptors;
-  PinnedByteBuffer low_level_h_statuses;
+  low_level::ControlBuffers low_level_owned_controls;
   nvcompStatus_t* low_level_h_statuses_ptr = nullptr;
+  DecompressionStage stage = DecompressionStage::PREFLIGHT;
+  cudaEvent_t ready_event = nullptr;
+  std::size_t max_chunk_bytes = 0;
+  std::size_t temp_bytes = 0;
 };
 
 } // namespace bftc::nvcomp_codec

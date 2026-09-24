@@ -757,7 +757,21 @@ result = bftc.tensors_split_compress(
 ```
 
 When `scheduler.workspace_reuse = 1`, the underlying C++ core reuses
-`bftc`-managed device-side temporary buffers through a per-device pool.
+`bftc`-managed device temporaries through a per-device pool, plus pinned codec
+control slabs through a bounded cache (8 MiB and 32 cached slabs process-wide).
+Pinned slabs have device affinity and cannot be reused before their DMA completes.
+Completed input staging windows use a separate exact-size, device-scoped cache
+bounded process-wide to two windows at the latest effective window size (after
+planner clipping or allocation-failure shrinkage). Geometry/device changes evict
+idle incompatible windows and reject late returns. `shutdown_workspace_pool()` clears
+both caches. No final package payload is cached or aliased to an input window.
+Task arenas, input slots and RAW temporaries may reuse up to 50% larger cached
+blocks only within planner-approved headroom shared across the round. Necessary
+batch/prefetch work is reserved first; physical capacity remains fully accounted.
+Cache misses allocate the requested size, not the maximum reuse capacity.
+Decoder progress checks preflight before submitting decode and checks final statuses
+before merge; polling during input staging does not block on unfinished GPU work.
+All codecs share the same control layout and batched descriptor transfers.
 The current soft cache limit is adaptive:
 
 - static cap = `clamp(totalGlobalMem * 0.10, 256 MiB, 2 GiB)`
@@ -920,7 +934,8 @@ sum them to infer end-to-end latency. Bound-only peak estimates are not measured
 GPU allocation peaks.
 
 Python exposes the existing native `shutdown_workspace_pool()` operation for
-explicit cache cleanup at a quiescent boundary. Normal tensor operations do not
+explicit cleanup of cached device workspaces, pinned input windows and codec controls at a
+quiescent boundary. Normal tensor operations do not
 call it implicitly. The local-checkpoint ablation runner uses it outside timing
 for both variants; it must not be called concurrently with application work.
 

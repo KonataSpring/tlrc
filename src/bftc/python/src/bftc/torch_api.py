@@ -10,7 +10,7 @@ from ._options import (
     normalize_package_load_target,
     normalize_package_load_staging_memory,
 )
-from .types import CompressionResult, DecompressionResult, TensorEntry
+from .types import CompressionResult, DecompressionResult, SegmentedCompressionResult, TensorEntry
 
 
 def _ensure_codec_options(codec: Any | None) -> Any:
@@ -201,4 +201,52 @@ def tensors_decompress_merge(
         )
         for name, tensor, layer_name, tensor_index in raw_entries
     ]
+    return DecompressionResult(entries=entries, report=report)
+
+
+def tensors_split_compress_to_segments(
+    entries: Sequence[TensorEntry] | Sequence[dict[str, Any]] | dict[str, Any],
+    destination_allocator: Any,
+    *, layer_names: dict[str, str] | None = None, codec: Any | None = None,
+    scheduler: Any | None = None, compression_mode: str | Any = "exp",
+    generate_report: bool = False,
+) -> SegmentedCompressionResult:
+    """Encode directly into HOST segments returned by allocator(actual_metadata).
+
+    The callback returns PayloadDestinations and may explicitly discard tensors.
+    Caller-owned destination storage must remain live until return or exception;
+    no object may be published before the synchronous operation succeeds.
+    """
+    if not callable(destination_allocator):
+        raise TypeError("destination_allocator must be callable")
+    mode = enum_value(_C.CompressionMode, compression_mode, field="compression_mode")
+    meta, report = _C._tensors_split_compress_to_segments(
+        entries, _ensure_layer_names(layer_names), _ensure_codec_options(codec),
+        _ensure_scheduler_options(scheduler), bool(generate_report), mode, destination_allocator,
+    )
+    return SegmentedCompressionResult(meta, report)
+
+
+def tensors_decompress_merge_segments(
+    meta: Any,
+    exp_segments: Sequence[Any],
+    sm_segments: Sequence[Any],
+    *,
+    selection: Any | None = None,
+    outputs: Sequence[TensorEntry] | Sequence[dict[str, Any]] | dict[str, Any] | None = None,
+    scheduler: Any | None = None,
+    generate_report: bool = False,
+) -> DecompressionResult:
+    """Restore from borrowed section segments; source owners must live until return.
+
+    Segments are ordered nonoverlapping logical ranges; a tensor's complete stored
+    field must fit in a segment. PayloadSegment retains its tensor storage, while
+    an external allocator's read locks remain the caller's responsibility.
+    """
+    raw_entries, report = _C._tensors_decompress_merge_segments(
+        meta, list(exp_segments), list(sm_segments), _build_selection(selection), outputs,
+        _ensure_scheduler_options(scheduler), bool(generate_report),
+    )
+    entries = [TensorEntry(name=name, tensor=tensor, layer_name=layer, tensor_index=index)
+               for name, tensor, layer, index in raw_entries]
     return DecompressionResult(entries=entries, report=report)

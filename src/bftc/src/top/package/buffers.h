@@ -8,7 +8,10 @@ struct PayloadCopy {
 };
 // Adjacent copies may include initialized codec alignment gaps only when they
 // share the same owning allocation and the source/destination layouts match.
-void copy_payload_to_host(const std::vector<PayloadCopy>&, OwnedBuffer&, cudaStream_t);
+struct PayloadTransferStats { std::size_t bytes = 0, calls = 0; };
+void copy_payload_to_host(const std::vector<PayloadCopy>&, OwnedBuffer&, cudaStream_t,
+    std::size_t registration_offset = 0, std::size_t registration_bytes = 0,
+    PayloadTransferStats* stats = nullptr);
 // Final payload ownership never enters the stream-ordered workspace pool.
 OwnedBuffer allocate_package_device_buffer(std::size_t bytes, cudaStream_t stream, int gpu);
 OwnedBuffer adopt_package_device_buffer(DeviceBuffer& allocation, std::size_t logical_bytes, int gpu);

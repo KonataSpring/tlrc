@@ -21,6 +21,12 @@ class CompressionResult:
 
 
 @dataclass(slots=True)
+class SegmentedCompressionResult:
+    meta: Any
+    report: Any | None
+
+
+@dataclass(slots=True)
 class DecompressionResult:
     entries: list[TensorEntry]
     report: Any | None

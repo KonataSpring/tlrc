@@ -329,7 +329,9 @@ class WorkspaceBufferPool {
     return state;
   }
 
-  DeviceBuffer acquire(int device, std::size_t min_bytes, cudaStream_t stream) {
+  DeviceBuffer acquire(int device, std::size_t min_bytes, cudaStream_t stream,
+                       bool stream_ordered_miss, std::size_t max_bytes) {
+    if (max_bytes < min_bytes) throw_invalid("workspace capacity bound is smaller than requested bytes");
     if (min_bytes == 0) {
       return DeviceBuffer{};
     }
@@ -347,7 +349,7 @@ class WorkspaceBufferPool {
       std::size_t best_pending_bytes = 0;
       for (std::size_t i = 0; i < state.free_list.size(); ++i) {
         auto& entry = state.free_list[i];
-        if (entry.buf.ptr == nullptr || entry.buf.bytes < min_bytes) {
+        if (entry.buf.ptr == nullptr || entry.buf.bytes < min_bytes || entry.buf.bytes > max_bytes) {
           continue;
         }
         // Sticky bit: once an event was observed ready, we destroy it and
@@ -403,7 +405,11 @@ class WorkspaceBufferPool {
     out.bytes = min_bytes;
     {
       ScopedDevice scoped(device);
-      check_cuda(cudaMalloc(&out.ptr, min_bytes), "cudaMalloc failed in workspace buffer pool acquire");
+      // Input prefetch must not introduce a device-wide allocation barrier on
+      // a cold miss. Cache hits retain the same release-event ordering.
+      check_cuda(stream_ordered_miss ? cudaMallocAsync(&out.ptr, min_bytes, stream)
+                                    : cudaMalloc(&out.ptr, min_bytes),
+                 "device allocation failed in workspace buffer pool acquire");
     }
 
     {
@@ -854,8 +860,10 @@ WorkspaceBufferPool g_workspace_buffer_pool;
 DeviceBuffer acquire_workspace_reuse_buffer(
     int device,
     std::size_t min_bytes,
-    cudaStream_t stream) {
-  return g_workspace_buffer_pool.acquire(device, min_bytes, stream);
+    cudaStream_t stream,
+    bool stream_ordered_miss,
+    std::size_t max_bytes) {
+  return g_workspace_buffer_pool.acquire(device, min_bytes, stream, stream_ordered_miss, max_bytes);
 }
 
 void register_workspace_reuse_buffer(const DeviceBuffer& buf, int device) {

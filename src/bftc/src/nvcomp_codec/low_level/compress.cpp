@@ -65,20 +65,6 @@ PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
   validate_low_level_subchunk_inputs(subchunks, opts.codec_opts, alignment);
   impl->low_level_pending = 1;
   impl->low_level_subchunk_count = subchunks.size();
-  const std::size_t pointer_table_bytes = checked_size_mul(
-      subchunks.size(),
-      sizeof(void*),
-      "LOW_LEVEL compression pointer table bytes");
-  const std::size_t size_table_bytes = checked_size_mul(
-      subchunks.size(),
-      sizeof(std::size_t),
-      "LOW_LEVEL compression size table bytes");
-  const std::size_t status_table_bytes = checked_size_mul(
-      subchunks.size(),
-      sizeof(nvcompStatus_t),
-      "LOW_LEVEL compression status table bytes");
-
-  LowLevelHostDescriptorViews host_descriptors;
   std::size_t max_input_bytes = 0;
   std::size_t total_input_bytes = 0;
   std::vector<std::size_t> subchunk_output_bounds;
@@ -111,6 +97,7 @@ PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
       max_input_bytes,
       total_input_bytes);
 
+  auto& controls = session ? session->controls_ : impl->low_level_owned_controls;
   if (session != nullptr) {
     session->ensure_workspace(
         subchunks.size(),
@@ -119,22 +106,8 @@ PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
         true,
         scratch_stats,
         &subchunk_output_bounds);
-    host_descriptors.input_ptrs = session->h_input_ptrs_;
-    host_descriptors.input_sizes = session->h_input_sizes_;
-    host_descriptors.output_ptrs = session->h_output_ptrs_;
-    host_descriptors.output_sizes = session->h_descriptor_output_sizes_;
-    impl->low_level_h_output_sizes_ptr = session->h_output_sizes_.ptr;
-    impl->low_level_h_statuses_ptr = session->h_statuses_ptr_;
   } else {
-    impl->low_level_h_output_sizes = PinnedSizeBuffer(subchunks.size());
-    impl->low_level_h_output_sizes_ptr = impl->low_level_h_output_sizes.ptr;
-    impl->low_level_h_statuses = PinnedByteBuffer(status_table_bytes);
-    impl->low_level_h_statuses_ptr =
-        static_cast<nvcompStatus_t*>(impl->low_level_h_statuses.ptr);
-    impl->low_level_owned_descriptors.emplace(
-        low_level_descriptor_slab_bytes(subchunks.size()));
-    host_descriptors =
-        bind_low_level_descriptor_views(*impl->low_level_owned_descriptors, subchunks.size());
+    controls.ensure(subchunks.size(), impl->device, stream, opts.workspace_reuse != 0, scratch_stats);
     const std::size_t payload_alignment =
         low_level_payload_alignment(opts.codec_opts);
     std::vector<std::size_t> output_offsets(subchunks.size(), 0);
@@ -159,18 +132,11 @@ PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
     }
     record_scratch_allocation(scratch_stats, temp_bytes);
     impl->low_level_owned_temp.emplace(temp_bytes, stream, true);
-    record_scratch_allocation(scratch_stats, pointer_table_bytes);
-    impl->low_level_owned_input_ptrs.emplace(pointer_table_bytes, stream, true);
-    record_scratch_allocation(scratch_stats, size_table_bytes);
-    impl->low_level_owned_input_sizes.emplace(size_table_bytes, stream, true);
-    record_scratch_allocation(scratch_stats, pointer_table_bytes);
-    impl->low_level_owned_output_ptrs.emplace(pointer_table_bytes, stream, true);
-    record_scratch_allocation(scratch_stats, size_table_bytes);
-    impl->low_level_owned_output_sizes.emplace(size_table_bytes, stream, true);
-    record_scratch_allocation(scratch_stats, status_table_bytes);
-    impl->low_level_owned_statuses.emplace(status_table_bytes, stream, true);
   }
 
+  auto host_descriptors = controls.host_views();
+  impl->low_level_h_output_sizes_ptr = controls.host_output_sizes();
+  impl->low_level_h_statuses_ptr = controls.host_statuses();
   for (std::size_t i = 0; i < subchunks.size(); ++i) {
     host_descriptors.input_ptrs[i] = subchunks[i].input_ptr;
     host_descriptors.input_sizes[i] = subchunks[i].input_bytes;
@@ -182,82 +148,14 @@ PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
                                     alignment.output, "codec compression output");
   }
 
-  CodecDeviceBufferOwner* d_temp = nullptr;
-  CodecDeviceBufferOwner* d_input_ptrs = nullptr;
-  CodecDeviceBufferOwner* d_input_sizes = nullptr;
-  CodecDeviceBufferOwner* d_output_ptrs = nullptr;
-  CodecDeviceBufferOwner* d_output_sizes = nullptr;
-  CodecDeviceBufferOwner* d_statuses = nullptr;
-  if (session != nullptr) {
-    d_temp = &session->d_temp_;
-    d_input_ptrs = &session->d_input_ptrs_;
-    d_input_sizes = &session->d_input_sizes_;
-    d_output_ptrs = &session->d_output_ptrs_;
-    d_output_sizes = &session->d_output_sizes_;
-    d_statuses = &session->d_statuses_;
-  } else {
-    d_temp = &*impl->low_level_owned_temp;
-    d_input_ptrs = &*impl->low_level_owned_input_ptrs;
-    d_input_sizes = &*impl->low_level_owned_input_sizes;
-    d_output_ptrs = &*impl->low_level_owned_output_ptrs;
-    d_output_sizes = &*impl->low_level_owned_output_sizes;
-    d_statuses = &*impl->low_level_owned_statuses;
-  }
-
-  validate_codec_buffer_alignment(d_temp->buf.ptr, temp_bytes, alignment.temp, "codec compression temp");
-  check_cuda(
-      cudaMemcpyAsync(
-          d_input_ptrs->buf.ptr,
-          host_descriptors.input_ptrs,
-          pointer_table_bytes,
-          cudaMemcpyHostToDevice,
-          stream),
-      "cudaMemcpyAsync failed for LOW_LEVEL input pointers");
-  check_cuda(
-      cudaMemcpyAsync(
-          d_input_sizes->buf.ptr,
-          host_descriptors.input_sizes,
-          size_table_bytes,
-          cudaMemcpyHostToDevice,
-          stream),
-      "cudaMemcpyAsync failed for LOW_LEVEL input sizes");
-  check_cuda(
-      cudaMemcpyAsync(
-          d_output_ptrs->buf.ptr,
-          host_descriptors.output_ptrs,
-          pointer_table_bytes,
-          cudaMemcpyHostToDevice,
-          stream),
-      "cudaMemcpyAsync failed for LOW_LEVEL output pointers");
-
+  const auto& temp = session ? session->d_temp_.buf : impl->low_level_owned_temp->buf;
+  validate_codec_buffer_alignment(temp.ptr, temp_bytes, alignment.temp, "codec compression temp");
+  controls.upload_compress();
   launch_low_level_compress_async(
-      opts.codec_opts,
-      *d_input_ptrs,
-      *d_input_sizes,
-      max_input_bytes,
-      subchunks.size(),
-      *d_temp,
-      temp_bytes,
-      *d_output_ptrs,
-      *d_output_sizes,
-      *d_statuses,
-      stream);
-  check_cuda(
-      cudaMemcpyAsync(
-          impl->low_level_h_output_sizes_ptr,
-          d_output_sizes->buf.ptr,
-          size_table_bytes,
-          cudaMemcpyDeviceToHost,
-          stream),
-      "cudaMemcpyAsync failed for LOW_LEVEL compressed sizes");
-  check_cuda(
-      cudaMemcpyAsync(
-          impl->low_level_h_statuses_ptr,
-          d_statuses->buf.ptr,
-          status_table_bytes,
-          cudaMemcpyDeviceToHost,
-          stream),
-      "cudaMemcpyAsync failed for LOW_LEVEL statuses");
+      opts.codec_opts, controls.input_ptrs(), controls.input_sizes(), max_input_bytes,
+      subchunks.size(), temp, temp_bytes, controls.output_ptrs(),
+      controls.output_sizes(), controls.statuses(), stream);
+  controls.download_compress();
 
   PendingBatchedCompression pending;
   pending.impl = std::move(impl);
@@ -293,19 +191,8 @@ BatchedCodecResult finalize_compress_device_buffers_batched_low_level(
     throw_runtime("internal error: LOW_LEVEL finalize missing output sizes buffer");
   }
 
-  CodecDeviceBufferOwner* d_output_ptrs = nullptr;
-  CodecDeviceBufferOwner* d_output_sizes = nullptr;
-  if (impl.low_level_session != nullptr) {
-    d_output_ptrs = &impl.low_level_session->d_output_ptrs_;
-    d_output_sizes = &impl.low_level_session->d_output_sizes_;
-  } else if (
-      impl.low_level_owned_output_ptrs.has_value() &&
-      impl.low_level_owned_output_sizes.has_value()) {
-    d_output_ptrs = &*impl.low_level_owned_output_ptrs;
-    d_output_sizes = &*impl.low_level_owned_output_sizes;
-  } else {
-    throw_runtime("internal error: LOW_LEVEL finalize missing descriptor buffers");
-  }
+  auto& controls = impl.low_level_session ? impl.low_level_session->controls_ : impl.low_level_owned_controls;
+  controls.complete_host_transfer();
 
   check_low_level_statuses(
       impl.low_level_h_statuses_ptr,
@@ -343,8 +230,8 @@ BatchedCodecResult finalize_compress_device_buffers_batched_low_level(
       impl.low_level_subchunk_count,
       impl.low_level_h_output_sizes_ptr,
       impl.low_level_subchunk_count == 1 ? chunk_outputs.front().ptr : nullptr,
-      d_output_ptrs->buf,
-      d_output_sizes->buf,
+      controls.output_ptrs(),
+      controls.output_sizes(),
       out,
       impl.low_level_session == nullptr,
       pack_sync_ms,

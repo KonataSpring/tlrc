@@ -103,15 +103,19 @@ class Host:
 def setup_controller(monkeypatch):
     host = Host()
     codec = MagicMock()
-    codec.compress_tensor_groups_to_parts_with_report.return_value = (
-        [SimpleNamespace(serialized_size=24), SimpleNamespace(serialized_size=24)], None)
-    codec.write_blob_parts.side_effect = lambda parts, *_a, **_kw: parts.serialized_size
-
-    def sync(_):
+    codec.blob_size = 24
+    codec.failure_phase = None
+    def compress(groups, allocate, **kwargs):
+        for index in range(len(groups)):
+            allocate(index, SimpleNamespace(serialized_size=codec.blob_size))
+            if codec.failure_phase == "copy":
+                raise RuntimeError("copy failed")
+        if codec.failure_phase == "sync":
+            raise RuntimeError("sync failed")
         assert host.pending == {}
         host.synced = True
-
-    codec.synchronize_external_stream.side_effect = sync
+        return None
+    codec.compress_tensor_groups_into.side_effect = compress
     monkeypatch.setattr(controller_module, "import_module",
                         lambda name: SimpleNamespace(create_bftc_blob_codec=lambda _: codec)
                         if name == "bftc.integrations.lmcache.codec" else pytest.fail(name))
@@ -129,7 +133,7 @@ def test_store_waits_before_inserting_unpublished(setup_controller):
     assert result == [("a", 64), ("b", 64)]
     assert not failures
     assert len(host.pending) == 2
-    codec.synchronize_external_stream.assert_called_once_with(1)
+    codec.compress_tensor_groups_into.assert_called_once()
     controller.close()
     controller.close()
 
@@ -138,9 +142,9 @@ def test_store_waits_before_inserting_unpublished(setup_controller):
 def test_failure_releases_each_allocation_once(setup_controller, phase):
     controller, host, codec = setup_controller
     if phase == "copy":
-        codec.write_blob_parts.side_effect = RuntimeError("copy failed")
+        codec.failure_phase = "copy"
     elif phase == "sync":
-        codec.synchronize_external_stream.side_effect = RuntimeError("sync failed")
+        codec.failure_phase = "sync"
     else:
         host.fail_insert = True
     with pytest.raises(RuntimeError):
@@ -152,11 +156,10 @@ def test_failure_releases_each_allocation_once(setup_controller, phase):
 
 def test_expanded_objects_not_allocated(setup_controller):
     controller, host, codec = setup_controller
-    codec.compress_tensor_groups_to_parts_with_report.return_value = (
-        [SimpleNamespace(serialized_size=129)] * 2, None)
+    codec.blob_size = 129
     assert store_two(controller)[0] == [("a", None), ("b", None)]
     assert not host.allocated
-    codec.synchronize_external_stream.assert_not_called()
+    codec.compress_tensor_groups_into.assert_called_once()
 
 
 def test_existing_objects_release_candidate(setup_controller):
@@ -188,4 +191,4 @@ def test_allocation_failure_is_reported_without_publication(setup_controller):
     assert failures == ["a", "b"]
     assert not host.pending
     assert not host.allocated
-    codec.synchronize_external_stream.assert_not_called()
+    codec.compress_tensor_groups_into.assert_called_once()

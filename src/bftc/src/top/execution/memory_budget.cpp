@@ -2,11 +2,27 @@
 #include "common/common_internal.h"
 #include "common/cuda_utils.h"
 #include "common/workspace_pool.h"
+#include "top/planner/execution_plan.h"
 #include <algorithm>
 #include <sstream>
 #include <unordered_map>
 
 namespace bftc::top::execution {
+std::size_t MemoryBudget::reusable_capacity_limit(std::size_t required) const {
+  return planner::reusable_capacity_limit(required, reuse_surplus_);
+}
+void MemoryBudget::charge_reuse_surplus(std::size_t required, std::size_t actual) {
+  if (actual < required || actual > reusable_capacity_limit(required))
+    common::throw_runtime("temporary capacity exceeds planner-approved reuse limit");
+  reuse_surplus_ -= actual - required;
+}
+common::DeviceBufferOwner MemoryBudget::allocate_temporary(std::size_t bytes, cudaStream_t stream, bool reuse) {
+  auto out = reuse ? common::DeviceBufferOwner::make_reusable_stream_allocation(
+                        bytes, device_, stream, reusable_capacity_limit(bytes))
+                   : common::DeviceBufferOwner(bytes, stream, true);
+  charge_reuse_surplus(bytes, out.bytes);
+  return out;
+}
 MemoryBudget::~MemoryBudget() {
   for (auto& retirement : retirements_)
     if (retirement.event) cudaEventDestroy(retirement.event);

@@ -129,11 +129,13 @@ set(BFTC_CORE_SOURCES
   src/nvcomp_codec/low_level/pack.cpp
   src/nvcomp_codec/low_level/packed_payload_assembly.cu
   src/nvcomp_codec/low_level/session.cpp
+  src/nvcomp_codec/low_level/control_buffers.cpp
   src/top/tensor_view.cpp
   src/top/selection.cpp
   src/top/request_validation.cpp
   src/top/execution/memory_budget.cpp
   src/top/execution/input_prefetch.cpp
+  src/top/execution/pinned_windows.cpp
   src/top/execution/executor.cpp
   src/top/execution/output_staging.cpp
   src/top/execution/copy_only.cpp
@@ -149,6 +151,7 @@ set(BFTC_CORE_SOURCES
   src/top/package/package_container.cpp
   src/top/package/package_loader.cpp
   src/top/package/validation.cpp
+  src/top/package/segments.cpp
 )
 
 add_library(bftc_core STATIC ${BFTC_CORE_SOURCES})
@@ -229,6 +232,21 @@ endif()
 
 option(BFTC_BUILD_CORE_TESTS "Build focused internal execution-plan acceptance checks" OFF)
 if(BFTC_BUILD_CORE_TESTS)
+  add_executable(bftc_codec_control_buffers_test tests/test_codec_control_buffers.cpp)
+  target_include_directories(bftc_codec_control_buffers_test PRIVATE "${BFTC_PRIVATE_INCLUDE_DIR}")
+  target_link_libraries(bftc_codec_control_buffers_test PRIVATE bftc::core)
+  add_executable(bftc_codec_preflight_test tests/test_codec_preflight.cpp)
+  target_include_directories(bftc_codec_preflight_test PRIVATE "${BFTC_PRIVATE_INCLUDE_DIR}")
+  target_link_libraries(bftc_codec_preflight_test PRIVATE bftc::core)
+  foreach(codec_name ANS Bitcomp Cascaded Deflate Gdeflate LZ4 Snappy Zstd)
+    target_link_options(bftc_codec_preflight_test PRIVATE
+      "-Wl,--wrap=nvcompBatched${codec_name}DecompressGetTempSizeSync"
+      "-Wl,--wrap=nvcompBatched${codec_name}DecompressAsync")
+  endforeach()
+  add_executable(bftc_segmented_output_test tests/test_segmented_output.cpp)
+  target_include_directories(bftc_segmented_output_test PRIVATE "${BFTC_PRIVATE_INCLUDE_DIR}")
+  target_link_libraries(bftc_segmented_output_test PRIVATE bftc::core)
+  target_link_options(bftc_segmented_output_test PRIVATE "-Wl,--wrap=cudaMemcpyAsync")
   add_executable(bftc_option_domains_test tests/test_option_domains.cpp)
   target_include_directories(bftc_option_domains_test PRIVATE "${BFTC_PRIVATE_INCLUDE_DIR}")
   target_link_libraries(bftc_option_domains_test PRIVATE bftc::core)

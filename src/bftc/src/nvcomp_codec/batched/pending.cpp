@@ -24,5 +24,7 @@ PendingBatchedCompressionImpl::~PendingBatchedCompressionImpl() {
 }
 PendingBatchedDecompressionImpl::~PendingBatchedDecompressionImpl() {
   if (!finalized) drain_noexcept(device, stream);
+  common::ScopedDeviceNoThrow guard(device);
+  if (ready_event && guard.ready()) cudaEventDestroy(ready_event);
 }
 }

@@ -61,43 +61,6 @@ void CodecDeviceBufferOwner::reset() noexcept {
   device = -1;
 }
 
-PinnedSizeBuffer::PinnedSizeBuffer(std::size_t n) : count(n) {
-  if (count > 0) {
-    const std::size_t bytes = common::checked_mul(
-        count,
-        sizeof(std::size_t),
-        "pinned size buffer bytes");
-    check_cuda(
-        cudaMallocHost(reinterpret_cast<void**>(&ptr), bytes),
-        "cudaMallocHost failed for pinned size buffer");
-  }
-}
-
-PinnedSizeBuffer::~PinnedSizeBuffer() {
-  if (ptr != nullptr) {
-    cudaFreeHost(ptr);
-  }
-}
-
-PinnedSizeBuffer::PinnedSizeBuffer(PinnedSizeBuffer&& other) noexcept
-    : ptr(other.ptr), count(other.count) {
-  other.ptr = nullptr;
-  other.count = 0;
-}
-
-PinnedSizeBuffer& PinnedSizeBuffer::operator=(PinnedSizeBuffer&& other) noexcept {
-  if (this != &other) {
-    if (ptr != nullptr) {
-      cudaFreeHost(ptr);
-    }
-    ptr = other.ptr;
-    count = other.count;
-    other.ptr = nullptr;
-    other.count = 0;
-  }
-  return *this;
-}
-
 PinnedByteBuffer::PinnedByteBuffer(std::size_t nbytes) : bytes(nbytes) {
   if (bytes > 0) {
     check_cuda(

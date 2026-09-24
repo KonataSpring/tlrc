@@ -432,6 +432,67 @@ BatchAdmission admit_batch(const ExecutionPlan& plan, PendingBatches& pending,
 std::size_t assembly_allocation_reservation(std::size_t final_bytes, std::size_t scratch_bytes) {
   return common::checked_add(final_bytes, scratch_bytes, "assembly allocation reservation");
 }
+std::size_t reusable_capacity_limit(std::size_t required, std::size_t surplus) {
+  // floor(1.5 * required), using integer arithmetic without overflowing.
+  const auto extra = std::min({required / 2, surplus,
+                               std::numeric_limits<std::size_t>::max() - required});
+  return required + extra;
+}
+
+std::size_t reuse_surplus_budget(std::size_t budget, std::size_t live, std::size_t reserved) {
+  const auto remaining = budget > live ? budget - live : 0;
+  return remaining > reserved ? remaining - reserved : 0;
+}
+
+namespace {
+struct PrefetchBudget {
+  RuntimeMemorySnapshot future;
+  std::size_t current_capacity = 0;
+  std::size_t next_capacity = 0;
+  std::size_t persistent_growth = 0;
+};
+PrefetchBudget prefetch_budget(const ExecutionPlan& plan, const RuntimeMemorySnapshot& state,
+                              const BatchPlan& current, std::size_t resident_capacity) {
+  PrefetchBudget out;
+  out.future = state;
+  const auto before = retained_workspace_total_bytes(out.future.sessions.at(current.run));
+  out.future.sessions[current.run] = merge_retained_workspace(out.future.sessions[current.run], current.range.breakdown);
+  const auto growth = retained_workspace_total_bytes(out.future.sessions[current.run]) - before;
+  const auto retained = plan.runs[current.run].planner.operation == BatchMemoryOperation::COMPRESS
+                            ? current.range.breakdown.retained_output_bytes : 0;
+  out.current_capacity = std::max({current.staging_bytes, resident_capacity, state.reusable_staging_bytes});
+  out.next_capacity = plan.reuse_split_input ? out.current_capacity
+      : (resident_capacity ? state.reusable_staging_bytes : state.spare_staging_bytes);
+  const auto current_new = current.staging_bytes <= std::max(resident_capacity, state.reusable_staging_bytes)
+                               ? 0 : current.staging_bytes;
+  out.persistent_growth = add(add(current_new, growth), retained);
+  out.future.live_owned_bytes = add(state.live_owned_bytes, out.persistent_growth);
+  out.future.free_bytes = state.free_bytes > out.persistent_growth ? state.free_bytes - out.persistent_growth : 0;
+  return out;
+}
+std::size_t prefetch_upload_reservation(const PrefetchBudget& budget, const BatchPlan& next) {
+  return next.staging_bytes <= budget.next_capacity ? 0 : next.staging_bytes;
+}
+std::size_t prefetch_compute_reservation(const PrefetchBudget& budget, const BatchPlan& next) {
+  return add(batch_allocation_reservation(next, budget.future.sessions.at(next.run)) - next.staging_bytes,
+             prefetch_upload_reservation(budget, next));
+}
+}  // namespace
+
+std::size_t round_reuse_surplus(const ExecutionPlan& plan, const RuntimeMemorySnapshot& state,
+                              const BatchAdmission& admission, std::size_t resident_capacity,
+                              const BatchPlan* prefetched) {
+  if (admission.batches.empty()) return 0;
+  auto surplus = reuse_surplus_budget(plan.budget, state.live_owned_bytes, admission.additional_bytes);
+  if (!prefetched) return surplus;
+  const auto budget = prefetch_budget(plan, state, admission.batches.front(), resident_capacity);
+  const auto extra = prefetch_upload_reservation(budget, *prefetched);
+  surplus = surplus > extra ? surplus - extra : 0;
+  // Even temporary surplus is conservatively retained across the forecast:
+  // do not consume the next admitted batch's transform/workspace budget.
+  return std::min(surplus, reuse_surplus_budget(plan.budget, budget.future.live_owned_bytes,
+                                               prefetch_compute_reservation(budget, *prefetched)));
+}
 }  // namespace bftc::top::planner
 
 namespace bftc::top::planner {
@@ -440,37 +501,20 @@ bool prepare_prefetch(const ExecutionPlan& plan, PendingBatches& pending,
                       std::size_t current_reservation, std::size_t resident_capacity) {
   if (!plan.prefetch || pending.empty()) return false;
   auto original = coalesce_front(plan, pending);
-  auto future = state;
-  const auto before = retained_workspace_total_bytes(future.sessions[current.run]);
-  future.sessions[current.run] = merge_retained_workspace(
-      future.sessions[current.run], current.range.breakdown);
-  const auto after = retained_workspace_total_bytes(future.sessions[current.run]);
-  const auto retained = plan.runs[current.run].planner.operation == BatchMemoryOperation::COMPRESS
-                          ? current.range.breakdown.retained_output_bytes : 0;
-  const auto persistent = add(after - before, retained);
+  const auto budget = prefetch_budget(plan, state, current, resident_capacity);
+  const auto& future = budget.future;
   // Persistent slots are not freed after split. Reuse is a capacity credit,
   // not an increase in cudaMemGetInfo's free bytes.
-  const auto current_capacity = std::max({current.staging_bytes, resident_capacity,
-                                          state.reusable_staging_bytes});
-  const auto current_new = current.staging_bytes <= std::max(resident_capacity, state.reusable_staging_bytes)
-                               ? 0 : current.staging_bytes;
-  future.live_owned_bytes = add(add(state.live_owned_bytes, current_new), persistent);
-  const auto used = add(current_new, persistent);
-  future.free_bytes = state.free_bytes > used ? state.free_bytes - used : 0;
   const auto fits = [&](const BatchPlan& batch) {
     if (!batch.staging_bytes) return false;
-    if (plan.reuse_split_input && batch.staging_bytes > current_capacity) return false;
-    const auto next_capacity = plan.reuse_split_input ? current_capacity
-        : (resident_capacity ? state.reusable_staging_bytes : state.spare_staging_bytes);
-    const auto extra = batch.staging_bytes <= next_capacity ? 0 : batch.staging_bytes;
+    if (plan.reuse_split_input && batch.staging_bytes > budget.current_capacity) return false;
+    const auto extra = prefetch_upload_reservation(budget, batch);
     const auto soft = plan.budget > state.live_owned_bytes ? plan.budget - state.live_owned_bytes : 0;
     const auto available = std::min(soft, state.free_bytes);
     if (current_reservation > available || extra > available - current_reservation) return false;
-    auto next = batch_allocation_reservation(batch, future.sessions.at(batch.run));
     // Its upload allocation is charged separately; executing a resident next
     // batch must still leave enough room for transforms/codec/retained outputs.
-    next -= batch.staging_bytes;
-    next = add(next, extra);
+    const auto next = prefetch_compute_reservation(budget, batch);
     return next <= std::min(future.free_bytes, plan.budget > future.live_owned_bytes
                                                ? plan.budget - future.live_owned_bytes : 0);
   };

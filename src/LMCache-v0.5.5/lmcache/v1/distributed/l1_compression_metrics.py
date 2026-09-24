@@ -141,6 +141,7 @@ class BftcMetrics:
     def record_store_report(self, stats: dict[str, int | float] | None) -> None:
         if not stats:
             return
+        self.record_adapter_report("store", stats)
         self._update(
             {
                 "store_report_count": 1,
@@ -182,6 +183,7 @@ class BftcMetrics:
     def record_retrieve_report(self, stats: dict[str, int | float] | None) -> None:
         if not stats:
             return
+        self.record_adapter_report("retrieve", stats)
         self._update(
             {
                 "retrieve_report_count": 1,
@@ -213,6 +215,30 @@ class BftcMetrics:
                 ),
             },
         )
+
+    def record_adapter_report(self, phase: str, stats: dict[str, int | float] | None) -> None:
+        """Extended core/adapter intervals and transfer counts, when enabled."""
+        if not stats:
+            return
+        fields = (
+            "adapter_prepare_ms", "adapter_core_ms", "adapter_metadata_ms",
+            "adapter_device_allocate_ms", "adapter_h2d_enqueue_ms", "adapter_h2d_gpu_ms",
+            "adapter_h2d_bytes", "adapter_h2d_calls", "adapter_d2h_enqueue_ms",
+            "adapter_d2h_bytes", "adapter_d2h_calls", "adapter_d2h_wait_ms", "adapter_prefix_bytes",
+            "adapter_geometry_cache_hits",
+        )
+        updates = {f"{phase}_{field}_sum": stats[field] for field in fields if field in stats}
+        for field in ("assembly_device_copy_bytes", "input_h2d_bytes", "input_h2d_calls",
+                      "output_d2h_bytes", "output_d2h_calls",
+                      "adopted_payload_bytes", "runtime_planning_ms", "resource_query_ms",
+                      "restore_progress_completions"):
+            if field in stats:
+                updates[f"{phase}_core_{field}_sum"] = stats[field]
+        maxima = {}
+        for field in ("adapter_device_payload_bytes", "output_staging_peak_bytes", "staging_peak_bytes"):
+            if field in stats:
+                maxima[f"{phase}_{field}_max"] = stats[field]
+        self._update(updates, maxima=maxima)
 
     def record_retrieve_raw_fallback(self, *, raw_bytes: int) -> None:
         self._update(

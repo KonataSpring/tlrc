@@ -7,6 +7,59 @@ standard-library scheduler is [../common/run_matrix.py](../common/run_matrix.py)
 
 ## Run and Inspect
 
+### Engine-free adapter baseline
+
+`benchmark_adapter.py` exercises installed LMCache and BFTC without loading model
+weights or starting vLLM/SGLang. Synthetic engine-owned page tensors use real
+LMCache layout discovery, CUDA gather/scatter, pinned L1 allocation, publication,
+prefetch/read locks and the BFTC codec. Registration handles are local ownership
+envelopes; this workload does not validate cross-process IPC or an engine scheduler.
+
+```bash
+python benchmarks/LMCache_e2e/benchmark_adapter.py \
+  --output BM_results/adapter_baseline.csv --source-revision <built-revision> \
+  --warmup 1 --repeats 3
+```
+
+The two profiles are an attention-only `[2, 8, 256, 1024]` BF16 group (8 MiB/key)
+and mixed BF16/FP16 groups (1.25 MiB/key). Store batches contain 1/4/16 keys;
+restore batches contain at most four objects. Shapes, strides, seed, dtype and
+environment identity are recorded. Data is seeded skewed integers or uniform
+bit patterns, not a model-derived KV distribution. `--mode` selects EXP/SM/BOTH/DIRECT.
+This is a stage-isolated controller microbenchmark, not the MP task batch policy:
+it invokes controller operations directly and times gather/scatter separately.
+The MP transfer path uses shared bounded BFTC staging, grouped gather, and codec
+restore batches independent of the four-object scatter width. Its transfer
+contracts are covered by LMCache's `test_bftc_transfer_batching.py`.
+
+CSV contains warmup and measured rows separately. Successful rows require full
+paged byte equality after scatter. Non-admitted rows have no restore timing;
+allocation-failure counts distinguish capacity rejection. No model compression
+ratio or serving throughput claim follows from this synthetic workload.
+
+Phase boundaries explicitly wait for gather/scatter only in the harness. Store
+and restore wall times include their host lifecycle calls; prefetch polling,
+input construction, verification and teardown are outside those intervals.
+Report-enabled adapter counters separate metadata preparation, native API wall
+time, payload allocation, H2D enqueue/GPU intervals, D2H enqueue/completion waits,
+and copied bytes/calls. GPU intervals can include host submission gaps. Native API
+wall time includes the core's input staging and completion; phase durations are not additive.
+Segmented restore reports H2D under `retrieve_core_input_h2d_*`, with zero adapter
+H2D/device-payload allocation counters. Field transfers may omit per-key section
+alignment holes, so restore transfer bytes need not equal stored payload bytes.
+Direct store reports D2H under `store_core_output_d2h_*`; its adapter D2H and final
+device-payload allocation counters are zero. The native final-assembly device-copy
+counter does not include codec-internal packing. `batch_bytes` defaults to 128 MiB;
+the fixed input workload, seed, repetitions and timing boundaries do not change
+when this admission policy divides a call into whole-key prefixes.
+Device payload sizes are logical buffer capacities, while Torch peak allocation
+does not include all native codec allocations. Profiling is enabled for this baseline.
+
+The FS L2 path is validated separately by LMCache's
+`tests/v1/distributed/test_bftc_fs_roundtrip.py`; it is not included in L1 baseline timings.
+
+### Serving matrix
+
 ```bash
 cd <workspace>
 export PYTHON_BIN=${PYTHON_BIN:-/opt/venvs/vllm/bin/python}
@@ -255,3 +308,10 @@ evidence is implied.
 
 Small workload shell scripts forward to the shared scheduler. Use its CLI
 arguments and matrix configuration to select stages, engines and retention policy.
+
+Performance records should identify the installed source revision, resolved
+runtime, synthetic KV layout, key counts, warmups, measured repetitions and
+report setting. Keep uninstrumented latency samples separate from allocation
+or transfer probes. GPU event intervals may overlap; do not add them to host
+latency. The engine-free adapter workload validates the real LMCache allocator,
+codec and paged transfer boundary, not inference, IPC or service-level throughput.

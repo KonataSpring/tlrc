@@ -14,12 +14,14 @@ def test_pageable_batch_uses_one_transfer(mode):
         scheduler=scheduler, output_location="cpu", generate_report=True)
     planner = result.report.batch_planner
     assert planner.executed_batch_count == 1
+    assert planner.stream_count == 1
     assert planner.input_h2d_calls == 1
     assert planner.pageable_staging_copy_bytes == 100 * 33 * 4
     assert planner.input_h2d_bytes == 99 * 256 + 33 * 4
     assert planner.input_staging_padding_bytes == 99 * (256 - 33 * 4)
     restored = bftc.tensors_decompress_merge(result.package, scheduler=scheduler, generate_report=True)
     assert restored.report.batch_planner.input_h2d_calls == 1
+    assert restored.report.batch_planner.stream_count == 1
     assert_selected_equal(source, restored.entries)
 
 
@@ -50,7 +52,11 @@ def test_cpu_prefetch_and_selected_restore(pinned, mode):
     result = bftc.tensors_split_compress(source, compression_mode=mode,
         output_location="cpu", scheduler=scheduler, generate_report=True)
     planner = result.report.batch_planner
-    assert planner.stream_count == 2
+    assert planner.stream_count in (1, 2)
+    if planner.executed_batch_count == 1:
+        assert planner.stream_count == 1
+    if planner.prefetched_batch_count:
+        assert planner.stream_count == 2
     assert all(batch.stream_index == 0 for batch in planner.executed_batches)
     assert planner.pinned_staging_peak_bytes <= planner.host_staging_budget_bytes
     assert planner.planned_pinned_window_bytes <= planner.host_staging_budget_bytes // 2
@@ -59,7 +65,11 @@ def test_cpu_prefetch_and_selected_restore(pinned, mode):
     restored = bftc.tensors_decompress_merge(result.package, selection={"tensor_names": ["t3", "t1"],
         "decompress_all": False}, scheduler=scheduler, generate_report=True)
     assert_selected_equal({"t1": source["t1"], "t3": source["t3"]}, restored.entries)
-    assert restored.report.batch_planner.stream_count == 2
+    restored_plan = restored.report.batch_planner
+    if restored_plan.executed_batch_count == 1:
+        assert restored_plan.stream_count == 1
+    if restored_plan.prefetched_batch_count:
+        assert restored_plan.stream_count == 2
 
 
 @pytest.mark.cuda

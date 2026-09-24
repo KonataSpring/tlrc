@@ -5,6 +5,21 @@
 namespace bftc::python {
 
 void bind_package(py::module_& m) {
+  py::class_<PyPayloadDestinations>(m, "PayloadDestinations")
+      .def(py::init<>())
+      .def_readwrite("exp_segments", &PyPayloadDestinations::exp_segments)
+      .def_readwrite("sm_segments", &PyPayloadDestinations::sm_segments)
+      .def_readwrite("discarded_tensor_indices", &PyPayloadDestinations::discarded_tensor_indices);
+  py::class_<PyPayloadSegment>(m, "PayloadSegment")
+      .def(py::init([](torch::Tensor buffer, std::size_t offset, std::size_t registration_offset,
+                       std::size_t registration_bytes) {
+        return PyPayloadSegment{std::move(buffer), offset, registration_offset, registration_bytes};
+      }), py::arg("buffer"), py::arg("offset"), py::arg("host_registration_offset") = 0,
+          py::arg("host_registration_bytes") = 0)
+      .def_readwrite("buffer", &PyPayloadSegment::buffer)
+      .def_readwrite("offset", &PyPayloadSegment::offset)
+      .def_readwrite("host_registration_offset", &PyPayloadSegment::host_registration_offset)
+      .def_readwrite("host_registration_bytes", &PyPayloadSegment::host_registration_bytes);
   py::class_<TensorLayout>(m, "TensorLayout")
       .def(py::init<>())
       .def_readwrite("rank", &TensorLayout::rank)
@@ -17,6 +32,7 @@ void bind_package(py::module_& m) {
 
   py::class_<TensorPartDescriptor>(m, "TensorPartDescriptor")
       .def(py::init<>())
+      .def(py::init<const TensorPartDescriptor&>())
       .def_readwrite("tensor_index", &TensorPartDescriptor::tensor_index)
       .def_readwrite("name", &TensorPartDescriptor::name)
       .def_readwrite("layer_name", &TensorPartDescriptor::layer_name)

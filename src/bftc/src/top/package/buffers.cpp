@@ -7,7 +7,8 @@
 #include <cstring>
 namespace bftc::top::package {
 void copy_payload_to_host(const std::vector<PayloadCopy>& copies, OwnedBuffer& output,
-                           cudaStream_t stream) {
+                           cudaStream_t stream, std::size_t registration_offset,
+                           std::size_t registration_bytes, PayloadTransferStats* stats) {
   auto ordered = copies;
   std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.offset < b.offset; });
   std::vector<PayloadCopy> runs;
@@ -32,9 +33,19 @@ void copy_payload_to_host(const std::vector<PayloadCopy>& copies, OwnedBuffer& o
     end = run.offset + run.bytes;
   }
   if (end < output.bytes) std::memset(destination + end, 0, output.bytes - end);
-  for (const auto& run : runs)
-    common::copy_buffer_to_host_async(destination + run.offset, run.source, run.bytes,
-                                      stream, "package payload direct D2H");
+  for (const auto& run : runs) {
+    for (std::size_t offset = 0; offset < run.bytes;) {
+      auto bytes = run.bytes - offset;
+      if (registration_bytes) {
+        const auto position = common::checked_add(registration_offset, run.offset + offset, "D2H registration offset");
+        bytes = std::min(bytes, registration_bytes - position % registration_bytes);
+      }
+      common::copy_buffer_to_host_async(destination + run.offset + offset, run.source + offset, bytes,
+                                       stream, "package payload direct D2H");
+      if (stats) { stats->bytes += bytes; ++stats->calls; }
+      offset += bytes;
+    }
+  }
 }
 namespace {
 void validate_external_package_buffer(

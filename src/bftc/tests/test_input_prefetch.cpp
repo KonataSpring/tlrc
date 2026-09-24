@@ -1,4 +1,6 @@
 #include "top/execution/input_prefetch.h"
+#include "top/execution/pinned_windows.h"
+#include "top/execution/batch_arena.h"
 #include "common/memory.h"
 #include "top/planner/input_staging_layout.h"
 #include "bftc/split_merge.h"
@@ -166,14 +168,209 @@ void check_decode_slot() {
   check(actual == expected, "decoded fields survive overwrite of their compressed input");
   prefetch.complete();
 }
+void check_partial_pinned_failure() {
+  // Synchronous staging uses the caller stream, so readiness can be checked
+  // without adding a production stream accessor or failure-injection option.
+  common::StreamHandle compute(nullptr, false);
+  ex::MemoryBudget memory(0);
+  ex::InputPrefetch prefetch(false, compute.stream, 1024 * 1024);
+  void* source = nullptr;
+  common::check_cuda(cudaMallocHost(&source, 2 * 1024 * 1024), "pinned failure source");
+  try {
+    std::fill_n(static_cast<std::uint8_t*>(source), 2 * 1024 * 1024, 0x71);
+    std::size_t callbacks = 0;
+    bool failed = false;
+    try {
+      prefetch.stage({{0, source, 2 * 1024 * 1024, true}}, memory, false, [&] {
+        if (++callbacks == 2) throw std::runtime_error("controlled partial upload failure");
+      });
+    } catch (const std::runtime_error&) { failed = true; }
+    check(failed && prefetch.h2d_calls == 1, "failure follows exactly one submitted DMA");
+    common::check_cuda(cudaStreamQuery(compute.stream), "failure drains partial input before return");
+    auto retry = prefetch.stage({{0, source, 2 * 1024 * 1024, true}}, memory, false);
+    retry->consume(compute.stream);
+    std::vector<std::uint8_t> actual(2 * 1024 * 1024);
+    common::check_cuda(cudaMemcpyAsync(actual.data(), retry->bases.at(0), actual.size(),
+                                     cudaMemcpyDeviceToHost, compute.stream), "read retry");
+    common::check_cuda(cudaStreamSynchronize(compute.stream), "retry ready");
+    check(std::all_of(actual.begin(), actual.end(), [](auto byte) { return byte == 0x71; }),
+          "retry retains complete pinned input");
+    retry->mark_consumed(compute.stream);
+    prefetch.retire_slots(memory, compute.stream);
+    common::check_cuda(cudaStreamSynchronize(compute.stream), "failure slots retired");
+    memory.collect();
+    check(memory.bytes() == 0, "failure and retry retire allocations once");
+    prefetch.complete();
+  } catch (...) {
+    prefetch.drain();
+    cudaFreeHost(source);
+    throw;
+  }
+  common::check_cuda(cudaFreeHost(source), "release pinned failure source");
+}
+void check_pinned_coalescing() {
+  common::StreamHandle compute(nullptr, false);
+  ex::MemoryBudget memory(0);
+  ex::InputPrefetch prefetch(true, compute.stream, 1024 * 1024);
+  void* source = nullptr;
+  common::check_cuda(cudaMallocHost(&source, 512), "coalesced pinned source");
+  try {
+    auto* bytes = static_cast<std::uint8_t*>(source);
+    for (std::size_t i = 0; i < 512; ++i) bytes[i] = static_cast<std::uint8_t>(i);
+    auto staged = prefetch.stage({{0, source, 131, true, 0, 0, source, 8},
+                                 {1, bytes + 136, 131, true, 136, 0, source, 8}}, memory, false);
+    check(prefetch.h2d_calls == 1 && prefetch.h2d_bytes == 267,
+          "adjacent registered fields share one DMA including their bounded gap");
+    staged->consume(compute.stream);
+    std::vector<std::uint8_t> actual(131);
+    common::check_cuda(cudaMemcpyAsync(actual.data(), staged->bases.at(1), 131, cudaMemcpyDeviceToHost,
+                                     compute.stream), "coalesced second field");
+    common::check_cuda(cudaStreamSynchronize(compute.stream), "coalesced field ready");
+    check(std::equal(actual.begin(), actual.end(), bytes + 136), "coalesced field displacement");
+    staged->mark_consumed(compute.stream);
+    prefetch.retire_slots(memory, compute.stream);
+    common::check_cuda(cudaStreamSynchronize(compute.stream), "coalesced pinned retirement");
+    prefetch.complete();
+  } catch (...) {
+    prefetch.drain();
+    cudaFreeHost(source);
+    throw;
+  }
+  common::check_cuda(cudaFreeHost(source), "release coalesced source");
+}
+void check_pooled_slot_capacity() {
+  shutdown_workspace_pool();
+  common::StreamHandle compute(nullptr, false);
+  {
+    common::DeviceBufferOwner seed(4096, 0, compute.stream, true);
+  }
+  common::check_cuda(cudaStreamSynchronize(compute.stream), "seed cached capacity");
+  std::vector<std::uint8_t> source(137, 0x37);
+  const void* previous = nullptr;
+  const auto before = common::get_workspace_reuse_pool_stats(0);
+  for (int iteration = 0; iteration < 2; ++iteration) {
+    ex::MemoryBudget memory(0);
+    ex::InputPrefetch prefetch(false, compute.stream, 1024, 1, true);
+    auto staged = prefetch.stage({{0, source.data(), source.size(), true}}, memory, false);
+    const auto admitted_bytes = top::planner::input_staging_bytes(source.size());
+    check(staged->physical_capacity() == admitted_bytes, "oversized cached block cannot exceed slot admission");
+    check(memory.bytes(ex::MemoryRole::STAGING) == admitted_bytes, "physical slot capacity is charged exactly once");
+    check(prefetch.pinned_allocations == (iteration == 0 ? 2u : 0u),
+          "completed pinned windows are reused across calls");
+    if (previous) check(staged->bases.at(0) == previous, "subsequent operation reuses cached slot");
+    previous = staged->bases.at(0);
+    staged->consume(compute.stream);
+    staged->mark_consumed(compute.stream);
+    prefetch.retire_slots(memory, compute.stream);
+    common::check_cuda(cudaStreamSynchronize(compute.stream), "pooled input completion");
+    memory.collect();
+    check(memory.bytes() == 0, "completed cache return retires operation charge");
+    BatchPlannerReport report;
+    prefetch.report(report);
+    check(report.stream_count == 1, "single batch creates no transfer stream");
+    prefetch.complete();
+  }
+  const auto after = common::get_workspace_reuse_pool_stats(0);
+  check(after.reuse_hit_count == before.reuse_hit_count + 1, "equal-size slot is reused, oversized seed is not");
+  check(after.live_bytes == 0, "no live workspace lease remains");
+  check(ex::cached_pinned_input_window_bytes() == 2048, "two bounded pinned windows cached");
+  const auto larger = ex::configure_pinned_input_windows((std::size_t{256} << 20) + 1);
+  auto oversized_window = ex::take_pinned_input_window((std::size_t{256} << 20) + 1, larger);
+  check(!oversized_window.ptr && ex::cached_pinned_input_window_bytes() == 0,
+        "new window geometry retires all idle incompatible windows without allocating");
+  bool invalid_bound = false;
+  try { common::acquire_workspace_reuse_buffer(0, 128, compute.stream, true, 64); }
+  catch (const std::invalid_argument&) { invalid_bound = true; }
+  check(invalid_bound, "invalid capacity interval is rejected before allocation");
+  {
+    const auto layout = ex::build_batch_arena_layout({32}, 8, "small arena");
+    auto arena = ex::allocate_batch_arena(layout, 0, compute.stream, true);
+    check(arena.bytes == 32, "transform arena cannot borrow the oversized cached slot");
+  }
+  shutdown_workspace_pool();
+  check(common::get_workspace_reuse_pool_stats(0).cached_bytes == 0, "cached slots can be reclaimed");
+  check(ex::cached_pinned_input_window_bytes() == 0, "public shutdown frees pinned input windows");
+}
+void check_window_cache_generation() {
+  shutdown_workspace_pool();
+  auto generation = ex::configure_pinned_input_windows(1024);
+  auto first = common::allocate_host_buffer(1024, true);
+  const auto ptr = first.ptr;
+  ex::cache_pinned_input_window(first, generation);
+  auto leased = ex::take_pinned_input_window(1024, generation);
+  check(leased.ptr == ptr, "matching generation returns the idle window");
+  const auto next = ex::configure_pinned_input_windows(2048);
+  ex::cache_pinned_input_window(leased, generation);
+  check(leased.ptr == ptr && ex::cached_pinned_input_window_bytes() == 0,
+        "late return cannot repopulate incompatible geometry");
+  free_owned_buffer(leased);
+  auto second = common::allocate_host_buffer(2048, true);
+  shutdown_workspace_pool();
+  ex::cache_pinned_input_window(second, next);
+  check(second.ptr && ex::cached_pinned_input_window_bytes() == 0,
+        "shutdown invalidates checked-out window returns");
+  free_owned_buffer(second);
+  for (auto mib : {64u, 128u, 256u, 512u}) {
+    const std::size_t bytes = std::size_t{mib} << 20;
+    generation = ex::configure_pinned_input_windows(bytes);
+    auto a = common::allocate_host_buffer(bytes, true);
+    auto b = common::allocate_host_buffer(bytes, true);
+    ex::cache_pinned_input_window(a, generation);
+    ex::cache_pinned_input_window(b, generation);
+    check(!a.ptr && !b.ptr && ex::cached_pinned_input_window_bytes() == 2 * bytes,
+          "all supported window sizes retain their full pair");
+  }
+  shutdown_workspace_pool();
+}
+void check_approved_capacity() {
+  shutdown_workspace_pool();
+  common::StreamHandle stream(nullptr, false);
+  void* small_ptr = nullptr;
+  {
+    common::DeviceBufferOwner small(128, 0, stream.stream, true);
+    small_ptr = small.ptr;
+  }
+  common::check_cuda(cudaStreamSynchronize(stream.stream), "seed surplus candidate");
+  ex::MemoryBudget memory(0);
+  memory.set_reuse_surplus(10);
+  auto borrowed = memory.allocate_temporary(120, stream.stream, true);
+  check(borrowed.ptr == small_ptr && borrowed.bytes == 128 && memory.reuse_surplus() == 2,
+        "actual surplus is charged once against the round allowance");
+  memory.observe(borrowed.ptr, borrowed.bytes, ex::MemoryRole::ARENA);
+  check(memory.bytes() == 128, "ledger records physical capacity not logical request");
+  {
+    common::DeviceBufferOwner another(128, 0, stream.stream, true);
+  }
+  auto exact = memory.allocate_temporary(120, stream.stream, true);
+  check(exact.bytes == 120 && memory.reuse_surplus() == 2,
+        "remaining allowance cannot be reused by a second oversized candidate");
+  {
+    common::DeviceBufferOwner too_large(181, 0, stream.stream, true);
+  }
+  memory.set_reuse_surplus(1000);
+  auto limited = memory.allocate_temporary(121, stream.stream, true);
+  check(limited.bytes <= 181, "per-allocation surplus obeys integer 50 percent cap");
+  auto beyond_cap = memory.allocate_temporary(120, stream.stream, true);
+  check(beyond_cap.bytes == 120, "181-byte candidate is rejected for a 120-byte request");
+  auto no_reuse = memory.allocate_temporary(32, stream.stream, false);
+  check(no_reuse.bytes == 32, "reuse disabled never inflates allocations");
+  common::check_cuda(cudaStreamSynchronize(stream.stream), "capacity test completion");
+}
 int main() {
   try {
     check_window_layout();
+    check_pooled_slot_capacity();
+    check_window_cache_generation();
+    check_approved_capacity();
     check_split_slot();
     check_decode_slot();
+    check_partial_pinned_failure();
+    check_pinned_coalescing();
     common::StreamHandle compute(nullptr, false);
     ex::MemoryBudget memory(0);
-    ex::InputPrefetch prefetch(true, compute.stream, 8 * 1024 * 1024);
+    // A second cold pooled slot must allocate in stream order while compute
+    // is held below, not introduce a device-wide cudaMalloc barrier.
+    ex::InputPrefetch prefetch(true, compute.stream, 8 * 1024 * 1024, 2, true);
     std::vector<std::uint8_t> a(9 * 1024 * 1024, 0x37), b(9 * 1024 * 1024, 0xa5);
     auto first = prefetch.stage({{0, a.data(), a.size(), true}}, memory, false);
     check(injected_pin_failures == 1 && prefetch.pinned_retries == 1,

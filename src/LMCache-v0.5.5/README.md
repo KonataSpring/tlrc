@@ -117,8 +117,9 @@ These modules translate public BFTC operations into the per-key blob contract.
 | Adapter module | Capability |
 |---|---|
 | `options.py` | Configuration validation, codec/scheduler options and external-stream handoff. |
-| `package.py` | Blob parts, per-key grouping, descriptor rebasing and combined restore layout. |
-| `io.py` | Byte views, canonical container checks, destination capacity, copies and completion. |
+| `package.py` | Actual-size per-key container layouts, descriptor rebasing and combined restore metadata. |
+| `io.py` | Byte views, canonical container checks, CPU prefixes and destination segment views. |
+| `batching.py` | Whole-key byte admission and bounded immutable geometry reuse. |
 | `reports.py` | Conversion and aggregation of core measurements for host counters. |
 | `codec.py` | `BftcBlobCodec` and `create_bftc_blob_codec`; translates tensor-backed host objects and coordinates store/restore. |
 
@@ -153,9 +154,10 @@ runtime's generated gRPC interfaces.
 | `lmcache/v1/distributed/config.py` | Parses and validates `bftc_mode`; restricts compressed objects to L2 adapters that report exact sizes during lookup. |
 | `lmcache/v1/distributed/storage_manager.py` | Owns the compression controller and exposes compressed store, restore, publication, rollback, status, and shutdown hooks; also reports capacity-driven L1 store admission rejections. |
 | `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py` | Selects compressed GPU-staging store/retrieve while preserving the original raw transfer branch. |
-| `lmcache/v1/platform/cuda/cache_context.py` | Provides a dedicated, stream-owned GPU staging buffer for batched compressed stores. |
+| `lmcache/v1/platform/cuda/cache_context.py` | Owns bounded, stream-ordered GPU staging shared by BFTC store and restore, separate from the regular raw transfer buffer. |
 | `lmcache/v1/distributed/l1_manager.py` | Provides untracked allocation, exact per-key write reservation, unpublished writes, atomic prefix publication, wrapper replacement, and failure rollback. |
 | `lmcache/v1/memory_management.py` | Provides allocator-owner resolution so logical compressed wrappers return their concrete blocks to the original allocator. |
+| `lmcache/v1/memory_allocators/lazy_memory_allocator.py` | Exposes the host registration granularity for boundary-safe compressed-payload DMA. |
 | `lmcache/v1/distributed/memory_manager/l1_memory_manager.py` | Returns the concrete allocator-owned object rather than a logical compressed wrapper. |
 | `lmcache/v1/distributed/l2_adapters/base.py` | Provides an optional enriched lookup result carrying each key's exact stored byte length while retaining the original bitmap-only adapter contract. |
 | `lmcache/v1/distributed/l2_adapters/fs_l2_adapter.py` | Captures existence and exact stored length in one asynchronous lookup stat, then reads into the fixed exact-size destination. |
@@ -191,6 +193,86 @@ runner snapshots them at committed boundaries and computes deltas where a
 subtraction has a well-defined meaning.
 
 ## Supported Storage Boundary
+
+Store uses `compress_tensor_groups_into(groups, allocate, external_stream=...)`.
+After compression determines actual sizes, the adapter supplies each key's
+`BftcBlobLayout` to the host allocator callback. LMCache skips expanded objects,
+allocates exact logical sizes, and retains candidates until the call finishes.
+The core writes codec slabs directly into these CPU L1 destinations. The adapter
+writes only the CPU prefix. No final encoded GPU package is assembled and no
+controller-level CUDA wait is needed after the synchronous operation. Publication
+still occurs only after the entire transaction succeeds; failures release all
+unpublished candidates, including those completed in earlier byte batches.
+
+`batch_bytes` is a positive integer, default 128 MiB. Store batches use logical
+input bytes; restore buckets charge logical output plus stored payload bytes.
+Logical output comes from the supplied tensor views' element counts and dtypes;
+metadata storage extents include offsets and are not a batching byte count.
+Both greedily pack whole keys without splitting them to fill a tail. An oversized
+key progresses alone; the core's live-memory planner still owns physical GPU
+admission and retries. The adapter caches at most 32 immutable geometry signatures
+(dtype, shape, stride and generated names), never tensor pointers, offsets,
+sidecars or allocator owners. Descriptor copies use the public native copy
+constructor and preserve dynamic metadata.
+The 32-entry cache retains at most 4096 tensor descriptions per signature;
+larger requests are normalized without retaining their geometry.
+
+`GPUCacheContext` owns one shared BFTC staging allocation for store and restore.
+Whole-key capacity is the smaller of `store_batch_chunks` (default 16) and the
+adapter's validated `batch_bytes` divided by the complete staging slot size.
+A key larger than that byte target gets one slot; physical allocation failure
+remains an error. The regular four-slot buffer and disabled/raw transfer path
+keep their own contracts. The cache context exposes `bftc_staging_capacity` and
+`bftc_staging_bytes` for inspecting the configured allocation.
+
+In `multiprocess/modules/lmcache_driven_transfer.py`, store gathers contiguous
+logical key runs in groups of up to four, using slices of existing GPU block IDs.
+Skipped keys break a run rather than adding index concatenation or upload.
+Restore fills a bounded codec batch and scatters in groups of at most four;
+codec calls are not repeated for each scatter. Adapter byte/configuration
+grouping may still split a staging batch. Whole APC-owned prefix keys are skipped
+before decode; partial-key skips and sliding-window positions stay local to
+each scatter. Raw members of mixed batches use normal H2D into the same slots.
+Same-stream ordering protects slots until prior scatter readers finish.
+The LMCache-driven transport routes a client's store/retrieve submissions through
+the same affinity worker. Helpers using this shared context require serialized
+host submission as well as the stream ordering; they are not independent
+concurrent entry points into one staging allocation.
+
+`MemoryObj.host_transfer_spec()` returns the concrete owner's byte offset and
+host-registration granularity. Store copies consume those plain values; restore
+passes them to the core with borrowed `PayloadSegment` views. Lazy L1 allocations use separately
+registered regions; an individual DMA range stays within a registration boundary.
+This changes neither the container layout nor the allocator's ownership policy.
+
+Restore merges logical metadata offsets, not physical payload storage. Each per-key
+section remains a borrowed HOST segment. The core admits complete tensor groups
+and uploads their fields through its bounded input slots; it does not require an
+adapter-owned GPU buffer for the complete bucket. Stored fields stay whole within
+a segment; unused section alignment gaps need not be uploaded. Adjacent registered
+fields within the same validated segment share a DMA when source gaps and
+destination alignment permit; registration boundaries still split safe pieces.
+
+The core drains partially submitted transfers on failure. Source MemoryObjs,
+their read locks and destination buffers stay live until the synchronous call
+returns or throws. The adapter adds no successful-path completion wait. LMCache
+still owns allocator references, read-lock release and publication.
+
+When `generate_report` is enabled, `bftc_controller.metrics` includes `store_adapter_*`
+and `retrieve_adapter_*` counters for CPU preparation, native API calls, transfer
+bytes/calls, enqueue intervals and D2H completion waits. `*_sum` values accumulate;
+`*_max` values are high-watermarks. `*_core_*` counters distinguish transfers and
+assembly inside BFTC from copies performed by its adapter. Restore H2D traffic is
+reported as `retrieve_core_input_h2d_*`; adapter H2D and device-payload allocation
+counters are zero for this path. Direct store uses `store_core_output_d2h_*`;
+adapter D2H and device-payload allocation counters are zero. Actual transfer bytes
+may include coalesced initialized alignment gaps. Profiling events are
+not created when reporting is disabled. Intervals with overlap must not be added
+to infer end-to-end latency.
+Controller compression wall time includes the destination-allocation callback,
+prefix preparation and completed D2H. Allocation time is a nested interval;
+`blob_write_ms` has no separate controller copy stage. Compare end-to-end
+`store_host_ms`/`restore_host_ms` across implementations, not sums of these intervals.
 
 The current compressed-at-rest mode requires tensor-backed CPU L1 memory and
 the standard FS L2 adapter. GDS L1, per-adapter serde, and adapters without

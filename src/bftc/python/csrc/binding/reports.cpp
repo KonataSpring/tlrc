@@ -205,6 +205,8 @@ void bind_reports(py::module_& m) {
       .def_readwrite("prefetch_deferred_count", &BatchPlannerReport::prefetch_deferred_count)
       .def_readwrite("pinned_staging_peak_bytes", &BatchPlannerReport::pinned_staging_peak_bytes)
       .def_readwrite("staging_peak_bytes", &BatchPlannerReport::staging_peak_bytes)
+      .def_readwrite("output_d2h_bytes", &BatchPlannerReport::output_d2h_bytes)
+      .def_readwrite("output_d2h_calls", &BatchPlannerReport::output_d2h_calls)
       .def_readwrite("output_staging_peak_bytes", &BatchPlannerReport::output_staging_peak_bytes)
       .def_readwrite("restore_progress_completions", &BatchPlannerReport::restore_progress_completions)
       .def_readwrite("restore_decode_lease_release_count", &BatchPlannerReport::restore_decode_lease_release_count)

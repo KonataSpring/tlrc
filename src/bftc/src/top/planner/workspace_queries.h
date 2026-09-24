@@ -2,7 +2,7 @@
 
 #include "common/common_internal.h"
 #include "nvcomp_codec/common/batched_error.h"
-#include "nvcomp_codec/low_level/nvcomp_options.h"
+#include "nvcomp_codec/low_level/size_queries.h"
 #include "top/planner/batch_memory_planner.h"
 #include "top/planner/planner_cache.h"
 
@@ -10,158 +10,7 @@
 #include <cstddef>
 #include <string>
 
-#include <nvcomp/snappy.h>
-#include <nvcomp/zstd.h>
-
 namespace bftc::top::planner {
-
-inline nvcompStatus_t query_planner_compress_temp_status(
-    const CodecOptions& opts,
-    std::size_t num_chunks,
-    std::size_t max_chunk_bytes,
-    std::size_t max_total_uncompressed_bytes,
-    std::size_t* temp_bytes) {
-  namespace ll = nvcomp_codec::low_level;
-  switch (opts.algorithm) {
-    case CodecAlgorithm::ANS:
-      return nvcompBatchedANSCompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          ll::make_low_level_ans_compress_opts(opts),
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    case CodecAlgorithm::BITCOMP:
-      return nvcompBatchedBitcompCompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          ll::make_low_level_bitcomp_compress_opts(opts),
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    case CodecAlgorithm::CASCADED:
-    {
-      auto c = ll::make_low_level_cascaded_compress_opts(opts);
-      return nvcompBatchedCascadedCompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          c,
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    }
-    case CodecAlgorithm::GDEFLATE:
-      return nvcompBatchedGdeflateCompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          ll::make_low_level_gdeflate_compress_opts(opts),
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    case CodecAlgorithm::DEFLATE:
-      return nvcompBatchedDeflateCompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          ll::make_low_level_deflate_compress_opts(opts),
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    case CodecAlgorithm::LZ4:
-      return nvcompBatchedLZ4CompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          ll::make_low_level_lz4_compress_opts(opts),
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    case CodecAlgorithm::SNAPPY:
-      return nvcompBatchedSnappyCompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          nvcompBatchedSnappyCompressDefaultOpts,
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    case CodecAlgorithm::ZSTD:
-      return nvcompBatchedZstdCompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          nvcompBatchedZstdCompressDefaultOpts,
-          temp_bytes,
-          max_total_uncompressed_bytes);
-  }
-  return nvcompErrorInvalidValue;
-}
-
-inline nvcompStatus_t query_planner_decompress_temp_status(
-    const CodecOptions& opts,
-    std::size_t num_chunks,
-    std::size_t max_chunk_bytes,
-    std::size_t max_total_uncompressed_bytes,
-    std::size_t* temp_bytes) {
-  namespace ll = nvcomp_codec::low_level;
-  switch (opts.algorithm) {
-    case CodecAlgorithm::ANS:
-      return nvcompBatchedANSDecompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          ll::make_low_level_ans_decompress_opts(opts),
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    case CodecAlgorithm::BITCOMP:
-      return nvcompBatchedBitcompDecompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          ll::make_low_level_bitcomp_decompress_opts(opts),
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    case CodecAlgorithm::CASCADED:
-      return nvcompBatchedCascadedDecompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          ll::make_low_level_cascaded_decompress_opts(opts),
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    case CodecAlgorithm::GDEFLATE:
-      return nvcompBatchedGdeflateDecompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          ll::make_low_level_gdeflate_decompress_opts(opts),
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    case CodecAlgorithm::DEFLATE:
-    {
-      auto d = ll::make_low_level_deflate_decompress_opts(opts);
-      return nvcompBatchedDeflateDecompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          d,
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    }
-    case CodecAlgorithm::LZ4:
-    {
-      auto d = ll::make_low_level_lz4_decompress_opts(opts);
-      return nvcompBatchedLZ4DecompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          d,
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    }
-    case CodecAlgorithm::SNAPPY:
-    {
-      auto d = ll::make_low_level_snappy_decompress_opts(opts);
-      return nvcompBatchedSnappyDecompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          d,
-          temp_bytes,
-          max_total_uncompressed_bytes);
-    }
-    case CodecAlgorithm::ZSTD:
-      return nvcompBatchedZstdDecompressGetTempSizeAsync(
-          num_chunks,
-          max_chunk_bytes,
-          ll::make_low_level_zstd_decompress_opts(opts),
-          temp_bytes,
-          max_total_uncompressed_bytes);
-  }
-  return nvcompErrorInvalidValue;
-}
 
 inline std::size_t query_planner_compress_temp_bytes(
     const CodecOptions& opts,
@@ -170,7 +19,7 @@ inline std::size_t query_planner_compress_temp_bytes(
     std::size_t max_total_uncompressed_bytes) {
   if (num_chunks == 0 || max_total_uncompressed_bytes == 0) return 0;
   std::size_t temp_bytes = 0;
-  const nvcompStatus_t status = query_planner_compress_temp_status(
+  const nvcompStatus_t status = nvcomp_codec::low_level::query_compress_temp_status(
       opts,
       num_chunks,
       std::max<std::size_t>(1, max_chunk_bytes),
@@ -187,7 +36,7 @@ inline std::size_t query_planner_decompress_temp_bytes(
     std::size_t max_total_uncompressed_bytes) {
   if (num_chunks == 0 || max_total_uncompressed_bytes == 0) return 0;
   std::size_t temp_bytes = 0;
-  const nvcompStatus_t status = query_planner_decompress_temp_status(
+  const nvcompStatus_t status = nvcomp_codec::low_level::query_decompress_temp_status(
       opts,
       num_chunks,
       std::max<std::size_t>(1, max_chunk_bytes),

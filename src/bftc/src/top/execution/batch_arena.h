@@ -2,6 +2,7 @@
 
 #include "common/common_internal.h"
 #include "common/cuda_utils.h"
+#include "top/execution/memory_budget.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -50,9 +51,10 @@ inline common::DeviceBufferOwner allocate_batch_arena(
     const BatchArenaLayout& layout,
     int device,
     cudaStream_t stream,
-    bool workspace_reuse) {
+    bool workspace_reuse, MemoryBudget* memory = nullptr) {
+  if (memory) return memory->allocate_temporary(layout.bytes, stream, workspace_reuse);
   return workspace_reuse
-             ? common::DeviceBufferOwner(layout.bytes, device, stream, true)
+             ? common::DeviceBufferOwner::make_reusable_stream_allocation(layout.bytes, device, stream, layout.bytes)
              : common::DeviceBufferOwner(layout.bytes, stream, true);
 }
 

@@ -14,6 +14,12 @@ struct InputSpan {
   const void* ptr;
   std::size_t bytes;
   bool host;
+  std::size_t registration_offset = 0;
+  std::size_t registration_bytes = 0;
+  // Validated readable region shared by adjacent fields. nullptr disables
+  // coalescing. The displacement of every field must preserve its alignment.
+  const void* source_region = nullptr;
+  std::size_t alignment = 1;
 };
 
 // A lease is a view, not the physical slot owner. Splitting a lease preserves
@@ -24,7 +30,7 @@ struct StagedInputs {
     ~ReadyEvent() { if (event) cudaEventDestroy(event); }
   };
   struct Allocation {
-    explicit Allocation(std::size_t bytes, cudaStream_t stream);
+    Allocation(std::size_t bytes, cudaStream_t stream, bool workspace_reuse, std::size_t max_bytes);
     ~Allocation();
     common::DeviceBufferOwner buffer;
     cudaEvent_t consumed = nullptr;
@@ -40,6 +46,7 @@ struct StagedInputs {
   std::unordered_map<std::size_t, AllocationView> allocation_views;
   std::unordered_map<std::size_t, const std::uint8_t*> bases;
   cudaEvent_t ready = nullptr;
+  cudaStream_t ready_stream = nullptr;
   std::shared_ptr<ReadyEvent> ready_owner;
   std::optional<common::ScopedEventPair> timing;
   std::size_t bytes = 0;
@@ -54,8 +61,11 @@ struct StagedInputs {
 class InputPrefetch {
  public:
   InputPrefetch(bool enabled, cudaStream_t compute, std::size_t window_bytes,
-                std::size_t slot_limit = 2);
+                std::size_t slot_limit = 2, bool workspace_reuse = false);
   ~InputPrefetch();
+  // Activate only after admission has established a useful lookahead batch.
+  // Must precede that round's first input upload/compute submission.
+  void enable_transfer();
   std::unique_ptr<StagedInputs> stage(const std::vector<InputSpan>& inputs,
                                     MemoryBudget& memory, bool metrics,
                                     const std::function<void()>& progress = {});
@@ -86,7 +96,9 @@ class InputPrefetch {
   std::shared_ptr<StagedInputs::Allocation> acquire_slot(std::size_t bytes, MemoryBudget&);
   void submit_copy(void* dst, const void* src, std::size_t bytes);
   bool enabled_;
+  bool workspace_reuse_;
   bool complete_ = false;
+  cudaStream_t compute_;
   cudaStream_t transfer_;
   cudaEvent_t initial_dependency_ = nullptr;
   struct Bounce {
@@ -97,6 +109,7 @@ class InputPrefetch {
   // Pinned CPU staging is bounded independently of model/tensor size. Already
   // pinned sources bypass it. Ordinary CPU sources incur one CPU memcpy.
   std::size_t window_bytes_ = 0;
+  std::uint64_t window_cache_generation_ = 0;
   std::array<Bounce, 2> bounce_{};
   std::size_t cursor_ = 0;
   std::size_t slot_limit_;

@@ -1,5 +1,6 @@
 #pragma once
 #include "nvcomp_codec/common/workspace_usage.h"
+#include "nvcomp_codec/low_level/control_buffers.h"
 
 #include "nvcomp_codec/common/alloc_internal.h"
 #include "nvcomp_codec/common/batched_internal.h"
@@ -75,9 +76,7 @@ class LowLevelBatchedSession {
   LowLevelBatchedSession& operator=(const LowLevelBatchedSession&) = delete;
 
  private:
-  // Session-owned workspaces are only created when workspace_reuse is enabled.
-  // Host pinned buffers here grow to the largest batch seen by this session and
-  // are released with the session; they are intentionally not global caches.
+  // Device and pinned control storage follow the bounded reuse policy.
   BatchedCodecOptions opts_;
   cudaStream_t stream_ = nullptr;
   int device_ = -1;
@@ -90,20 +89,7 @@ class LowLevelBatchedSession {
   // chunks, so cache those exact query results for the session lifetime.
   std::unordered_map<std::size_t, std::size_t> compress_output_bound_cache_;
   CodecDeviceBufferOwner d_temp_{};
-  CodecDeviceBufferOwner d_input_ptrs_{};
-  CodecDeviceBufferOwner d_input_sizes_{};
-  CodecDeviceBufferOwner d_output_ptrs_{};
-  CodecDeviceBufferOwner d_output_sizes_{};
-  CodecDeviceBufferOwner d_actual_uncomp_sizes_{};
-  CodecDeviceBufferOwner d_statuses_{};
-  PinnedSizeBuffer h_output_sizes_{0};
-  PinnedByteBuffer h_descriptor_slab_{};
-  const void** h_input_ptrs_ = nullptr;
-  std::size_t* h_input_sizes_ = nullptr;
-  void** h_output_ptrs_ = nullptr;
-  std::size_t* h_descriptor_output_sizes_ = nullptr;
-  PinnedByteBuffer h_statuses_{};
-  nvcompStatus_t* h_statuses_ptr_ = nullptr;
+  ControlBuffers controls_;
   // Owns all intermediate LOW_LEVEL chunk outputs as one contiguous allocation.
   // chunk_bound_outputs_ contains non-owning per-subchunk views into this slab.
   DeviceBuffer chunk_output_slab_{};
@@ -139,6 +125,8 @@ class LowLevelBatchedSession {
       PendingBatchedDecompressionImpl& impl,
       cudaStream_t stream,
       bool stream_already_synchronized);
+  friend bool progress_decompress_device_buffers_batched_low_level(
+      PendingBatchedDecompressionImpl&, cudaStream_t, bool, bool);
 };
 
 PendingBatchedCompression launch_compress_device_buffers_batched_low_level(
@@ -164,6 +152,10 @@ void finalize_decompress_device_buffers_batched_low_level(
     PendingBatchedDecompressionImpl& impl,
     cudaStream_t stream,
     bool stream_already_synchronized);
+
+bool progress_decompress_device_buffers_batched_low_level(
+    PendingBatchedDecompressionImpl& impl, cudaStream_t stream,
+    bool wait, bool stream_already_synchronized = false);
 
 void pack_low_level_compressed_tensors(
     const BatchedCodecOptions& opts,

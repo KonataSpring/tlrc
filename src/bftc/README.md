@@ -236,8 +236,8 @@ byte-buffer codec API still uses its explicitly supplied `data_type`.
 
 All five modes retain the public allocator/RAII ownership contract. Temporary
 arenas use `DeviceBufferOwner` and the stream-ordered workspace pool when enabled.
-LOW_LEVEL sessions, including pinned staging, follow `workspace_reuse` and end
-with their owning operation. Caller-provided `PackageBufferAllocator` callbacks
+LOW_LEVEL sessions end with their owning operation; reusable device and pinned
+control storage can remain in bounded pools. Caller-provided `PackageBufferAllocator` callbacks
 own final payload allocation; CUDA Python packages are PyTorch-owned. Without an
 external allocator, a matching native codec slab can transfer ownership out of
 the workspace pool into a DEVICE package. Otherwise DEVICE assembly gathers or
@@ -254,7 +254,9 @@ runs, but never multiple compute workers.
 Only SEQUENTIAL and MULTI_STREAM are supported. SEQUENTIAL processes one complete
 tensor per batch. MULTI_STREAM (default) uses byte-budget batches and, for CPU
 inputs, one nonblocking transfer stream to prefetch at most the next batch while
-the current batch computes. GPU-resident inputs are borrowed on the compute
+the current batch computes. Runtime admission creates that stream only when
+a useful lookahead batch exists; a single admitted batch uploads on the compute
+stream. Later runtime splits can still activate prefetch. GPU-resident inputs are borrowed on the compute
 stream, with no transfer stream or extra copy. Execution mode IDs are
 SEQUENTIAL=0 and MULTI_STREAM=2. A single compute stream preserves the ordered
 tensor-group execution chain.
@@ -310,13 +312,17 @@ cmake -S src/bftc -B build/core -DBFTC_CUDA_ARCHITECTURES=86 -DBFTC_BUILD_CORE_T
 cmake --build build/core -j2
 build/core/bftc_execution_plan_test --planner-only
 build/core/bftc_execution_plan_test
+build/core/bftc_input_prefetch_test
+build/core/bftc_segmented_output_test
+build/core/bftc_codec_preflight_test
+build/core/bftc_codec_control_buffers_test
 python -m pytest src/bftc/python/tests/test_scheduler_backend_matrix.py src/bftc/python/tests/test_report_switches.py --require-cuda -q
 # Full core/binding and optional BFTC adapter contract suite (no serving services):
 python -m pytest src/bftc/python/tests --require-cuda -q
 ```
 
-The native test uses test-executable-only CUDA allocation wrapping; production
-contains no allocation-failure switch. These correctness checks are not performance
+The native tests use test-executable-only CUDA allocation/copy wrapping; production
+contains no failure-injection switch. These correctness checks are not performance
 evidence and do not replace separate integration acceptance.
 
 The main public entry points are:
@@ -374,7 +380,7 @@ metadata serialization.
 
 | Field | Values | Default | Purpose |
 | --- | --- | --- | --- |
-| `algorithm` | `ANS`, `BITCOMP`, `CASCADED`, `GDEFLATE`, `DEFLATE`, `LZ4`, `SNAPPY`, `ZSTD` | `ANS` | Selects the nvCOMP codec family used for the `EXP` stream. |
+| `algorithm` | `ANS`, `BITCOMP`, `CASCADED`, `GDEFLATE`, `DEFLATE`, `LZ4`, `SNAPPY`, `ZSTD` | `ANS` | Selects the codec for the encoded fields of EXP/SM/BOTH/DIRECT. NONE does not invoke a codec. |
 | `data_type` | `CHAR`, `UCHAR`, `SHORT`, `USHORT`, `INT`, `UINT`, `LONGLONG`, `ULONGLONG`, `FLOAT16`, `FLOAT8_E4M3` | `CHAR` | Explicit type for byte-buffer codec primitives. Tensor-view modes derive the type as described above. |
 | `chunk_size` | Positive integer byte count (`> 0`) | `65536` | Uncompressed byte limit for each nvCOMP codec chunk. |
 | `cascaded_internal_chunk_bytes` | Fixed `4096` for CASCADED | `4096` | nvCOMP 5.3 ignores this vendor field; other values are rejected rather than advertised as tuning. |
@@ -626,10 +632,73 @@ Always slice payloads through the recorded descriptor offsets and sizes.
 ## Workspace Reuse Notes
 
 `SchedulerOptions.workspace_reuse` controls reuse of
-`bftc`-managed device-side temporary buffers only. It does not control
+`bftc`-managed device temporaries, pinned input windows and codec control buffers. It does not control
 nvCOMP/backend-internal scratch allocation; report-enabled scratch
 observability records those allocations separately where the backend exposes
 them.
+This includes input slots and RAW split-field temporaries used by HOST output.
+Their entire physical capacity is charged while live; event-ordered returns make
+them reusable across calls. Final HOST/DEVICE package payloads retain independent
+ownership. BFTC does not change the process-global CUDA memory-pool release threshold.
+Cold input-slot/RAW-temporary pool misses allocate in stream order, preserving
+the next-batch transfer's independence from in-flight compute.
+Input slots, RAW temporaries and transform/output arenas may borrow a larger cached
+block only within a planner-approved capacity limit: at most the requested bytes
+plus 50% (integer rounding down), clipped by remaining operation budget. Current
+batch necessities, admitted input prefetch and its future compute reservations
+take priority. All temporary acquisitions in the round share one surplus allowance;
+each consumes only its actual excess. Cached bytes are already reflected in device
+free memory and are not charged again as a fresh allocation. Runtime live accounting
+still uses full physical capacity. Cache misses allocate exactly the requested size.
+Arena misses also allocate in stream order. Codec workspace sizing remains codec-owned.
+Completed pinned input windows have a separate exact-size, device-scoped cache,
+limited process-wide to two idle windows at the latest effective window size.
+The byte limit is twice that size, including planner clipping or allocation-failure
+shrinkage. Checked-out windows remain operation-owned and subject to CPU memory
+admission. A geometry/device change evicts incompatible idle windows; generation
+checks reject late returns from older geometry or a prior shutdown. No in-flight
+DMA source enters this cache. This is an idle-cache limit, not a global concurrent
+pinned-allocation quota.
+`shutdown_workspace_pool()` releases both pinned caches and cached device workspaces.
+
+All supported codecs use one contiguous device control slab. Compression uploads
+input descriptors in one copy and downloads sizes/statuses in one copy;
+decompression uploads descriptors and failure statuses together. Array views do
+not own allocations. Planner bounds include odd-count alignment, and runtime
+accounting charges each slab's physical capacity once.
+With workspace reuse enabled, pinned controls are cached up to 8 MiB and 32 slabs
+process-wide, with device affinity. A host slab is reusable only after its DMA
+has completed; normal finalize/progress completion supplies that evidence, while outstanding
+transfers use a completion event. Without reuse, controls remain operation-owned.
+Final payloads and user KV storage never enter this cache.
+
+Every nonempty encoded batch uses its algorithm's synchronous nvCOMP input
+preflight before decoding. Statuses start as failure; preflight and final
+per-chunk statuses must both be Success, regardless of reporting. The synchronous
+scratch query must fit the planned upper bound. NONE and empty inputs bypass it.
+The pending decoder owns a completion event and progresses through preflight,
+decode and checked completion. Input staging polls it without a host wait; only
+successful preflight permits decoder submission. Finalization waits for unfinished
+stages when necessary, and the public operation still returns synchronously ready.
+The shared codec-layer query implementation owns all eight algorithm dispatches
+and option conversions. Planning uses its pointer-free asynchronous upper-bound
+queries and keeps its own budget/cache policy; it does not inspect device payloads.
+Execution keeps the admitted upper-bound allocation rather than resizing scratch
+after preflight. This preserves memory admission and the stored representation.
+Preflight is not a checksum or a guarantee that every malformed vendor bitstream
+can be safely diagnosed; callers still need valid codec input.
+
+Core correctness matrices enumerate the registered algorithm domain, covering
+shared execution modes, all tensor precisions, HOST/DEVICE and segmented I/O.
+`python/tests/test_codec_capability_matrix.py` also covers every E4M3 single-byte
+encoding and a one-byte ANS chunk tail under repeated allocation reuse.
+The native preflight test verifies dispatch, fail-closed initialization, the last
+field's error status, missing status writes, workspace-bound failures and recovery
+for every algorithm. Algorithm-specific dtype/option and boundary tests complement
+that shared matrix rather than substituting for it.
+Fault injection belongs to the native test executables (linker-wrapped CUDA or
+vendor calls), not to production environment switches. Benchmarks use installed
+packages; temporary allocation/transfer probes are not part of the library API.
 
 When enabled, the internal workspace pool uses a per-device adaptive soft cache
 limit. It combines a stable total-memory cap with a throttled free-memory cap:
@@ -1131,7 +1200,9 @@ for the detailed preinstall workflow and usage examples.
 The top-level Python package intentionally exposes a small public surface:
 
 - `bftc.tensors_split_compress(...)`
+- `bftc.tensors_split_compress_to_segments(...)`
 - `bftc.tensors_decompress_merge(...)`
+- `bftc.tensors_decompress_merge_segments(...)`
 - `bftc.load_compression_package_from_file(...)`
 - `bftc.save_compression_package_to_file(...)`
 - `bftc.serialize_compression_package_meta_binary(...)`
@@ -1144,6 +1215,49 @@ On the Python side, `tensors_decompress_merge(...)` supports both:
 
 - automatic CUDA output allocation
 - explicit output reuse through `outputs=...`
+
+### Borrowed segmented restore
+
+`tensors_decompress_merge_segments(meta, exp_segments, sm_segments, ...)` accepts
+the same selection, output reuse, scheduler and reporting options. Each
+`bftc.PayloadSegment(buffer, offset, host_registration_offset=0,
+host_registration_bytes=0)` describes a contiguous uint8 tensor at a logical
+offset in its EXP or SM section. Segments are ordered and nonoverlapping;
+each selected tensor's complete stored field must fit within one segment.
+Different segments may reside on CPU or on the selected GPU. Empty sections
+use an empty segment list. Gaps are allowed where no selected field is stored.
+
+The native `DecompressIntoTensorViewsRequest` exposes `exp_segments` and
+`sm_segments`; a section uses either its flat package buffer or its segments,
+never both. These are in-memory views, not a new serialized format. Metadata v6
+offsets, sidecars and the `BFTCPK01` container retain their usual meaning.
+
+PayloadSegment retains Python tensor storage; native callers can retain storage
+through `OwnedBuffer.owner`. External allocator read locks remain the caller's
+responsibility until the synchronous operation returns or throws. Host registration
+offset/granularity describe separately registered regions so no DMA crosses a
+registration boundary. Pageable sources use the existing bounded pinned windows;
+registered sources transfer directly. The core stages admitted fields rather than
+assembling an entire logical section on GPU.
+
+### Caller-allocated segmented compression
+
+`tensors_split_compress_to_segments(entries, destination_allocator, ...)` supports
+EXP/SM/BOTH/DIRECT. Once actual sizes and sidecars are known, the synchronous
+allocator callback receives metadata and returns `PayloadDestinations`: ordered
+HOST `exp_segments`, `sm_segments`, and explicit `discarded_tensor_indices`.
+Every non-discarded stored field must fit in one destination segment. Destination
+ranges must not physically overlap. Unused alignment gaps are zeroed; registered
+host boundaries constrain DMA submissions. The caller owns allocation/admission
+and must retain its objects until success or exception. The native call drains
+submitted work before returning or propagating an error.
+
+The result has `meta` and `report`, not a materialized package. Codec slabs write
+directly into the supplied CPU destinations, with no final encoded GPU payload.
+Raw split fields may retain a GPU temporary. One terminal wait protects all
+sources/destinations. Native callers use `tensors_split_compress_to_segments(req,
+allocator)` with HOST output, an encoded mode and no flat package allocator.
+Existing flat package APIs retain their independent allocation contracts.
 
 ## Benchmarks
 
@@ -1224,7 +1338,8 @@ sum them to infer end-to-end latency. Bound-only peak estimates are not measured
 GPU allocation peaks.
 
 Python exposes the existing native `shutdown_workspace_pool()` operation for
-explicit cache cleanup at a quiescent boundary. Normal tensor operations do not
+explicit cleanup of cached device workspaces, pinned input windows and codec controls at a
+quiescent boundary. Normal tensor operations do not
 call it implicitly. The local-checkpoint ablation runner uses it outside timing
 for both variants; it must not be called concurrently with application work.
 

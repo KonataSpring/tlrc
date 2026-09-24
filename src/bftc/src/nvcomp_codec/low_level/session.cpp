@@ -33,66 +33,8 @@ void LowLevelBatchedSession::ensure_workspace(
     bool need_chunk_outputs,
     ScratchStats* scratch_stats,
     const std::vector<std::size_t>* chunk_output_bounds) {
-  if (num_chunks > workspace_num_chunks_) {
-    workspace_num_chunks_ = num_chunks;
-    const std::size_t pointer_table_bytes = checked_size_mul(
-        workspace_num_chunks_,
-        sizeof(void*),
-        "LOW_LEVEL session pointer table bytes");
-    const std::size_t size_table_bytes = checked_size_mul(
-        workspace_num_chunks_,
-        sizeof(std::size_t),
-        "LOW_LEVEL session size table bytes");
-    const std::size_t status_bytes = checked_size_mul(
-        workspace_num_chunks_,
-        sizeof(nvcompStatus_t),
-        "LOW_LEVEL session status table bytes");
-    ensure_device_alloc(
-        d_input_ptrs_,
-        pointer_table_bytes,
-        scratch_stats,
-        stream_);
-    ensure_device_alloc(
-        d_input_sizes_,
-        size_table_bytes,
-        scratch_stats,
-        stream_);
-    ensure_device_alloc(
-        d_output_ptrs_,
-        pointer_table_bytes,
-        scratch_stats,
-        stream_);
-    ensure_device_alloc(
-        d_output_sizes_,
-        size_table_bytes,
-        scratch_stats,
-        stream_);
-    ensure_device_alloc(
-        d_actual_uncomp_sizes_,
-        size_table_bytes,
-        scratch_stats,
-        stream_);
-    ensure_device_alloc(
-        d_statuses_,
-        status_bytes,
-        scratch_stats,
-        stream_);
-    h_descriptor_slab_ =
-        PinnedByteBuffer(low_level_descriptor_slab_bytes(workspace_num_chunks_));
-    LowLevelHostDescriptorViews descriptor_views =
-        bind_low_level_descriptor_views(h_descriptor_slab_, workspace_num_chunks_);
-    h_input_ptrs_ = descriptor_views.input_ptrs;
-    h_input_sizes_ = descriptor_views.input_sizes;
-    h_output_ptrs_ = descriptor_views.output_ptrs;
-    h_descriptor_output_sizes_ = descriptor_views.output_sizes;
-    if (h_output_sizes_.count < workspace_num_chunks_) {
-      h_output_sizes_ = PinnedSizeBuffer(workspace_num_chunks_);
-    }
-    if (h_statuses_.bytes < status_bytes) {
-      h_statuses_ = PinnedByteBuffer(status_bytes);
-      h_statuses_ptr_ = static_cast<nvcompStatus_t*>(h_statuses_.ptr);
-    }
-  }
+  controls_.ensure(num_chunks, device_, stream_, opts_.workspace_reuse != 0, scratch_stats);
+  workspace_num_chunks_ = std::max(workspace_num_chunks_, num_chunks);
 
   if (max_chunk_bytes > workspace_max_chunk_bytes_) {
     workspace_max_chunk_bytes_ = max_chunk_bytes;
@@ -194,8 +136,8 @@ void LowLevelBatchedSession::retire_device_workspace() noexcept {
   // pack_workspace_ wholesale, because it also owns asynchronous H2D sources.
   release_low_level_slab_noexcept(chunk_output_slab_, opts_.workspace_reuse != 0,
                                   device_, stream_, false);
-  for (auto* buffer : {&d_temp_, &d_input_ptrs_, &d_input_sizes_, &d_output_ptrs_,
-                       &d_output_sizes_, &d_actual_uncomp_sizes_, &d_statuses_,
+  controls_.retire_device();
+  for (auto* buffer : {&d_temp_,
                        &pack_workspace_.d_descs, &pack_workspace_.d_segment_begins,
                        &pack_workspace_.d_aligned_chunk_sizes,
                        &pack_workspace_.d_chunk_prefix_offsets, &pack_workspace_.d_cub_temp})
@@ -211,9 +153,7 @@ CodecWorkspaceUsage LowLevelBatchedSession::workspace_usage() const {
   };
   CodecWorkspaceUsage out;
   out.codec = d_temp_.buf.bytes;
-  for (const auto bytes : {d_input_ptrs_.buf.bytes, d_input_sizes_.buf.bytes,
-       d_output_ptrs_.buf.bytes, d_output_sizes_.buf.bytes, d_actual_uncomp_sizes_.buf.bytes,
-       d_statuses_.buf.bytes}) out.aux = add(out.aux, bytes);
+  out.aux = controls_.device_capacity();
   out.intermediate = chunk_output_slab_.bytes;
   out.pack_tensor = add(pack_workspace_.d_descs.buf.bytes, pack_workspace_.d_segment_begins.buf.bytes);
   out.pack_subchunk = add(add(pack_workspace_.d_aligned_chunk_sizes.buf.bytes,

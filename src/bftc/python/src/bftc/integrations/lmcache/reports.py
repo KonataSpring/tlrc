@@ -36,7 +36,17 @@ def _report_to_stats(report: Any | None) -> dict[str, int | float] | None:
     exported_stage_stats["codec_decompress_ms"] = exported_stage_stats.pop(
         "decompress_ms"
     )
+    extended = {
+        name: getattr(planner, name, 0) if planner else 0
+        for name in (
+            "assembly_device_copy_bytes", "input_h2d_bytes", "input_h2d_calls",
+            "output_d2h_bytes", "output_d2h_calls",
+            "output_staging_peak_bytes", "staging_peak_bytes", "adopted_payload_bytes",
+            "runtime_planning_ms", "resource_query_ms", "restore_progress_completions",
+        )
+    }
     return {
+        **extended,
         **exported_stage_stats,
         "total_ms": total_ms,
         "planned_batch_count": int(
@@ -102,6 +112,9 @@ def _report_to_stats(report: Any | None) -> dict[str, int | float] | None:
 
 
 _REPORT_MAX_KEYS = {
+    "adapter_device_payload_bytes",
+    "output_staging_peak_bytes",
+    "staging_peak_bytes",
     "max_estimated_batch_bytes",
     "estimated_package_assembly_peak_bytes",
     "max_estimated_round_global_bytes",

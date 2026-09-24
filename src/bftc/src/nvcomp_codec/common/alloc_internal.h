@@ -25,19 +25,6 @@ struct CodecDeviceBufferOwner {
   void reset() noexcept;
 };
 
-struct PinnedSizeBuffer {
-  std::size_t* ptr = nullptr;
-  std::size_t count = 0;
-
-  PinnedSizeBuffer() = default;
-  explicit PinnedSizeBuffer(std::size_t n);
-  ~PinnedSizeBuffer();
-  PinnedSizeBuffer(const PinnedSizeBuffer&) = delete;
-  PinnedSizeBuffer& operator=(const PinnedSizeBuffer&) = delete;
-  PinnedSizeBuffer(PinnedSizeBuffer&& other) noexcept;
-  PinnedSizeBuffer& operator=(PinnedSizeBuffer&& other) noexcept;
-};
-
 struct PinnedByteBuffer {
   void* ptr = nullptr;
   std::size_t bytes = 0;

@@ -5,7 +5,6 @@ from typing import Any, Sequence
 import torch
 import bftc as _bftc
 from bftc.types import TensorEntry
-from .io import _flat_byte_tensor
 
 _BLOB_TENSOR_PREFIX = "lmcache.gpu_staging"
 _CODEC_OPT_SIGNATURE_FIELDS = (
@@ -29,21 +28,18 @@ _CODEC_OPT_SIGNATURE_FIELDS = (
 
 
 @dataclass(frozen=True)
-class BftcBlobParts:
-    """Canonical package parts copied without materializing one giant bytes object."""
-
+class BftcBlobLayout:
+    """Exact per-key container geometry; carries no live payload storage."""
     prefix: bytes
-    exp_payload: torch.Tensor
-    sm_payload: torch.Tensor
+    exp_offset: int
+    exp_bytes: int
+    sm_offset: int
+    sm_bytes: int
+    tensor_indices: tuple[int, ...]
 
     @property
     def serialized_size(self) -> int:
-        return (
-            len(self.prefix)
-            + int(self.exp_payload.numel())
-            + int(self.sm_payload.numel())
-        )
-
+        return len(self.prefix) + self.exp_bytes + self.sm_bytes
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -95,31 +91,7 @@ def _descriptors_sorted(meta: Any) -> list[Any]:
 
 
 def _clone_descriptor(desc: Any) -> Any:
-    out = _bftc.TensorPartDescriptor()
-    out.tensor_index = int(desc.tensor_index)
-    out.name = desc.name
-    out.layer_name = desc.layer_name
-    out.precision = desc.precision
-    out.layout = desc.layout
-    out.source_storage_byte_offset = int(desc.source_storage_byte_offset)
-    out.source_storage_byte_size = int(desc.source_storage_byte_size)
-    out.exp_storage_kind = desc.exp_storage_kind
-    out.exp_codec_backend = desc.exp_codec_backend
-    out.exp_codec_data_type = desc.exp_codec_data_type
-    out.direct_byte_fallback = bool(desc.direct_byte_fallback)
-    out.exp_logical_bytes = int(desc.exp_logical_bytes)
-    out.exp_stored_bytes = int(desc.exp_stored_bytes)
-    out.exp_payload_offset = int(desc.exp_payload_offset)
-    out.exp_low_level_subchunk_compressed_sizes = [
-        int(size) for size in desc.exp_low_level_subchunk_compressed_sizes
-    ]
-    out.sm_storage_kind = desc.sm_storage_kind
-    out.sm_codec_backend = desc.sm_codec_backend
-    out.sm_low_level_subchunk_compressed_sizes = list(desc.sm_low_level_subchunk_compressed_sizes)
-    out.sm_logical_bytes = int(desc.sm_logical_bytes)
-    out.sm_stored_bytes = int(desc.sm_stored_bytes)
-    out.sm_payload_offset = int(desc.sm_payload_offset)
-    return out
+    return _bftc.TensorPartDescriptor(desc)
 
 
 def _payload_span(
@@ -132,12 +104,10 @@ def _payload_span(
     return min(start for start, _ in spans), max(end for _, end in spans)
 
 
-def _build_group_blob_parts(
+def _build_group_blob_layout(
     parent_meta: Any,
     group_descs: list[Any],
-    exp_flat: torch.Tensor,
-    sm_flat: torch.Tensor,
-) -> BftcBlobParts:
+) -> BftcBlobLayout:
     """Build one self-contained per-chunk blob from a batched package slice."""
     exp_start, exp_end = _payload_span(
         [(int(d.exp_payload_offset), int(d.exp_stored_bytes)) for d in group_descs]
@@ -201,33 +171,28 @@ def _build_group_blob_parts(
     sub_meta.tensors = sub_descs
 
     prefix = _bftc.serialize_compression_package_container_prefix(sub_meta)
-    return BftcBlobParts(
-        prefix=prefix,
-        exp_payload=exp_flat[exp_start:exp_end],
-        sm_payload=sm_flat[sm_start:sm_end],
-    )
+    return BftcBlobLayout(prefix, exp_start, exp_bytes, sm_start, sm_bytes,
+                          tuple(int(d.tensor_index) for d in group_descs))
 
 
-def _split_package_to_group_parts(
-    package: Any,
+def split_group_layouts(
+    meta: Any,
     group_sizes: Sequence[int],
-) -> list[BftcBlobParts]:
-    """Slice one batched compression package into per-chunk blob parts."""
-    descs = _descriptors_sorted(package.meta)
+) -> list[BftcBlobLayout]:
+    """Derive per-key container geometry from actual encoded metadata."""
+    descs = _descriptors_sorted(meta)
     if sum(group_sizes) != len(descs):
         raise ValueError(
             "batched bftc package tensor count does not match groups: "
             f"{len(descs)} vs {sum(group_sizes)}"
         )
-    exp_flat = _flat_byte_tensor(package.exp_payload, role="batched EXP payload")
-    sm_flat = _flat_byte_tensor(package.sm_payload, role="batched SM payload")
-    parts_list: list[BftcBlobParts] = []
+    parts_list: list[BftcBlobLayout] = []
     cursor = 0
     for size in group_sizes:
         group_descs = descs[cursor : cursor + size]
         cursor += size
         parts_list.append(
-            _build_group_blob_parts(package.meta, group_descs, exp_flat, sm_flat)
+            _build_group_blob_layout(meta, group_descs)
         )
     return parts_list
 

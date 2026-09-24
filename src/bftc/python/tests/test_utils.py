@@ -7,16 +7,9 @@ import torch
 import bftc
 
 
-ALL_CODEC_ALGORITHMS = [
-    bftc.CodecAlgorithm.ANS,
-    bftc.CodecAlgorithm.BITCOMP,
-    bftc.CodecAlgorithm.CASCADED,
-    bftc.CodecAlgorithm.GDEFLATE,
-    bftc.CodecAlgorithm.DEFLATE,
-    bftc.CodecAlgorithm.LZ4,
-    bftc.CodecAlgorithm.SNAPPY,
-    bftc.CodecAlgorithm.ZSTD,
-]
+# Registration comes from the native algorithm domain. A new supported codec
+# participates in shared regressions automatically, rather than defaulting to ANS.
+ALL_CODEC_ALGORITHMS = list(dict.fromkeys(bftc.CodecAlgorithm.__members__.values()))
 
 
 def make_sample_tensors(device: str | torch.device) -> dict[str, torch.Tensor]:

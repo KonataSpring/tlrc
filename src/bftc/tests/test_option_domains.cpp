@@ -100,7 +100,7 @@ int main() {
     for (const auto& entry : codec::kCodecAlgorithms) {
       opts.algorithm = entry.second;
       std::size_t scratch = 0;
-      rejects([&] { top::planner::query_planner_decompress_temp_status(
+      rejects([&] { codec::low_level::query_decompress_temp_status(
           opts, 1, 65536, 65536, &scratch); });
     }
   }

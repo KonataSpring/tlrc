@@ -279,6 +279,10 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         """
         return self._buffer
 
+    def host_transfer_spec(self, offset: int) -> tuple[int, int]:
+        """DMA ranges must not cross separately cudaHostRegister-ed chunks."""
+        return offset, self.PIN_CHUNK_SIZE
+
     def get_address_manager(self) -> AddressManager:
         """
         Get the address manager used by this allocator.

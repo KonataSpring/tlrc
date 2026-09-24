@@ -90,11 +90,7 @@ inline void record_owned_compression_scratch_frees(
   }
   record_scratch_free(stats, impl.low_level_owned_chunk_output_slab.bytes);
   record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_temp);
-  record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_input_ptrs);
-  record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_input_sizes);
-  record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_output_ptrs);
-  record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_output_sizes);
-  record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_statuses);
+  record_scratch_free(stats, impl.low_level_owned_controls.device_capacity());
 }
 
 inline void record_owned_decompression_scratch_frees(
@@ -104,12 +100,7 @@ inline void record_owned_decompression_scratch_frees(
     return;
   }
   record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_temp);
-  record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_comp_ptrs);
-  record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_comp_sizes);
-  record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_uncomp_ptrs);
-  record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_uncomp_sizes);
-  record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_actual_uncomp_sizes);
-  record_low_level_optional_device_alloc_free(stats, impl.low_level_owned_statuses);
+  record_scratch_free(stats, impl.low_level_owned_controls.device_capacity());
 }
 
 } // namespace bftc::nvcomp_codec::low_level

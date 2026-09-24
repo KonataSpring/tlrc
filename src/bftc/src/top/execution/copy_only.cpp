@@ -2,6 +2,7 @@
 #include "top/execution/memory_budget.h"
 #include "common/host_memory.h"
 #include "common/memory.h"
+#include "top/package/segments.h"
 #include <cstring>
 #include "top/package/buffers.h"
 #include "top/package/package.h"
@@ -102,12 +103,17 @@ DecompressIntoTensorViewsResult decompress_copy_only(const DecompressIntoTensorV
   for (const auto& task : plan.tasks) {
     const auto& d = *task.package_desc;
     selected.tensors.push_back(d);
-    device_work |= copy_raw_bytes(
-        common::add_byte_offset(task.packed_output_base,
-                                pl::raw_part_offset(task.info.precision, task.info.layout)),
-        common::add_byte_offset(static_cast<const std::uint8_t*>(req.package.exp_payload.ptr),
-                                d.exp_payload_offset),
-        d.exp_logical_bytes, main.stream, req.split_merge_opts.gpu);
+    const auto span = package::resolve_payload_span(req, d, PackagePayloadKind::EXP);
+    for (std::size_t offset = 0; offset < span.bytes;) {
+      auto bytes = span.bytes - offset;
+      if (span.host && span.registration_bytes)
+        bytes = std::min(bytes, span.registration_bytes - (span.registration_offset + offset) % span.registration_bytes);
+      device_work |= copy_raw_bytes(
+          common::add_byte_offset(task.packed_output_base,
+              pl::raw_part_offset(task.info.precision, task.info.layout) + offset),
+          span.ptr + offset, bytes, main.stream, req.split_merge_opts.gpu);
+      offset += bytes;
+    }
   }
   selected.tensor_count = selected.tensors.size();
   if (device_work)

@@ -31,7 +31,14 @@ def test_four_location_paths_retire_staging_and_preserve_input(
     assert 0 <= report.staging_bytes_at_assembly <= report.staging_peak_bytes
     if source_device == "cuda":
         assert report.staging_bytes_at_assembly == 0
-    assert report.staging_peak_bytes == expected_stage
+    if expected_stage:
+        # Whole-group staging admits the physical capacity; a larger cached
+        # block cannot silently increase it. Logical traffic excludes padding.
+        assert report.staging_peak_bytes == expected_stage
+        assert report.staging_peak_bytes == max(report.input_slot_capacities)
+        assert report.input_h2d_bytes == expected_stage * len(source)
+    else:
+        assert report.staging_peak_bytes == 0
     assert report.retired_session_bytes > 0
     assert report.retained_output_capacity_bytes > 0
     assert report.executed_batch_count == len(source)
@@ -39,6 +46,39 @@ def test_four_location_paths_retire_staging_and_preserve_input(
     assert all(torch.equal(t, torch.arange(4096, dtype=t.dtype, device=t.device)) for t in source.values())
     restored = bftc.tensors_decompress_merge(result.package, scheduler=scheduler)
     assert_selected_equal(source, restored.entries)
+
+
+@pytest.mark.parametrize("reuse", [0, 1])
+@pytest.mark.parametrize("mode", ["exp", "sm", "both", "direct"])
+def test_completed_pinned_windows_follow_reuse_and_shutdown(reuse, mode):
+    scheduler = make_scheduler()
+    scheduler.workspace_reuse = reuse
+    scheduler.input_staging_window_bytes = 64 * 1024**2
+    source = {"a": torch.arange(259, dtype=torch.float32)}
+    bftc.shutdown_workspace_pool()
+    try:
+        for iteration in range(2):
+            encoded = bftc.tensors_split_compress(
+                source, scheduler=scheduler, compression_mode=mode,
+                output_location="cpu", generate_report=True)
+            expected_allocations = 0 if reuse and iteration else 2
+            assert encoded.report.batch_planner.pinned_staging_allocation_count == expected_allocations
+        # Planner clips tiny requests to their own input sizes; encoded and raw
+        # requests need not have the same window geometry. Warm each separately.
+        bftc.shutdown_workspace_pool()
+        for iteration in range(2):
+            decoded = bftc.tensors_decompress_merge(
+                encoded.package, scheduler=scheduler, generate_report=True)
+            expected_allocations = 0 if reuse and iteration else 2
+            assert decoded.report.batch_planner.pinned_staging_allocation_count == expected_allocations
+            assert_selected_equal(source, decoded.entries)
+        bftc.shutdown_workspace_pool()
+        encoded = bftc.tensors_split_compress(
+            source, scheduler=scheduler, compression_mode=mode,
+            output_location="cpu", generate_report=True)
+        assert encoded.report.batch_planner.pinned_staging_allocation_count == 2
+    finally:
+        bftc.shutdown_workspace_pool()
 
 
 @pytest.mark.parametrize("reports", [False, True])

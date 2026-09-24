@@ -256,6 +256,11 @@ class StorageManager:
         controller = self._bftc_controller
         return 0 if controller is None else controller.store_batch_chunks
 
+    @property
+    def bftc_batch_bytes(self) -> int:
+        controller = self._bftc_controller
+        return 0 if controller is None else controller.batch_bytes
+
     def should_store_gpu_staging(self, key: ObjectKey) -> bool:
         controller = self._bftc_controller
         return controller is not None and controller.should_store_gpu_staging(key)

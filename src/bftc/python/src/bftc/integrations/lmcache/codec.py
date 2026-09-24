@@ -2,14 +2,18 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Sequence
 import torch
+import time
 import bftc as _bftc
-from bftc.types import TensorEntry
+from collections.abc import Callable
+from .batching import GeometryCache, byte_batches
 from .options import _BftcBlobOptions, _make_options, _scheduler_with_external_stream
 from .package import (
-    BftcBlobParts, _split_package_to_group_parts, _blob_merge_signature,
+    BftcBlobLayout, split_group_layouts, _blob_merge_signature,
     plan_blob_placements, merge_blob_metadata,
 )
-from .io import _write_blob_parts_to_flat_tensor, _parse_blob_views, _declared_blob_size, synchronize_external_stream
+from .io import (
+    prepare_blob_destination, _parse_blob_views, _declared_blob_size,
+)
 from .reports import _report_to_stats, _merge_report_stats
 
 if TYPE_CHECKING:
@@ -20,88 +24,77 @@ class BftcBlobCodec:
 
     def __init__(self, options: _BftcBlobOptions):
         self._options = options
+        self._geometry = GeometryCache()
 
-    def compress_tensor_groups_to_parts_with_report(
-        self,
-        groups: Sequence[Sequence[torch.Tensor]],
-        *,
-        external_stream: int,
-    ) -> tuple[list[BftcBlobParts], dict[str, int | float] | None]:
-        """Compress many chunks in ONE codec call and split per-chunk blobs.
+    @property
+    def batch_bytes(self) -> int:
+        """Validated byte target shared with host-owned GPU staging."""
+        return self._options.batch_bytes
 
-        Each inner sequence holds the GPU staging views of one chunk; the
-        returned list maps 1:1 onto ``groups``. Every returned blob is fully
-        self-contained.
+    def compress_tensor_groups_into(
+        self, groups: Sequence[Sequence[torch.Tensor]],
+        allocate: Callable[[int, BftcBlobLayout], MemoryObj | None],
+        *, external_stream: int,
+    ) -> dict[str, int | float] | None:
+        """Synchronously encode into host-allocated per-key blobs.
 
-        The EXP/SM payloads of the returned parts are zero-copy CUDA views
-        into the shared PyTorch-owned batched package. ``write_blob_parts``
-        enqueues async D2H copies for them; callers MUST call
-        ``synchronize_external_stream`` after writing all blobs of a batch and
-        BEFORE publishing any of them, and must keep the parts alive until
-        that synchronization returns.
+        allocate owns admission and may return None. No returned object may be
+        published until this method succeeds. The host retains every allocation
+        through errors; the core drains submitted writes before propagating them.
         """
-        if not groups:
-            return [], None
-        entries: list[TensorEntry] = []
-        group_sizes: list[int] = []
-        next_index = 0
-        for group_index, group in enumerate(groups):
-            tensors = list(group)
-            if not tensors:
-                raise ValueError(
-                    "bftc batched compression requires at least one "
-                    f"tensor per chunk (chunk {group_index} is empty)"
-                )
-            group_sizes.append(len(tensors))
-            for local_index, tensor in enumerate(tensors):
-                entries.append(
-                    TensorEntry(
-                        name=f"lmcache.batch.{group_index}.{local_index}",
-                        tensor=tensor,
-                        layer_name=f"lmcache.batch.{group_index}",
-                        tensor_index=next_index,
-                    )
-                )
-                next_index += 1
-        scheduler = _scheduler_with_external_stream(
-            self._options.scheduler, external_stream
-        )
+        measured = self._options.generate_report
+        scheduler = _scheduler_with_external_stream(self._options.scheduler, external_stream)
         device = torch.device("cuda", self._options.gpu)
-        ext_stream = torch.cuda.ExternalStream(int(external_stream), device=device)
-        with torch.cuda.device(device), torch.cuda.stream(ext_stream):
-            result = _bftc.tensors_split_compress(
-                entries,
-                codec=self._options.codec,
-                scheduler=scheduler,
-                output_location="cuda",
-                generate_report=self._options.generate_report,
-                compression_mode=self._options.compression_mode,
-            )
-            return (
-                _split_package_to_group_parts(result.package, group_sizes),
-                _report_to_stats(getattr(result, "report", None)),
-            )
+        stream = torch.cuda.ExternalStream(external_stream, device=device)
+        sizes = [sum(t.numel() * t.element_size() for t in group) for group in groups]
+        combined = None
+        for begin, end in byte_batches(sizes, self._options.batch_bytes):
+            prepare_start = time.perf_counter() if measured else 0.0
+            entries, group_sizes, hit = self._geometry.entries(groups[begin:end])
+            prepare_ms = (time.perf_counter() - prepare_start) * 1000 if measured else 0.0
+            callback_ms, prefix_bytes = 0.0, 0
+            owners = []
 
-    def synchronize_external_stream(self, external_stream: int) -> None:
-        """Block until all work enqueued on the external stream completed."""
-        synchronize_external_stream(external_stream, self._options.gpu)
+            def destinations(meta):
+                nonlocal callback_ms, prefix_bytes
+                start = time.perf_counter() if measured else 0.0
+                output = _bftc.PayloadDestinations()
+                exp, sm, discarded = [], [], []
+                for index, layout in enumerate(split_group_layouts(meta, group_sizes)):
+                    obj = allocate(begin + index, layout)
+                    if obj is None:
+                        discarded.extend(layout.tensor_indices)
+                        continue
+                    owners.append(obj)
+                    if obj.tensor is None:
+                        raise ValueError("bftc destination must be tensor-backed")
+                    fields = prepare_blob_destination(obj.tensor, layout, obj.host_transfer_spec())
+                    if fields[0] is not None:
+                        exp.append(fields[0])
+                    if fields[1] is not None:
+                        sm.append(fields[1])
+                    prefix_bytes += len(layout.prefix)
+                output.exp_segments = sorted(exp, key=lambda part: part.offset)
+                output.sm_segments = sorted(sm, key=lambda part: part.offset)
+                output.discarded_tensor_indices = discarded
+                if measured:
+                    callback_ms += (time.perf_counter() - start) * 1000
+                return output
 
-    def write_blob_parts(
-        self,
-        parts: BftcBlobParts,
-        dst: MemoryObj,
-        *,
-        external_stream: int | None = None,
-    ) -> int:
-        dst_tensor = dst.tensor
-        if dst_tensor is None:
-            raise ValueError("bftc blob destination must be tensor-backed")
-        return _write_blob_parts_to_flat_tensor(
-            dst_tensor,
-            parts,
-            external_stream=external_stream,
-            gpu=self._options.gpu,
-        )
+            start = time.perf_counter() if measured else 0.0
+            with torch.cuda.device(device), torch.cuda.stream(stream):
+                result = _bftc.tensors_split_compress_to_segments(
+                    entries, destinations, codec=self._options.codec, scheduler=scheduler,
+                    compression_mode=self._options.compression_mode, generate_report=measured)
+            stats = _report_to_stats(result.report)
+            if stats is not None:
+                stats.update(adapter_prepare_ms=prepare_ms, adapter_geometry_cache_hits=int(hit),
+                             adapter_core_ms=(time.perf_counter() - start) * 1000,
+                             adapter_metadata_ms=callback_ms, adapter_prefix_bytes=prefix_bytes,
+                             adapter_device_payload_bytes=0, adapter_d2h_bytes=0, adapter_d2h_calls=0,
+                             adapter_d2h_enqueue_ms=0.0, adapter_d2h_wait_ms=0.0)
+            combined = _merge_report_stats(combined, stats)
+        return combined
 
     def decompress_blobs_to_tensor_groups(
         self,
@@ -112,10 +105,9 @@ class BftcBlobCodec:
     ) -> dict[str, int | float] | None:
         """Decompress many blobs into their GPU staging views in few calls.
 
-        Blobs are merged into one device-resident package per codec-option
-        signature, so the common case (one codec config) costs a single
-        ``tensors_decompress_merge`` call for the whole batch. Outputs are
-        valid when this returns (the merge call synchronizes internally).
+        Metadata is rebased per codec signature; HOST payload segments remain
+        borrowed from their MemoryObjs. The core admits and uploads complete
+        tensor groups through bounded input slots. Outputs are ready on return.
         """
         if len(srcs) != len(groups):
             raise ValueError(
@@ -126,7 +118,10 @@ class BftcBlobCodec:
             return None
         if external_stream <= 0:
             raise ValueError("external_stream must be a non-zero CUDA stream handle")
+        measured = self._options.generate_report
+        prepare_start = time.perf_counter() if measured else 0.0
         specs: list[tuple[int, Any, torch.Tensor, torch.Tensor]] = []
+        transfers: dict[int, tuple[int, int, int]] = {}
         for blob_index, src in enumerate(srcs):
             src_tensor = src.tensor
             if src_tensor is None:
@@ -139,16 +134,27 @@ class BftcBlobCodec:
                     f"{len(groups[blob_index])}"
                 )
             specs.append((blob_index, meta, exp_view, sm_view))
+            host_offset, registration_bytes = src.host_transfer_spec()
+            transfers[blob_index] = (src_tensor.data_ptr(), host_offset, registration_bytes)
 
         buckets: dict[tuple[str, ...], list[tuple[int, Any, torch.Tensor, torch.Tensor]]] = {}
         for spec in specs:
             buckets.setdefault(_blob_merge_signature(spec[1]), []).append(spec)
+        prepare_ms = (time.perf_counter() - prepare_start) * 1000 if measured else 0.0
         report_stats: dict[str, int | float] | None = None
         for bucket in buckets.values():
-            report_stats = _merge_report_stats(
-                report_stats,
-                self._decompress_blob_bucket(bucket, groups, external_stream),
-            )
+            # Logical output volume, not metadata storage extent: an offset
+            # staging view may describe a large prefix owned by other keys.
+            sizes = [sum(t.numel() * t.element_size() for t in groups[index])
+                     + int(exp.numel()) + int(sm.numel())
+                     for index, _, exp, sm in bucket]
+            for begin, end in byte_batches(sizes, self._options.batch_bytes):
+                report_stats = _merge_report_stats(
+                    report_stats,
+                    self._decompress_blob_bucket(bucket[begin:end], groups, external_stream, transfers),
+                )
+        if report_stats is not None:
+            report_stats["adapter_prepare_ms"] = prepare_ms
         return report_stats
 
     def _decompress_blob_bucket(
@@ -156,46 +162,44 @@ class BftcBlobCodec:
         bucket: list[tuple[int, Any, torch.Tensor, torch.Tensor]],
         groups: Sequence[Sequence[torch.Tensor]],
         external_stream: int,
+        transfers: dict[int, tuple[int, int, int]],
     ) -> dict[str, int | float] | None:
+        measured = self._options.generate_report
+        metadata_start = time.perf_counter() if measured else 0.0
         exp_total, sm_total, placements, source_total, base_alignment = plan_blob_placements(bucket)
-        device = torch.device("cuda", self._options.gpu)
-        ext_stream = torch.cuda.ExternalStream(int(external_stream), device=device)
-        with torch.cuda.device(self._options.gpu), torch.cuda.stream(ext_stream):
-            # torch's caching allocator is stream-ordered for the allocating
-            # stream, so these staging buffers never trigger a device-wide
-            # cudaMalloc/cudaFree synchronization.
-            dev_exp = torch.empty(exp_total, dtype=torch.uint8, device=device)
-            dev_sm = torch.empty(sm_total, dtype=torch.uint8, device=device)
-            for (_, _, exp_view, sm_view), (exp_base, sm_base, _) in zip(
-                bucket, placements, strict=True
-            ):
-                if exp_view.numel() > 0:
-                    dev_exp[exp_base : exp_base + exp_view.numel()].copy_(
-                        exp_view, non_blocking=True
-                    )
-                if sm_view.numel() > 0:
-                    dev_sm[sm_base : sm_base + sm_view.numel()].copy_(
-                        sm_view, non_blocking=True
-                    )
-
         merged_meta, outputs = merge_blob_metadata(
             bucket, groups, placements, source_total, exp_total, sm_total, base_alignment
         )
-        package = _bftc.CompressionPackage()
-        package.exp_payload = dev_exp
-        package.sm_payload = dev_sm
-        package.meta = merged_meta
-        scheduler = _scheduler_with_external_stream(
-            self._options.scheduler, external_stream
-        )
+        exp_segments, sm_segments = [], []
+        for (blob_index, _, exp_view, sm_view), (exp_base, sm_base, _) in zip(bucket, placements, strict=True):
+            host_base, host_offset, registration_bytes = transfers[blob_index]
+            for view, offset, segments in (
+                (exp_view, exp_base, exp_segments), (sm_view, sm_base, sm_segments)
+            ):
+                if view.numel():
+                    segments.append(_bftc.PayloadSegment(
+                        view, offset, host_offset + view.data_ptr() - host_base, registration_bytes
+                    ))
+        scheduler = _scheduler_with_external_stream(self._options.scheduler, external_stream)
+        metadata_ms = (time.perf_counter() - metadata_start) * 1000 if measured else 0.0
+        device = torch.device("cuda", self._options.gpu)
+        ext_stream = torch.cuda.ExternalStream(int(external_stream), device=device)
+        core_start = time.perf_counter() if measured else 0.0
+        # No adapter GPU allocation/upload occurs before core validation. Sources
+        # remain held by srcs/bucket and the host's read locks until this call ends.
         with torch.cuda.device(device), torch.cuda.stream(ext_stream):
-            result = _bftc.tensors_decompress_merge(
-                package,
-                outputs=outputs,
-                scheduler=scheduler,
-                generate_report=self._options.generate_report,
+            result = _bftc.tensors_decompress_merge_segments(
+                merged_meta, exp_segments, sm_segments, outputs=outputs,
+                scheduler=scheduler, generate_report=measured,
             )
-        return _report_to_stats(getattr(result, "report", None))
+        core_ms = (time.perf_counter() - core_start) * 1000 if measured else 0.0
+        stats = _report_to_stats(getattr(result, "report", None))
+        if stats is not None:
+            stats.update(adapter_metadata_ms=metadata_ms, adapter_core_ms=core_ms,
+                         adapter_device_allocate_ms=0.0, adapter_device_payload_bytes=0,
+                         adapter_h2d_enqueue_ms=0.0, adapter_h2d_gpu_ms=0.0,
+                         adapter_h2d_bytes=0, adapter_h2d_calls=0)
+        return stats
 
     def declared_blob_size(self, src: MemoryObj) -> int:
         src_tensor = src.tensor

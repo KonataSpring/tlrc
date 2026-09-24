@@ -124,5 +124,12 @@ bool prepare_prefetch(const ExecutionPlan&, PendingBatches&, const RuntimeMemory
                        const BatchPlan& current, std::size_t current_reservation,
                        std::size_t resident_capacity);
 std::size_t assembly_allocation_reservation(std::size_t final_bytes, std::size_t scratch_bytes);
+// Cached surplus consumes operation headroom, not fresh device memory. All
+// allocations in a round share this allowance; it is not granted per buffer.
+std::size_t reusable_capacity_limit(std::size_t required, std::size_t surplus);
+std::size_t reuse_surplus_budget(std::size_t budget, std::size_t live, std::size_t reserved);
+std::size_t round_reuse_surplus(const ExecutionPlan&, const RuntimeMemorySnapshot&,
+                              const BatchAdmission&, std::size_t resident_capacity,
+                              const BatchPlan* prefetched);
 std::vector<BatchPlan> bisect_batch(const ExecutionPlan&, const BatchPlan&);
 }  // namespace bftc::top::planner

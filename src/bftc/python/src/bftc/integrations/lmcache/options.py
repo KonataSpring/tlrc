@@ -20,6 +20,7 @@ _OPTION_KEYS = {
     "generate_report",
     "gpu",
     "workspace_reuse",
+    "batch_bytes",
 }
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class _BftcBlobOptions:
     gpu: int
     generate_report: bool
     compression_mode: Any
+    batch_bytes: int
 
 
 
@@ -93,12 +95,16 @@ def _make_options(kwargs: dict[str, object]) -> _BftcBlobOptions:
     if gpu < 0:
         raise ValueError("gpu must be non-negative")
 
+    batch_bytes = kwargs.get("batch_bytes", 128 << 20)
+    if isinstance(batch_bytes, bool) or not isinstance(batch_bytes, int) or batch_bytes <= 0:
+        raise ValueError("batch_bytes must be a positive integer")
     return _BftcBlobOptions(
         codec=codec,
         scheduler=scheduler,
         gpu=gpu,
         generate_report=_binary_flag(kwargs, "generate_report", False),
         compression_mode=compression_mode,
+        batch_bytes=batch_bytes,
     )
 
 

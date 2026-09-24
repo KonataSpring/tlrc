@@ -1,4 +1,5 @@
 #include "common/memory.h"
+#include "top/package/segments.h"
 #include "common/host_memory.h"
 #include "top/planner/codec_options.h"
 #include "top/planner/decompress_plan.h"
@@ -157,7 +158,7 @@ bool prepare_round(const pl::ExecutionPlan& execution, const std::vector<pl::Bat
       }
       if (needs_arena) {
         b.layout = build_batch_arena_layout(arena_sizes, run.alignment, "execution batch arena");
-        b.arena = allocate_batch_arena(b.layout, gpu, b.stream, scheduler.workspace_reuse != 0);
+        b.arena = allocate_batch_arena(b.layout, gpu, b.stream, scheduler.workspace_reuse != 0, memory);
         if (memory) memory->observe(b.arena.ptr, b.arena.bytes, MemoryRole::ARENA);
       }
       b.aligned_copy = !split && needs_arena;
@@ -330,7 +331,8 @@ void finish_decompress(Batch& batch, const pl::CodecRun& run, Session& session,
 }
 }  // namespace
 
-CompressTensorViewsResult compress_tensors(const CompressTensorViewsRequest& req) {
+CompressTensorViewsResult compress_tensors(const CompressTensorViewsRequest& req,
+                                          const PayloadSegmentAllocator* destination_allocator) {
   if (req.compression_mode == CompressionMode::NONE) return compress_copy_only(req);
   const bool metrics = common::metrics_enabled(req.report_opts);
   const auto start =
@@ -361,11 +363,30 @@ CompressTensorViewsResult compress_tensors(const CompressTensorViewsRequest& req
   auto execution = pl::make_execution_plan(pkg.meta, req.scheduler_opts, main.stream, pl::BatchMemoryOperation::COMPRESS, metrics,
       staging_bytes, direct_addresses, {}, req.output_location == MemoryLocation::HOST);
   MemoryBudget memory(req.split_merge_opts.gpu);
+  // RAW fields remain live through all batches and assembly. Surplus must fit
+  // both forecast peaks, not just the initial allocation's free-memory check.
+  memory.set_reuse_surplus(pl::reuse_surplus_budget(execution.budget, 0,
+      std::max(execution.execution_peak_bytes, execution.assembly_peak_bytes)));
   if (metrics) pl::describe_execution_plan(report, execution, req.scheduler_opts);
   if (metrics)
     report.summary.plan_ms += common::wall_elapsed_ms(plan_start, std::chrono::steady_clock::now());
   const auto allocate = [&](PackagePayloadKind part, std::size_t bytes, MemoryLocation location) {
     try {
+      if (req.output_location == MemoryLocation::HOST && location == MemoryLocation::DEVICE) {
+        // RAW split fields are operation-local temporaries, not final package
+        // allocations. Retain physical capacity and return it to the existing
+        // bounded event-guarded workspace pool after the last D2H reader.
+        auto buffer = std::make_shared<common::DeviceBufferOwner>(
+            memory.allocate_temporary(bytes, main.stream, req.scheduler_opts.workspace_reuse != 0));
+        OwnedBuffer out;
+        out.ptr = buffer->ptr;
+        out.bytes = buffer->bytes;
+        out.location = MemoryLocation::DEVICE;
+        out.device = req.split_merge_opts.gpu;
+        out.ownership = BufferOwnership::LIBRARY;
+        out.owner = std::move(buffer);
+        return out;
+      }
       if (location == MemoryLocation::HOST && !req.package_buffer_allocator)
         return common::allocate_host_buffer(bytes, req.scheduler_opts.pinned_host_outputs != 0);
       const auto allocator = location == req.output_location ? req.package_buffer_allocator : PackageBufferAllocator{};
@@ -393,8 +414,8 @@ CompressTensorViewsResult compress_tensors(const CompressTensorViewsRequest& req
     pkg.sm_payload = allocate(PackagePayloadKind::SM, pkg.meta.sm_payload_bytes, MemoryLocation::DEVICE);
   memory.observe(pkg.exp_payload.ptr, pkg.exp_payload.bytes, MemoryRole::PAYLOAD);
   memory.observe(pkg.sm_payload.ptr, pkg.sm_payload.bytes, MemoryRole::PAYLOAD);
-  InputPrefetch prefetch(execution.prefetch, main.stream, execution.pinned_window_bytes,
-                         split || !execution.prefetch ? 1 : 2);
+  InputPrefetch prefetch(false, main.stream, execution.pinned_window_bytes,
+                         split || !execution.prefetch ? 1 : 2, req.scheduler_opts.workspace_reuse != 0);
   std::unique_ptr<StagedInputs> ahead;
   std::vector<std::unique_ptr<Batch>> retained;
   struct Copy {
@@ -407,6 +428,7 @@ CompressTensorViewsResult compress_tensors(const CompressTensorViewsRequest& req
   nc::batched::BatchCompactionWorkspace assembly_workspace[2];
   std::vector<std::unique_ptr<Session>> sessions(execution.runs.size());
   std::vector<PendingReport> pending_reports;
+  PayloadDestinations destinations; // Must outlive exceptional stream draining.
   common::StreamExceptionSyncGuard main_guard(main.stream);
   const auto input_spans = [&](const pl::BatchPlan& item) {
     std::vector<InputSpan> spans;
@@ -449,6 +471,9 @@ CompressTensorViewsResult compress_tensors(const CompressTensorViewsRequest& req
       if (ahead && ahead->bytes > current_batch.staging_bytes) return false;
       return pl::prepare_prefetch(execution, pending, state, current_batch,
                                   admission.additional_bytes, ahead ? ahead->physical_capacity() : 0); });
+    memory.set_reuse_surplus(pl::round_reuse_surplus(execution, state, admission,
+        ahead ? ahead->physical_capacity() : 0, may_prefetch ? &pending.front() : nullptr));
+    if (may_prefetch) prefetch.enable_transfer();
     auto current = std::move(admission.batches);
     for (auto& item : current)
       item.estimated_total_bytes =
@@ -698,10 +723,10 @@ CompressTensorViewsResult compress_tensors(const CompressTensorViewsRequest& req
     report.batch_planner.retained_output_capacity_bytes = memory.bytes(MemoryRole::RETAINED);
     report.batch_planner.assembly_required_additional_bytes = required;
   }
-  if (host_output && !req.package_buffer_allocator)
+  if (host_output && !req.package_buffer_allocator && !destination_allocator)
     common::require_host_memory(common::checked_add(pkg.meta.exp_payload_bytes, pkg.meta.sm_payload_bytes,
                                                    "HOST final payload bytes"), "HOST final payload");
-  for (auto part : {PackagePayloadKind::EXP, PackagePayloadKind::SM}) {
+  if (!destination_allocator) for (auto part : {PackagePayloadKind::EXP, PackagePayloadKind::SM}) {
     const auto index = part == PackagePayloadKind::EXP ? 0 : 1;
     auto& payload = index == 0 ? pkg.exp_payload : pkg.sm_payload;
     const auto bytes = index == 0 ? pkg.meta.exp_payload_bytes : pkg.meta.sm_payload_bytes;
@@ -719,7 +744,30 @@ CompressTensorViewsResult compress_tensors(const CompressTensorViewsRequest& req
     output_events.emplace();
     event_start(output_events, main.stream);
   }
-  for (auto part : {PackagePayloadKind::EXP, PackagePayloadKind::SM}) {
+  package::PayloadTransferStats destination_stats;
+  if (destination_allocator) {
+    destinations = (*destination_allocator)(pkg.meta);
+    std::vector<package::PayloadCopy> fields[2];
+    for (int part = 0; part < 2; ++part) fields[part].resize(pkg.meta.tensors.size());
+    for (auto part : {PackagePayloadKind::EXP, PackagePayloadKind::SM}) {
+      const auto index = part == PackagePayloadKind::EXP ? 0 : 1;
+      if (!pl::compresses_part(req.compression_mode, part)) {
+        const auto& raw = index ? pkg.sm_payload : pkg.exp_payload;
+        for (std::size_t i = 0; i < pkg.meta.tensors.size(); ++i) {
+          auto& d = pkg.meta.tensors[i];
+          fields[index][i] = {payload_ptr(pkg, d, part), stored_bytes(d, part), payload_offset(d, part), raw.ptr};
+        }
+      }
+    }
+    for (const auto& copy : copies) {
+      auto& d = pkg.meta.tensors[copy.tensor];
+      fields[copy.part == PackagePayloadKind::EXP ? 0 : 1][copy.tensor] = {
+          static_cast<const std::uint8_t*>(copy.source), stored_bytes(d, copy.part),
+          payload_offset(d, copy.part), copy.allocation};
+    }
+    package::copy_to_payload_destinations(pkg.meta, destinations, fields[0], fields[1],
+                                         main.stream, req.split_merge_opts.gpu, destination_stats);
+  } else for (auto part : {PackagePayloadKind::EXP, PackagePayloadKind::SM}) {
     const auto index = part == PackagePayloadKind::EXP ? 0 : 1;
     if (adopted[index]) continue;
     auto& payload = index == 0 ? pkg.exp_payload : pkg.sm_payload;
@@ -757,6 +805,8 @@ CompressTensorViewsResult compress_tensors(const CompressTensorViewsRequest& req
   common::check_cuda(cudaStreamSynchronize(main.stream), "representation assembly completion");
   prefetch.complete();
   if (metrics) {
+    report.batch_planner.output_d2h_bytes = destination_stats.bytes;
+    report.batch_planner.output_d2h_calls = destination_stats.calls;
     report.summary.device_to_host_stage_ms += event_ms(output_events);
     report.summary.write_ms += event_ms(output_events);
     prefetch.report(report.batch_planner);
@@ -784,7 +834,8 @@ CompressTensorViewsResult compress_tensors(const CompressTensorViewsRequest& req
     pl::describe_representation_report(report, pkg.meta, req.scheduler_opts);
     result.report = std::move(report);
   }
-  result.package = owner.release();
+  if (destination_allocator) result.package.meta = std::move(pkg.meta);
+  else result.package = owner.release();
   return result;
 }
 
@@ -806,14 +857,15 @@ DecompressIntoTensorViewsResult decompress_tensors(const DecompressIntoTensorVie
   const bool split = pl::uses_split(selected.compression_mode);
   const auto plan_start =
       metrics ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  const bool host_exp = common::detect_memory_location(req.package.exp_payload.ptr,
-      req.package.exp_payload.bytes, "EXP payload", req.split_merge_opts.gpu) == MemoryLocation::HOST;
-  const bool host_sm = common::detect_memory_location(req.package.sm_payload.ptr,
-      req.package.sm_payload.bytes, "SM payload", req.split_merge_opts.gpu) == MemoryLocation::HOST;
+  std::vector<std::array<package::PayloadSpan, 2>> input_fields;
   std::vector<std::size_t> staging_bytes;
-  for (const auto& d : selected.tensors)
-    staging_bytes.push_back(common::checked_add(host_exp ? pl::input_staging_bytes(d.exp_stored_bytes) : 0,
-        host_sm ? pl::input_staging_bytes(d.sm_stored_bytes) : 0, "restore staging"));
+  for (const auto& d : selected.tensors) {
+    const auto exp = package::resolve_payload_span(req, d, PackagePayloadKind::EXP);
+    const auto sm = package::resolve_payload_span(req, d, PackagePayloadKind::SM);
+    input_fields.push_back({exp, sm});
+    staging_bytes.push_back(common::checked_add(exp.host ? pl::input_staging_bytes(exp.bytes) : 0,
+        sm.host ? pl::input_staging_bytes(sm.bytes) : 0, "restore staging"));
+  }
   std::vector<OutputTarget> output_targets;
   std::vector<std::size_t> output_staging_bytes;
   std::vector<std::uintptr_t> direct_addresses;
@@ -836,8 +888,8 @@ DecompressIntoTensorViewsResult decompress_tensors(const DecompressIntoTensorVie
   if (metrics) pl::describe_execution_plan(report, execution, req.scheduler_opts);
   if (metrics)
     report.summary.plan_ms += common::wall_elapsed_ms(plan_start, std::chrono::steady_clock::now());
-  InputPrefetch prefetch(execution.prefetch, main.stream, execution.pinned_window_bytes,
-                         execution.prefetch ? 2 : 1);
+  InputPrefetch prefetch(false, main.stream, execution.pinned_window_bytes,
+                         execution.prefetch ? 2 : 1, req.scheduler_opts.workspace_reuse != 0);
   std::unique_ptr<StagedInputs> ahead;
   std::vector<std::unique_ptr<Session>> sessions(execution.runs.size());
   std::vector<PendingReport> pending_reports;
@@ -845,11 +897,12 @@ DecompressIntoTensorViewsResult decompress_tensors(const DecompressIntoTensorVie
   const auto input_spans = [&](const pl::BatchPlan& item) {
     std::vector<InputSpan> spans;
     for (auto tensor : item.groups) {
-      const auto& desc = selected.tensors[tensor];
-      spans.push_back({tensor * 2, payload_ptr(req.package, desc, PackagePayloadKind::EXP),
-                       desc.exp_stored_bytes, host_exp});
-      spans.push_back({tensor * 2 + 1, payload_ptr(req.package, desc, PackagePayloadKind::SM),
-                       desc.sm_stored_bytes, host_sm});
+      for (std::size_t part = 0; part < 2; ++part) {
+        const auto& span = input_fields[tensor][part];
+        spans.push_back({tensor * 2 + part, span.ptr, span.bytes, span.host,
+                         span.registration_offset, span.registration_bytes,
+                         span.source_region, span.alignment});
+      }
     }
     return spans;
   };
@@ -877,6 +930,9 @@ DecompressIntoTensorViewsResult decompress_tensors(const DecompressIntoTensorVie
       if (ahead && ahead->bytes > current_batch.staging_bytes) return false;
       return pl::prepare_prefetch(execution, pending, state, current_batch,
                                   admission.additional_bytes, ahead ? ahead->physical_capacity() : 0); });
+    memory.set_reuse_surplus(pl::round_reuse_surplus(execution, state, admission,
+        ahead ? ahead->physical_capacity() : 0, may_prefetch ? &pending.front() : nullptr));
+    if (may_prefetch) prefetch.enable_transfer();
     auto current = std::move(admission.batches);
     for (auto& item : current)
       item.estimated_total_bytes = common::checked_add(
@@ -961,8 +1017,8 @@ DecompressIntoTensorViewsResult decompress_tensors(const DecompressIntoTensorVie
       const bool leased = !b.staged->owners.empty();
       const bool staged_raw = std::any_of(item.groups.begin(), item.groups.end(), [&](auto ti) {
         const auto& d = selected.tensors[ti];
-        return (host_exp && d.exp_storage_kind == StoredPartKind::RAW && d.exp_stored_bytes) ||
-               (host_sm && d.sm_storage_kind == StoredPartKind::RAW && d.sm_stored_bytes);
+        return (input_fields[ti][0].host && d.exp_storage_kind == StoredPartKind::RAW && d.exp_stored_bytes) ||
+               (input_fields[ti][1].host && d.sm_storage_kind == StoredPartKind::RAW && d.sm_stored_bytes);
       });
       if (!staged_raw) {
         // BOTH/DIRECT (and DEVICE-resident raw fields) no longer read the input
@@ -973,9 +1029,10 @@ DecompressIntoTensorViewsResult decompress_tensors(const DecompressIntoTensorVie
       const auto raw_source = [&](std::size_t ti, PackagePayloadKind part) -> const std::uint8_t* {
         const auto& d = selected.tensors[ti];
         if (!(part == PackagePayloadKind::EXP ? d.exp_stored_bytes : d.sm_stored_bytes)) return nullptr;
-        const bool host = part == PackagePayloadKind::EXP ? host_exp : host_sm;
+        const auto& span = input_fields[ti][part == PackagePayloadKind::EXP ? 0 : 1];
+        const bool host = span.host;
         return host ? b.staged->bases.at(ti * 2 + (part == PackagePayloadKind::SM ? 1 : 0))
-                    : payload_ptr(req.package, d, part);
+                    : span.ptr;
       };
       if (b.aligned_copy) {
         for (auto j = range.begin; j < range.end; ++j) {
@@ -1042,26 +1099,26 @@ DecompressIntoTensorViewsResult decompress_tensors(const DecompressIntoTensorVie
     if (may_prefetch && prefetch.can_stage()) {
       bool compute_progress_failed = false;
       try {
-        std::vector<std::unique_ptr<StagedInputs::ReadyEvent>> readiness;
-        for (const auto& batch : active) {
-          auto event = std::make_unique<StagedInputs::ReadyEvent>();
-          if (!batch->completed) {
-            common::check_cuda(cudaEventCreateWithFlags(&event->event, cudaEventDisableTiming),
-                               "create decode progress event");
-            // launch includes the statuses D2H; querying this event is sufficient
-            // to finalize without a stream wait, even when reports are disabled.
-            common::check_cuda(cudaEventRecord(event->event, batch->stream), "record decode progress");
-          }
-          readiness.push_back(std::move(event));
-        }
         const auto progress = [&] {
           for (std::size_t k = 0; k < active.size(); ++k) {
             if (active[k]->completion_submitted) continue;
             try {
-              if (!active[k]->completed) {
-                const auto status = cudaEventQuery(readiness[k]->event);
-                if (status == cudaErrorNotReady) continue;
-                common::check_cuda(status, "query decode progress");
+              auto& batch = *active[k];
+              if (!batch.completed) {
+                try {
+                  if (!nc::progress_decompress_device_buffers_batched(batch.decompress_pending,
+                                                                      batch.stream)) continue;
+                } catch (const std::exception& error) {
+                  if (!nc::is_probable_cuda_oom_exception(error)) throw;
+                  // Drain before reusing the failed pending stage's session controls.
+                  batch.decompress_pending = {};
+                  nc::clear_cuda_error_after_oom();
+                  const auto& item = current[k];
+                  nc::decompress_device_buffers_batched_with_oom_retry(
+                      batch.borrowed, batch.outputs, batch.sizes, execution.runs[item.run].options,
+                      batch.stream, &batch.retries, sessions[item.run]->low.get());
+                  batch.completed = true;
+                }
               }
               complete_restore(k, true);
               if (metrics) ++report.batch_planner.restore_progress_completions;
@@ -1096,6 +1153,7 @@ DecompressIntoTensorViewsResult decompress_tensors(const DecompressIntoTensorVie
   common::check_cuda(cudaStreamSynchronize(main.stream), "tensor restore completion");
   prefetch.complete();
   if (metrics) {
+    report.batch_planner.staging_peak_bytes = memory.staging_peak();
     report.batch_planner.output_staging_peak_bytes = memory.output_peak();
     prefetch.report(report.batch_planner);
     report.batch_planner.batch_estimate_evaluations = execution.estimate_evaluations;

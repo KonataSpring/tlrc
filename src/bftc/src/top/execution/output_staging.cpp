@@ -13,7 +13,7 @@ void OutputStaging::allocate(const std::vector<OutputTarget>& targets,
   for (auto group : groups) sizes.push_back(targets.at(group).staging_bytes);
   const auto layout = build_batch_arena_layout(sizes, planner::kInputStagingAlignment, "restore output staging");
   if (layout.bytes) {
-    buffer_ = allocate_batch_arena(layout, gpu, stream, reuse);
+    buffer_ = allocate_batch_arena(layout, gpu, stream, reuse, &memory);
     memory.observe(buffer_.ptr, buffer_.bytes, MemoryRole::OUTPUT);
   }
   for (std::size_t i = 0; i < groups.size(); ++i) {

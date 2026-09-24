@@ -14,22 +14,22 @@ namespace bftc::nvcomp_codec::low_level {
 
 inline void launch_low_level_compress_async(
     const CodecOptions& opts,
-    const CodecDeviceBufferOwner& d_input_ptrs,
-    const CodecDeviceBufferOwner& d_input_sizes,
+    const DeviceBuffer& d_input_ptrs,
+    const DeviceBuffer& d_input_sizes,
     std::size_t max_input_bytes,
     std::size_t num_chunks,
-    const CodecDeviceBufferOwner& d_temp,
+    const DeviceBuffer& d_temp,
     std::size_t temp_bytes,
-    const CodecDeviceBufferOwner& d_output_ptrs,
-    const CodecDeviceBufferOwner& d_output_sizes,
-    const CodecDeviceBufferOwner& d_statuses,
+    const DeviceBuffer& d_output_ptrs,
+    const DeviceBuffer& d_output_sizes,
+    const DeviceBuffer& d_statuses,
     cudaStream_t stream) {
   const void* const* input_ptrs =
-      reinterpret_cast<const void* const*>(d_input_ptrs.buf.ptr);
-  const size_t* input_sizes = static_cast<const size_t*>(d_input_sizes.buf.ptr);
-  void* const* output_ptrs = reinterpret_cast<void* const*>(d_output_ptrs.buf.ptr);
-  size_t* output_sizes = static_cast<size_t*>(d_output_sizes.buf.ptr);
-  nvcompStatus_t* statuses = static_cast<nvcompStatus_t*>(d_statuses.buf.ptr);
+      reinterpret_cast<const void* const*>(d_input_ptrs.ptr);
+  const size_t* input_sizes = static_cast<const size_t*>(d_input_sizes.ptr);
+  void* const* output_ptrs = reinterpret_cast<void* const*>(d_output_ptrs.ptr);
+  size_t* output_sizes = static_cast<size_t*>(d_output_sizes.ptr);
+  nvcompStatus_t* statuses = static_cast<nvcompStatus_t*>(d_statuses.ptr);
   switch (opts.algorithm) {
     case CodecAlgorithm::ANS:
       check_nvcomp(
@@ -38,7 +38,7 @@ inline void launch_low_level_compress_async(
               input_sizes,
               max_input_bytes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               output_ptrs,
               output_sizes,
@@ -54,7 +54,7 @@ inline void launch_low_level_compress_async(
               input_sizes,
               max_input_bytes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               output_ptrs,
               output_sizes,
@@ -70,7 +70,7 @@ inline void launch_low_level_compress_async(
               input_sizes,
               max_input_bytes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               output_ptrs,
               output_sizes,
@@ -86,7 +86,7 @@ inline void launch_low_level_compress_async(
               input_sizes,
               max_input_bytes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               output_ptrs,
               output_sizes,
@@ -102,7 +102,7 @@ inline void launch_low_level_compress_async(
               input_sizes,
               max_input_bytes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               output_ptrs,
               output_sizes,
@@ -118,7 +118,7 @@ inline void launch_low_level_compress_async(
               input_sizes,
               max_input_bytes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               output_ptrs,
               output_sizes,
@@ -134,7 +134,7 @@ inline void launch_low_level_compress_async(
               input_sizes,
               max_input_bytes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               output_ptrs,
               output_sizes,
@@ -150,7 +150,7 @@ inline void launch_low_level_compress_async(
               input_sizes,
               max_input_bytes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               output_ptrs,
               output_sizes,
@@ -166,25 +166,25 @@ inline void launch_low_level_compress_async(
 
 inline void launch_low_level_decompress_async(
     const CodecOptions& opts,
-    const CodecDeviceBufferOwner& d_comp_ptrs,
-    const CodecDeviceBufferOwner& d_comp_sizes,
-    const CodecDeviceBufferOwner& d_uncomp_ptrs,
-    const CodecDeviceBufferOwner& d_uncomp_sizes,
-    const CodecDeviceBufferOwner& d_actual_uncomp_sizes,
+    const DeviceBuffer& d_comp_ptrs,
+    const DeviceBuffer& d_comp_sizes,
+    const DeviceBuffer& d_uncomp_ptrs,
+    const DeviceBuffer& d_uncomp_sizes,
+    const DeviceBuffer& d_actual_uncomp_sizes,
     std::size_t max_uncompressed_chunk_bytes,
     std::size_t num_chunks,
-    const CodecDeviceBufferOwner& d_temp,
+    const DeviceBuffer& d_temp,
     std::size_t temp_bytes,
-    const CodecDeviceBufferOwner& d_statuses,
+    const DeviceBuffer& d_statuses,
     cudaStream_t stream) {
   const void* const* comp_ptrs =
-      reinterpret_cast<const void* const*>(d_comp_ptrs.buf.ptr);
-  const size_t* comp_sizes = static_cast<const size_t*>(d_comp_sizes.buf.ptr);
-  void* const* uncomp_ptrs = reinterpret_cast<void* const*>(d_uncomp_ptrs.buf.ptr);
-  const size_t* uncomp_sizes = static_cast<const size_t*>(d_uncomp_sizes.buf.ptr);
+      reinterpret_cast<const void* const*>(d_comp_ptrs.ptr);
+  const size_t* comp_sizes = static_cast<const size_t*>(d_comp_sizes.ptr);
+  void* const* uncomp_ptrs = reinterpret_cast<void* const*>(d_uncomp_ptrs.ptr);
+  const size_t* uncomp_sizes = static_cast<const size_t*>(d_uncomp_sizes.ptr);
   size_t* actual_uncomp_sizes =
-      static_cast<size_t*>(d_actual_uncomp_sizes.buf.ptr);
-  nvcompStatus_t* statuses = static_cast<nvcompStatus_t*>(d_statuses.buf.ptr);
+      static_cast<size_t*>(d_actual_uncomp_sizes.ptr);
+  nvcompStatus_t* statuses = static_cast<nvcompStatus_t*>(d_statuses.ptr);
   switch (opts.algorithm) {
     case CodecAlgorithm::ANS:
       check_nvcomp(
@@ -194,7 +194,7 @@ inline void launch_low_level_decompress_async(
               uncomp_sizes,
               actual_uncomp_sizes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               uncomp_ptrs,
               make_low_level_ans_decompress_opts(opts),
@@ -210,7 +210,7 @@ inline void launch_low_level_decompress_async(
               uncomp_sizes,
               actual_uncomp_sizes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               uncomp_ptrs,
               make_low_level_bitcomp_decompress_opts(opts),
@@ -226,7 +226,7 @@ inline void launch_low_level_decompress_async(
               uncomp_sizes,
               actual_uncomp_sizes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               uncomp_ptrs,
               make_low_level_cascaded_decompress_opts(opts),
@@ -242,7 +242,7 @@ inline void launch_low_level_decompress_async(
               uncomp_sizes,
               actual_uncomp_sizes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               uncomp_ptrs,
               make_low_level_deflate_decompress_opts(opts),
@@ -258,7 +258,7 @@ inline void launch_low_level_decompress_async(
               uncomp_sizes,
               actual_uncomp_sizes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               uncomp_ptrs,
               make_low_level_gdeflate_decompress_opts(opts),
@@ -274,7 +274,7 @@ inline void launch_low_level_decompress_async(
               uncomp_sizes,
               actual_uncomp_sizes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               uncomp_ptrs,
               make_low_level_lz4_decompress_opts(opts),
@@ -290,7 +290,7 @@ inline void launch_low_level_decompress_async(
               uncomp_sizes,
               actual_uncomp_sizes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               uncomp_ptrs,
               make_low_level_snappy_decompress_opts(opts),
@@ -306,7 +306,7 @@ inline void launch_low_level_decompress_async(
               uncomp_sizes,
               actual_uncomp_sizes,
               num_chunks,
-              d_temp.buf.ptr,
+              d_temp.ptr,
               temp_bytes,
               uncomp_ptrs,
               make_low_level_zstd_decompress_opts(opts),

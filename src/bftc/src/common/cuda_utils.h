@@ -4,6 +4,7 @@
 #include "common/workspace_pool.h"
 
 #include <vector>
+#include <limits>
 
 namespace bftc::common {
 
@@ -198,6 +199,21 @@ struct DeviceBufferOwner {
 
   DeviceBufferOwner(std::size_t nbytes, int alloc_device, bool use_workspace_pool)
       : DeviceBufferOwner(nbytes, alloc_device, nullptr, use_workspace_pool) {}
+
+  static DeviceBufferOwner make_reusable_stream_allocation(
+      std::size_t nbytes, int alloc_device, cudaStream_t alloc_stream,
+      std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) {
+    DeviceBufferOwner out;
+    out.device = alloc_device;
+    out.stream = alloc_stream;
+    out.pooled_alloc = true;
+    if (nbytes) {
+      const auto buffer = acquire_workspace_reuse_buffer(alloc_device, nbytes, alloc_stream, true, max_bytes);
+      out.ptr = buffer.ptr;
+      out.bytes = buffer.bytes;
+    }
+    return out;
+  }
 
   // Allocate in stream order while retaining a stream-independent release
   // contract. The caller must complete all uses before this owner is

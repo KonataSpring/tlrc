@@ -116,6 +116,7 @@ struct SchedulerOptions {
   //   acquire from the workspace buffer pool, release with the producing stream,
   //   and keep final package payloads outside the pool.
   // It does not change package ownership or make final EXP/SM payloads reusable.
+  // Completed input windows may be cached (two windows at the effective size).
   int workspace_reuse = 0;
   // Opt-in pinned HOST allocations for library-owned HOST compression package
   // payloads. External caller-provided HOST buffers are never registered or
@@ -200,6 +201,17 @@ struct CompressionPackage {
   OwnedBuffer exp_payload;
   OwnedBuffer sm_payload;
   CompressionPackageMeta meta;
+};
+
+// A borrowed in-memory section range. Offsets address the logical EXP/SM
+// sections in metadata; each stored tensor field must fit in one segment.
+// buffer.owner, when supplied, is retained through synchronous completion.
+// Registration fields describe host DMA boundaries, not a storage format.
+struct PayloadSegment {
+  std::size_t offset = 0;
+  OwnedBuffer buffer;
+  std::size_t host_registration_offset = 0;
+  std::size_t host_registration_bytes = 0;
 };
 
 // Canonical BFTCPK01 container layout. The container is always laid out as
@@ -409,6 +421,8 @@ struct BatchPlannerReport {
   std::size_t prefetch_deferred_count = 0;
   std::size_t pinned_staging_peak_bytes = 0;
   std::size_t staging_peak_bytes = 0;
+  std::size_t output_d2h_bytes = 0;
+  std::size_t output_d2h_calls = 0;
   std::size_t output_staging_peak_bytes = 0;
   std::size_t restore_progress_completions = 0;
   std::size_t restore_decode_lease_release_count = 0;
@@ -512,6 +526,21 @@ struct CompressTensorViewsResult {
   std::optional<LibraryRunReport> report;
 };
 
+// Allocated after actual encoded sizes are known. Destinations are HOST-only;
+// omitted tensors must be explicitly discarded. The allocator owns admission.
+struct PayloadDestinations {
+  std::vector<PayloadSegment> exp_segments;
+  std::vector<PayloadSegment> sm_segments;
+  std::vector<std::size_t> discarded_tensor_indices;
+};
+using PayloadSegmentAllocator = std::function<PayloadDestinations(const CompressionPackageMeta&)>;
+struct CompressToSegmentsResult {
+  CompressionPackageMeta meta;
+  std::optional<LibraryRunReport> report;
+};
+CompressToSegmentsResult tensors_split_compress_to_segments(
+    const CompressTensorViewsRequest&, const PayloadSegmentAllocator&);
+
 struct DecompressSelection {
   std::vector<std::string> tensor_names;
   std::vector<std::string> layer_names;
@@ -525,6 +554,9 @@ struct DecompressIntoTensorViewsRequest {
   // from each output ptr. The library stages HOST inputs/outputs to DEVICE when
   // required by the execution path.
   CompressionPackage package;
+  // Use either the flat buffer or segments for each section, never both.
+  std::vector<PayloadSegment> exp_segments;
+  std::vector<PayloadSegment> sm_segments;
   std::vector<TensorOutputView> outputs;
   DecompressSelection selection{};
 
@@ -694,8 +726,8 @@ PackageSaveResult save_compression_package_to_file(
     const std::string& package_path,
     const PackageSaveOptions& opts = PackageSaveOptions{});
 
-// Drain and free the library's internal workspace buffer pool while CUDA is
-// still alive. The public name is kept for API compatibility. Recommended for
+// Drain and free cached device workspaces, pinned codec controls and input windows
+// while CUDA is still alive. Call only at a quiescent boundary. Recommended for
 // callers that opt in to workspace_reuse=1 and want deterministic teardown
 // (e.g., register via std::atexit before the CUDA runtime is destroyed). It is
 // safe to call even when no buffers are cached.

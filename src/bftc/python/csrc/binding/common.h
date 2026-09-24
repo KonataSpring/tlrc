@@ -60,6 +60,17 @@ struct PyCompressionPackage {
   CompressionPackageMeta meta;
 };
 
+struct PyPayloadSegment {
+  torch::Tensor buffer;
+  std::size_t offset = 0;
+  std::size_t host_registration_offset = 0;
+  std::size_t host_registration_bytes = 0;
+};
+struct PyPayloadDestinations {
+  std::vector<PyPayloadSegment> exp_segments, sm_segments;
+  std::vector<std::size_t> discarded_tensor_indices;
+};
+
 struct PyTorchPackageBufferState {
   torch::Tensor exp_payload;
   torch::Tensor sm_payload;
@@ -152,7 +163,7 @@ CompressBindingResult compress_entries_to_package(
     const SchedulerOptions& scheduler_opts,
     MemoryLocation output_location,
     bool generate_report,
-    CompressionMode compression_mode);
+    CompressionMode compression_mode, const py::object& destination_allocator = py::none());
 
 py::list decompress_package_to_entries(
     const PyCompressionPackage& package,
@@ -161,6 +172,11 @@ py::list decompress_package_to_entries(
     const SchedulerOptions& scheduler_opts,
     bool generate_report,
     std::optional<LibraryRunReport>* report_out);
+
+py::list decompress_segments_to_entries(
+    const CompressionPackageMeta&, const std::vector<PyPayloadSegment>&,
+    const std::vector<PyPayloadSegment>&, const DecompressSelection&, const py::object&,
+    const SchedulerOptions&, bool, std::optional<LibraryRunReport>*);
 
 template <typename Enum>
 void bind_basic_enum(

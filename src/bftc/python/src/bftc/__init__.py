@@ -23,9 +23,11 @@ from .torch_api import (
     serialize_compression_package_container_prefix,
     serialize_compression_package_meta_binary,
     tensors_decompress_merge,
+    tensors_decompress_merge_segments,
     tensors_split_compress,
+    tensors_split_compress_to_segments,
 )
-from .types import CompressionResult, DecompressionResult, TensorEntry
+from .types import CompressionResult, DecompressionResult, SegmentedCompressionResult, TensorEntry
 
 CodecAlgorithm = _C.CodecAlgorithm
 CompressionMode = _C.CompressionMode
@@ -52,6 +54,8 @@ PackageSaveResult = _C.PackageSaveResult
 PackageLoadStagingMemory = _C.PackageLoadStagingMemory
 DecompressSelection = _C.DecompressSelection
 CompressionPackage = _C.CompressionPackage
+PayloadSegment = _C.PayloadSegment
+PayloadDestinations = _C.PayloadDestinations
 CompressionPackageMeta = _C.CompressionPackageMeta
 CompressionPackageContainerInfo = _C.CompressionPackageContainerInfo
 TensorPartDescriptor = _C.TensorPartDescriptor
@@ -66,6 +70,9 @@ shutdown_workspace_pool = _C.shutdown_workspace_pool
 
 
 __all__ = [
+    "PayloadDestinations",
+    "SegmentedCompressionResult",
+    "tensors_split_compress_to_segments",
     "shutdown_workspace_pool",
     "ANSCompressionType",
     "BitcompAlgorithm",
@@ -81,6 +88,8 @@ __all__ = [
     "CodecOptions",
     "CodecRuntimeInfo",
     "CompressionPackage",
+    "PayloadSegment",
+    "tensors_decompress_merge_segments",
     "CompressionPackageContainerInfo",
     "CompressionPackageMeta",
     "CompressionResult",

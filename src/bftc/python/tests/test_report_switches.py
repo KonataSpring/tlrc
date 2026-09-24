@@ -96,8 +96,14 @@ def test_generate_report_true_populates_planner_and_scratch_fields(mode, budget_
             assert planner.estimated_global_peak_exceeds_budget
             assert all(count == 1 for count in planner.round_planned_active_stream_counts)
             for batch in planner.executed_batches:
-                assert batch.tensor_count == 1
-                assert len(batch.tensor_indices) == 1
+                assert batch.tensor_count == len(batch.tensor_indices)
+                assert batch.tensor_count >= 1
+                if batch.tensor_count > 1:
+                    # Retained control capacity can admit multiple DIRECT
+                    # restores with zero additional scratch, even when the
+                    # soft budget is already exhausted by retained buffers.
+                    assert not compression and mode == "direct"
+                    assert batch.actual_scratch_allocation_count == 0
                 assert batch.estimated_variable_bytes == max(
                     batch.estimated_split_phase_bytes, batch.estimated_codec_phase_bytes,
                     batch.estimated_pack_phase_bytes, batch.estimated_compact_phase_bytes)

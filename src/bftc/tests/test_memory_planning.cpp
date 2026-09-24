@@ -9,6 +9,7 @@
 #include "nvcomp_codec/low_level/utils.h"
 #include <algorithm>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -29,6 +30,14 @@ void require(bool ok, const char* why) {
 }
 
 void pure_checks() {
+  require(pl::reusable_capacity_limit(120, 1000) == 180, "reuse surplus is capped at 50 percent");
+  require(pl::reusable_capacity_limit(120, 8) == 128, "planner headroom clips surplus");
+  require(pl::reusable_capacity_limit(3, 99) == 4, "odd byte thresholds round down");
+  require(pl::reusable_capacity_limit(0, 99) == 0, "empty allocation has no surplus");
+  require(pl::reusable_capacity_limit(std::numeric_limits<std::size_t>::max(), 99) ==
+          std::numeric_limits<std::size_t>::max(), "surplus arithmetic cannot overflow");
+  require(pl::reuse_surplus_budget(100, 101, 0) == 0 &&
+          pl::reuse_surplus_budget(100, 30, 80) == 0, "soft overflow grants no optional capacity");
   require(common::constrained_host_available(100, 80, 30) == 50, "cgroup headroom limits available RAM");
   require(common::constrained_host_available(100, 80, 90) == 0, "over-limit cgroup has no headroom");
   require(pl::input_staging_bytes(0) == 0 && pl::input_staging_bytes(1) == 256 &&
@@ -44,6 +53,24 @@ void pure_checks() {
   memory.variable_bytes = memory.non_workspace_variable_bytes = 40;
   plan.batches = {{0, {0, 1, memory}, {0}}, {1, {0, 1, memory}, {1}}};
   pl::RuntimeMemorySnapshot state{100, 30, {{}, {}}};
+  {
+    pl::BatchAdmission admitted;
+    admitted.batches = {plan.batches[0]};
+    admitted.additional_bytes = 40;
+    auto grant = pl::round_reuse_surplus(plan, state, admitted, 0, nullptr);
+    require(grant == 30, "current batch necessities precede optional cached surplus");
+    auto next = plan.batches[1];
+    next.staging_bytes = 20;
+    require(pl::round_reuse_surplus(plan, state, admitted, 0, &next) == 10,
+            "next input upload is reserved before reuse surplus");
+    next.range.breakdown.variable_bytes = next.range.breakdown.non_workspace_variable_bytes = 65;
+    require(pl::round_reuse_surplus(plan, state, admitted, 0, &next) == 5,
+            "prefetched batch future compute also constrains surplus");
+    state.free_bytes = 40;
+    require(pl::round_reuse_surplus(plan, state, admitted, 0, nullptr) == 30,
+            "already allocated cache capacity does not subtract new free-memory bytes");
+    state.free_bytes = 100;
+  }
   {
     auto split_plan = plan;
     split_plan.budget = 70;
@@ -269,6 +296,9 @@ void gpu_checks() {
   free_compression_package(host_owned.package);
   req.package_buffer_allocator = {};
   {
+    // Exercise a genuine cold allocation failure, not a hit in a workspace
+    // cached by an earlier test. Live buffers are not affected by shutdown.
+    common::shutdown_workspace_reuse_pool();
     std::vector<float> first(16385, 1.25f);
     std::vector<std::uint16_t> next(1003, 0x3c00);
     CompressTensorViewsRequest pipeline;

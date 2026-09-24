@@ -239,6 +239,14 @@ void decompress_device_buffers_batched_with_oom_retry(
 
 namespace bftc::nvcomp_codec {
 
+bool progress_decompress_device_buffers_batched(
+    PendingBatchedDecompression& pending, cudaStream_t stream) {
+  if (!pending.impl) throw_invalid("empty pending decompress state");
+  auto& impl = *std::static_pointer_cast<PendingBatchedDecompressionImpl>(pending.impl);
+  if (impl.completed_sync) return true;
+  return low_level::progress_decompress_device_buffers_batched_low_level(impl, stream, false);
+}
+
 PendingBatchedDecompression launch_decompress_device_buffers_batched(
     const BatchedCompressedBuffer& compressed,
     const std::vector<BatchedOutputBufferView>& outputs,

@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <limits>
 
 namespace bftc::common {
 
@@ -33,7 +34,9 @@ struct WorkspaceReusePoolStats {
 DeviceBuffer acquire_workspace_reuse_buffer(
     int device,
     std::size_t min_bytes,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    bool stream_ordered_miss = false,
+    std::size_t max_bytes = std::numeric_limits<std::size_t>::max());
 void register_workspace_reuse_buffer(const DeviceBuffer& buf, int device);
 void release_workspace_reuse_buffer(
     DeviceBuffer& buf,

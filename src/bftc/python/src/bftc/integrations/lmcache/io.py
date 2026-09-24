@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import bftc as _bftc
 if TYPE_CHECKING:
-    from .package import BftcBlobParts
+    from .package import BftcBlobLayout
 
 def _flat_byte_tensor(tensor: torch.Tensor, *, role: str) -> torch.Tensor:
     if tensor.dtype != torch.uint8:
@@ -25,51 +25,22 @@ def _copy_bytes_to_flat_tensor(flat: torch.Tensor, offset: int, payload: bytes) 
     return end
 
 
-def _write_blob_parts_to_flat_tensor(
-    flat: torch.Tensor,
-    parts: BftcBlobParts,
-    *,
-    external_stream: int | None = None,
-    gpu: int | None = None,
-) -> int:
-    flat = _flat_byte_tensor(flat, role="blob destination")
-    if parts.serialized_size > flat.numel():
-        raise ValueError(
-            f"bftc blob requires {parts.serialized_size} bytes, "
-            f"but destination has {flat.numel()} bytes"
-        )
-    offset = _copy_bytes_to_flat_tensor(flat, 0, parts.prefix)
-    for payload in (parts.exp_payload, parts.sm_payload):
-        payload_flat = _flat_byte_tensor(payload, role="blob payload")
-        end = offset + payload_flat.numel()
-        # CUDA payloads are written with an async D2H copy enqueued on the
-        # caller-provided stream. The caller must synchronize that same stream
-        # (see BftcBlobCodec.synchronize_external_stream) before
-        # publishing the blob.
-        if payload_flat.is_cuda and external_stream is not None:
-            payload_gpu = int(payload_flat.get_device())
-            if gpu is not None and payload_gpu != int(gpu):
-                raise ValueError(
-                    "bftc blob payload device does not match the "
-                    f"configured GPU: cuda:{payload_gpu} vs cuda:{int(gpu)}"
-                )
-            device = torch.device(
-                "cuda",
-                payload_gpu,
-            )
-            ext_stream = torch.cuda.ExternalStream(int(external_stream), device=device)
-            with torch.cuda.device(device), torch.cuda.stream(ext_stream):
-                flat[offset:end].copy_(payload_flat, non_blocking=True)
-        else:
-            flat[offset:end].copy_(
-                payload_flat,
-                # Without an explicit stream handle there is no completion
-                # contract for an asynchronous D2H. Keep this fallback
-                # blocking so the payload can be released safely on return.
-                non_blocking=False,
-            )
-        offset = end
-    return int(offset)
+def prepare_blob_destination(tensor: torch.Tensor, layout: BftcBlobLayout,
+                             host_transfer: tuple[int, int]) -> list[Any | None]:
+    """Write CPU metadata and expose final HOST fields without payload copies."""
+    flat = _flat_byte_tensor(tensor, role="blob destination")
+    if flat.is_cuda:
+        raise ValueError("blob destination must reside on CPU")
+    if flat.numel() < layout.serialized_size:
+        raise ValueError("bftc blob exceeds destination capacity")
+    offset = _copy_bytes_to_flat_tensor(flat, 0, layout.prefix)
+    segments = []
+    for logical_offset, size in ((layout.exp_offset, layout.exp_bytes),
+                                 (layout.sm_offset, layout.sm_bytes)):
+        segments.append(_bftc.PayloadSegment(flat[offset:offset + size], logical_offset,
+                                             host_transfer[0] + offset, host_transfer[1]) if size else None)
+        offset += size
+    return segments
 
 
 def _declared_blob_size(src_tensor: torch.Tensor) -> int:
@@ -86,12 +57,3 @@ def _parse_blob_views(
     exp_payload = flat[int(info.exp_offset) : int(info.exp_offset + info.exp_bytes)]
     sm_payload = flat[int(info.sm_offset) : int(info.sm_offset + info.sm_bytes)]
     return info.meta, exp_payload, sm_payload
-
-
-
-def synchronize_external_stream(external_stream: int, gpu: int) -> None:
-    """Wait for all copies on the caller's CUDA stream."""
-    if external_stream <= 0:
-        raise ValueError("external_stream must be a non-zero CUDA stream handle")
-    device = torch.device("cuda", gpu)
-    torch.cuda.ExternalStream(int(external_stream), device=device).synchronize()

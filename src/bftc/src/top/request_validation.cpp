@@ -8,6 +8,7 @@
 #include "nvcomp_codec/common/option_domains.h"
 #include "top/option_domains.h"
 #include "common/memory.h"
+#include "top/package/segments.h"
 #include <algorithm>
 #include <unordered_map>
 namespace bftc::top {
@@ -168,23 +169,10 @@ void validate_decompress_into_tensor_views_request(
   validate_decompress_selection(req.selection);
   package::validate_compression_package_meta(req.package.meta);
 
-  (void)common::detect_memory_location(
-      req.package.exp_payload.ptr,
-      req.package.exp_payload.bytes,
-      "package.exp_payload.ptr",
-      req.split_merge_opts.gpu);
-  (void)common::detect_memory_location(
-      req.package.sm_payload.ptr,
-      req.package.sm_payload.bytes,
-      "package.sm_payload.ptr",
-      req.split_merge_opts.gpu);
-
-  if (req.package.exp_payload.bytes < req.package.meta.exp_payload_bytes) {
-    common::throw_invalid("package.exp_payload.bytes is smaller than meta.exp_payload_bytes");
-  }
-  if (req.package.sm_payload.bytes < req.package.meta.sm_payload_bytes) {
-    common::throw_invalid("package.sm_payload.bytes is smaller than meta.sm_payload_bytes");
-  }
+  package::validate_payload_source(req.package.exp_payload, req.exp_segments,
+                                   req.package.meta.exp_payload_bytes, req.split_merge_opts.gpu);
+  package::validate_payload_source(req.package.sm_payload, req.sm_segments,
+                                   req.package.meta.sm_payload_bytes, req.split_merge_opts.gpu);
 
   validate_unique_tensor_indices(req.outputs, "tensors_decompress_merge");
   for (const auto& output : req.outputs) {
@@ -205,6 +193,8 @@ void validate_decompress_into_tensor_views_request(
 
   for (const auto& prepared_task : prepared.plan->tasks) {
     const auto& desc = prepared_task.desc;
+    (void)package::resolve_payload_span(req, desc, PackagePayloadKind::EXP);
+    (void)package::resolve_payload_span(req, desc, PackagePayloadKind::SM);
     const auto it = outputs_by_index.find(desc.tensor_index);
     if (it == outputs_by_index.end()) {
       common::throw_invalid(

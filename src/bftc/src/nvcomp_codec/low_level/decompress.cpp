@@ -181,84 +181,24 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_low_level(
 
   const std::size_t num_chunks = descriptor_stats.num_chunks;
   impl->low_level_num_chunks = num_chunks;
-  const std::size_t pointer_table_bytes = checked_size_mul(
-      num_chunks,
-      sizeof(void*),
-      "LOW_LEVEL decompression pointer table bytes");
-  const std::size_t size_table_bytes = checked_size_mul(
-      num_chunks,
-      sizeof(std::size_t),
-      "LOW_LEVEL decompression size table bytes");
-  const std::size_t status_table_bytes = checked_size_mul(
-      num_chunks,
-      sizeof(nvcompStatus_t),
-      "LOW_LEVEL decompression status table bytes");
   const std::size_t temp_bytes = low_level_decompress_temp_bytes(
       opts.codec_opts,
       num_chunks,
       descriptor_stats.max_uncompressed_chunk_bytes,
       descriptor_stats.total_uncompressed_bytes);
 
-  LowLevelHostDescriptorViews host_descriptors;
-  CodecDeviceBufferOwner* d_comp_ptrs = nullptr;
-  CodecDeviceBufferOwner* d_comp_sizes = nullptr;
-  CodecDeviceBufferOwner* d_uncomp_ptrs = nullptr;
-  CodecDeviceBufferOwner* d_uncomp_sizes = nullptr;
-  CodecDeviceBufferOwner* d_actual_uncomp_sizes = nullptr;
-  CodecDeviceBufferOwner* d_statuses = nullptr;
-  CodecDeviceBufferOwner* d_temp = nullptr;
+  auto& controls = session ? session->controls_ : impl->low_level_owned_controls;
   if (session != nullptr) {
-    session->ensure_workspace(
-        num_chunks,
-        descriptor_stats.max_uncompressed_chunk_bytes,
-        temp_bytes,
-        false,
-        scratch_stats);
-    d_comp_ptrs = &session->d_input_ptrs_;
-    d_comp_sizes = &session->d_input_sizes_;
-    d_uncomp_ptrs = &session->d_output_ptrs_;
-    d_uncomp_sizes = &session->d_output_sizes_;
-    d_actual_uncomp_sizes = &session->d_actual_uncomp_sizes_;
-    d_statuses = &session->d_statuses_;
-    d_temp = &session->d_temp_;
-    host_descriptors.input_ptrs = session->h_input_ptrs_;
-    host_descriptors.input_sizes = session->h_input_sizes_;
-    host_descriptors.output_ptrs = session->h_output_ptrs_;
-    host_descriptors.output_sizes = session->h_descriptor_output_sizes_;
-    impl->low_level_h_statuses_ptr = session->h_statuses_ptr_;
+    session->ensure_workspace(num_chunks, descriptor_stats.max_uncompressed_chunk_bytes,
+                              temp_bytes, false, scratch_stats);
   } else {
-    impl->low_level_owned_descriptors.emplace(
-        low_level_descriptor_slab_bytes(num_chunks));
-    host_descriptors =
-        bind_low_level_descriptor_views(*impl->low_level_owned_descriptors, num_chunks);
-    record_scratch_allocation(scratch_stats, pointer_table_bytes);
-    impl->low_level_owned_comp_ptrs.emplace(pointer_table_bytes, stream, true);
-    record_scratch_allocation(scratch_stats, size_table_bytes);
-    impl->low_level_owned_comp_sizes.emplace(size_table_bytes, stream, true);
-    record_scratch_allocation(scratch_stats, pointer_table_bytes);
-    impl->low_level_owned_uncomp_ptrs.emplace(pointer_table_bytes, stream, true);
-    record_scratch_allocation(scratch_stats, size_table_bytes);
-    impl->low_level_owned_uncomp_sizes.emplace(size_table_bytes, stream, true);
-    record_scratch_allocation(scratch_stats, size_table_bytes);
-    impl->low_level_owned_actual_uncomp_sizes.emplace(
-        size_table_bytes,
-        stream,
-        true);
-    record_scratch_allocation(scratch_stats, status_table_bytes);
-    impl->low_level_owned_statuses.emplace(status_table_bytes, stream, true);
+    controls.ensure(num_chunks, impl->device, stream, opts.workspace_reuse != 0, scratch_stats);
     record_scratch_allocation(scratch_stats, temp_bytes);
     impl->low_level_owned_temp.emplace(temp_bytes, stream, true);
-    d_comp_ptrs = &*impl->low_level_owned_comp_ptrs;
-    d_comp_sizes = &*impl->low_level_owned_comp_sizes;
-    d_uncomp_ptrs = &*impl->low_level_owned_uncomp_ptrs;
-    d_uncomp_sizes = &*impl->low_level_owned_uncomp_sizes;
-    d_actual_uncomp_sizes = &*impl->low_level_owned_actual_uncomp_sizes;
-    d_statuses = &*impl->low_level_owned_statuses;
-    d_temp = &*impl->low_level_owned_temp;
-    impl->low_level_h_statuses = PinnedByteBuffer(status_table_bytes);
-    impl->low_level_h_statuses_ptr =
-        static_cast<nvcompStatus_t*>(impl->low_level_h_statuses.ptr);
   }
+  auto host_descriptors = controls.host_views();
+  impl->low_level_h_statuses_ptr = controls.host_statuses();
+  const auto& temp = session ? session->d_temp_.buf : impl->low_level_owned_temp->buf;
 
   const LowLevelDecompressDescriptorStats populated_descriptor_stats =
       build_low_level_decompress_descriptors(
@@ -279,89 +219,87 @@ PendingBatchedDecompression launch_decompress_device_buffers_batched_low_level(
         "LOW_LEVEL decompress descriptor planning invariant failed");
   }
 
-  validate_codec_buffer_alignment(d_temp->buf.ptr, temp_bytes, alignment.temp, "codec decompression temp");
-  check_cuda(
-      cudaMemcpyAsync(
-          d_comp_ptrs->buf.ptr,
-          host_descriptors.input_ptrs,
-          pointer_table_bytes,
-          cudaMemcpyHostToDevice,
-          stream),
-      "cudaMemcpyAsync failed for LOW_LEVEL decompress comp pointers");
-  check_cuda(
-      cudaMemcpyAsync(
-          d_comp_sizes->buf.ptr,
-          host_descriptors.input_sizes,
-          size_table_bytes,
-          cudaMemcpyHostToDevice,
-          stream),
-      "cudaMemcpyAsync failed for LOW_LEVEL decompress comp sizes");
-  check_cuda(
-      cudaMemcpyAsync(
-          d_uncomp_ptrs->buf.ptr,
-          host_descriptors.output_ptrs,
-          pointer_table_bytes,
-          cudaMemcpyHostToDevice,
-          stream),
-      "cudaMemcpyAsync failed for LOW_LEVEL decompress uncomp pointers");
-  check_cuda(
-      cudaMemcpyAsync(
-          d_uncomp_sizes->buf.ptr,
-          host_descriptors.output_sizes,
-          size_table_bytes,
-          cudaMemcpyHostToDevice,
-          stream),
-      "cudaMemcpyAsync failed for LOW_LEVEL decompress uncomp sizes");
-
-  launch_low_level_decompress_async(
-      opts.codec_opts,
-      *d_comp_ptrs,
-      *d_comp_sizes,
-      *d_uncomp_ptrs,
-      *d_uncomp_sizes,
-      *d_actual_uncomp_sizes,
-      descriptor_stats.max_uncompressed_chunk_bytes,
-      num_chunks,
-      *d_temp,
-      temp_bytes,
-      *d_statuses,
-      stream);
-  check_cuda(
-      cudaMemcpyAsync(
-          impl->low_level_h_statuses_ptr,
-          d_statuses->buf.ptr,
-          status_table_bytes,
-          cudaMemcpyDeviceToHost,
-          stream),
-      "cudaMemcpyAsync failed for LOW_LEVEL decompress statuses");
+  validate_codec_buffer_alignment(temp.ptr, temp_bytes, alignment.temp, "codec decompression temp");
+  // Descriptors and failure statuses have one owner and one ordered H2D.
+  controls.upload_decompress();
+  const auto required_temp_bytes = low_level_decompress_temp_bytes_sync(
+      opts.codec_opts, static_cast<const void* const*>(controls.input_ptrs().ptr),
+      static_cast<const std::size_t*>(controls.input_sizes().ptr), num_chunks,
+      descriptor_stats.max_uncompressed_chunk_bytes, descriptor_stats.total_uncompressed_bytes,
+      static_cast<nvcompStatus_t*>(controls.statuses().ptr), stream);
+  if (required_temp_bytes > temp_bytes)
+    throw_runtime("codec preflight workspace exceeds the planned upper bound");
+  controls.download_statuses();
+  impl->max_chunk_bytes = descriptor_stats.max_uncompressed_chunk_bytes;
+  impl->temp_bytes = temp_bytes;
+  check_cuda(cudaEventCreateWithFlags(&impl->ready_event, cudaEventDisableTiming),
+             "create codec stage completion event");
+  check_cuda(cudaEventRecord(impl->ready_event, stream), "record codec preflight completion");
 
   PendingBatchedDecompression pending;
   pending.impl = std::move(impl);
   return pending;
 }
 
-void finalize_decompress_device_buffers_batched_low_level(
+bool progress_decompress_device_buffers_batched_low_level(
     PendingBatchedDecompressionImpl& impl,
     cudaStream_t stream,
+    bool wait,
     bool stream_already_synchronized) {
-  if (!impl.low_level_pending) {
-    return;
-  }
-  if (impl.low_level_num_chunks == 0) {
+  if (stream != impl.stream) throw_invalid("pending decompression stream mismatch");
+  if (impl.finalized) return true;
+  if (!impl.low_level_pending || impl.low_level_num_chunks == 0) {
     impl.finalized = true;
-    return;
+    impl.stage = DecompressionStage::COMPLETE;
+    return true;
   }
-  if (!stream_already_synchronized) {
-    check_cuda(cudaStreamSynchronize(stream), "LOW_LEVEL decompression sync failed");
+  auto& controls = impl.low_level_session ? impl.low_level_session->controls_ : impl.low_level_owned_controls;
+  for (;;) {
+    if (!stream_already_synchronized) {
+      if (wait) {
+        check_cuda(cudaEventSynchronize(impl.ready_event), "complete codec decode stage");
+      } else {
+        const auto status = cudaEventQuery(impl.ready_event);
+        if (status == cudaErrorNotReady) return false;
+        check_cuda(status, "query codec decode stage");
+      }
+    }
+    // Host status storage may only be read/recycled after its DMA completed.
+    controls.complete_host_transfer();
+    check_low_level_statuses(impl.low_level_h_statuses_ptr, impl.low_level_num_chunks);
+    switch (impl.stage) {
+      case DecompressionStage::PREFLIGHT: {
+        const auto& temp = impl.low_level_session ? impl.low_level_session->d_temp_.buf
+                                                : impl.low_level_owned_temp->buf;
+        launch_low_level_decompress_async(
+            impl.low_level_opts.codec_opts, controls.input_ptrs(), controls.input_sizes(),
+            controls.output_ptrs(), controls.output_sizes(), controls.actual_sizes(),
+            impl.max_chunk_bytes, impl.low_level_num_chunks, temp, impl.temp_bytes,
+            controls.statuses(), stream);
+        controls.download_statuses();
+        check_cuda(cudaEventRecord(impl.ready_event, stream), "record codec decode completion");
+        impl.stage = DecompressionStage::DECODE;
+        // Readiness of preflight is never evidence of decode completion.
+        if (!wait) return false;
+        stream_already_synchronized = false;
+        break;
+      }
+      case DecompressionStage::DECODE: {
+        ScratchStats* scratch = impl.low_level_opts.collect_scratch_metrics ? &impl.low_level_scratch : nullptr;
+        record_owned_decompression_scratch_frees(impl, scratch);
+        impl.stage = DecompressionStage::COMPLETE;
+        impl.finalized = true;
+        return true;
+      }
+      case DecompressionStage::COMPLETE:
+        return true;
+    }
   }
+}
 
-  check_low_level_statuses(
-      impl.low_level_h_statuses_ptr,
-      impl.low_level_num_chunks);
-  ScratchStats* scratch_stats =
-      (impl.low_level_opts.collect_scratch_metrics != 0) ? &impl.low_level_scratch : nullptr;
-  record_owned_decompression_scratch_frees(impl, scratch_stats);
-  impl.finalized = true;
+void finalize_decompress_device_buffers_batched_low_level(
+    PendingBatchedDecompressionImpl& impl, cudaStream_t stream, bool stream_already_synchronized) {
+  progress_decompress_device_buffers_batched_low_level(impl, stream, true, stream_already_synchronized);
 }
 
 } // namespace bftc::nvcomp_codec::low_level

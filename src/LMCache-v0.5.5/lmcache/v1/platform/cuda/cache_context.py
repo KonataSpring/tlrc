@@ -442,8 +442,9 @@ class GPUCacheContext(BaseCacheContext):
             device=self.device_,
             max_batch_size=4,
         )
-        self._store_compress_staging_buffer: _TempGPUBuffer | None = None
-        self._store_compress_staging_chunks = 0
+        self._bftc_staging_buffer: _TempGPUBuffer | None = None
+        self._bftc_staging_chunks = 0
+        self._bftc_staging_policy: tuple[int, int] | None = None
 
         # GPU streams
         self.cuda_stream_ = torch_dev.Stream(device=self.device_)
@@ -481,8 +482,8 @@ class GPUCacheContext(BaseCacheContext):
         right after this call.
         """
         self.cuda_stream_.synchronize()
-        self._store_compress_staging_buffer = None
-        self._store_compress_staging_chunks = 0
+        self._bftc_staging_buffer = None
+        self._bftc_staging_chunks = 0
         with torch_dev.stream(self.cuda_stream_):
             get_gds_context().deregister_gpu_buffer(self._temp_buffer.buffer)
         self._close_kv_wrappers()
@@ -552,35 +553,64 @@ class GPUCacheContext(BaseCacheContext):
             batch_idx, object_group_idx
         )
 
-    def configure_store_compress_staging(self, max_chunks: int) -> int:
-        """Lazily allocate a dedicated staging area for compressed store."""
-        if max_chunks <= 0:
-            raise ValueError("store compress staging chunk count must be positive")
-        if self._store_compress_staging_buffer is not None:
-            if self._store_compress_staging_chunks != max_chunks:
-                raise ValueError(
-                    "store compress staging is already configured with "
-                    f"{self._store_compress_staging_chunks} chunks, got {max_chunks}"
-                )
-            return self._store_compress_staging_chunks
-        self._store_compress_staging_buffer = _TempGPUBuffer(
-            kv_layer_groups_manager=self.kv_layer_groups_manager_,
-            lmcache_tokens_per_chunk=self.lmcache_tokens_per_chunk,
-            device=self.device_,
-            max_batch_size=max_chunks,
-        )
-        self._store_compress_staging_chunks = max_chunks
-        return self._store_compress_staging_chunks
+    def configure_bftc_staging(self, max_chunks: int, batch_bytes: int) -> int:
+        """Share a bounded codec staging area between store and restore.
 
-    def get_store_compress_staging_kernel_group_buffer(
+        Whole keys are the minimum unit. An oversized key occupies one slot.
+        Allocation failure propagates; no raw/CPU fallback changes the contract.
+        """
+        if max_chunks <= 0 or batch_bytes <= 0:
+            raise ValueError("BFTC staging key and byte budgets must be positive")
+        policy = (max_chunks, batch_bytes)
+        if self._bftc_staging_buffer is not None:
+            if self._bftc_staging_policy != policy:
+                raise ValueError(
+                    "BFTC staging is already configured with another budget"
+                )
+            return self._bftc_staging_chunks
+        bytes_per_slot = self._temp_buffer.buffer.numel() // self.max_batch_size
+        if bytes_per_slot <= 0:
+            raise ValueError("BFTC staging requires a nonempty KV layout")
+        capacity = min(max_chunks, max(1, batch_bytes // bytes_per_slot))
+        with torch_dev.stream(self.cuda_stream_):
+            buffer = _TempGPUBuffer(
+                kv_layer_groups_manager=self.kv_layer_groups_manager_,
+                lmcache_tokens_per_chunk=self.lmcache_tokens_per_chunk,
+                device=self.device_,
+                max_batch_size=capacity,
+            )
+        self._bftc_staging_buffer = buffer
+        self._bftc_staging_chunks = capacity
+        self._bftc_staging_policy = policy
+        return capacity
+
+    @property
+    def bftc_staging_capacity(self) -> int:
+        return self._bftc_staging_chunks
+
+    @property
+    def bftc_staging_bytes(self) -> int:
+        buffer = self._bftc_staging_buffer
+        return 0 if buffer is None else buffer.buffer.numel()
+
+    def get_bftc_object_group_buffer(
+        self, batch_idx: int, object_group_idx: int
+    ) -> torch.Tensor:
+        if self._bftc_staging_buffer is None:
+            raise RuntimeError("BFTC GPU staging is not configured")
+        return self._bftc_staging_buffer.get_temp_object_group_buffer(
+            batch_idx, object_group_idx
+        )
+
+    def get_bftc_kernel_group_buffer(
         self,
         chunk_slot: int,
         kernel_group_idx: int,
     ) -> torch.Tensor:
-        """Return one typed kernel-group view inside store-compress staging."""
-        if self._store_compress_staging_buffer is None:
-            raise RuntimeError("store compress staging is not configured")
-        return self._store_compress_staging_buffer.get_temp_kernel_group_buffer(
+        """Return a typed view in the shared BFTC store/restore staging area."""
+        if self._bftc_staging_buffer is None:
+            raise RuntimeError("BFTC GPU staging is not configured")
+        return self._bftc_staging_buffer.get_temp_kernel_group_buffer(
             chunk_slot,
             kernel_group_idx,
         )

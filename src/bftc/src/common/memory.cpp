@@ -14,10 +14,6 @@
 
 namespace bftc {
 
-void shutdown_workspace_pool() {
-  common::shutdown_workspace_reuse_pool();
-}
-
 void free_owned_buffer(OwnedBuffer& buf) noexcept {
   // OwnedBuffer is the public-API container for buffers that may outlive any
   // particular stream (e.g., compression results returned to Python). For

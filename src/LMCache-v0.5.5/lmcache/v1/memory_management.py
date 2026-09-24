@@ -241,6 +241,17 @@ class MemoryObj(metaclass=abc.ABCMeta):
         """
         return self
 
+    def host_transfer_spec(self) -> tuple[int, int]:
+        """Byte offset and registration granularity for host DMA segmentation.
+
+        Zero granularity permits one contiguous transfer. Logical wrappers use
+        their concrete allocator owner; callers must retain the normal read/write
+        ownership until transfers finish.
+        """
+        owner = self.allocator_owned_obj()
+        allocator = owner.parent()
+        return allocator.host_transfer_spec(owner.metadata.address) if allocator is not None else (0, 0)
+
     # ------------------for lmcache+bftc------------------
 
     @abc.abstractmethod
@@ -1184,6 +1195,10 @@ class GDSMemoryObject(MemoryObj):
 
 
 class MemoryAllocatorInterface(metaclass=abc.ABCMeta):
+    def host_transfer_spec(self, offset: int) -> tuple[int, int]:
+        """Default allocation has no internal host-registration boundaries."""
+        return offset, 0
+
     @abc.abstractmethod
     def allocate(
         self,

@@ -47,6 +47,10 @@ class L1CompressionController:
     def store_batch_chunks(self) -> int:
         return self._store_batch_chunks
 
+    @property
+    def batch_bytes(self) -> int:
+        return self._codec.batch_bytes
+
     def report_status(self) -> dict[str, Any]:
         return {
             "is_healthy": True,
@@ -85,11 +89,11 @@ class L1CompressionController:
         *,
         external_stream: int,
     ) -> tuple[list[tuple[ObjectKey, int | None]], list[ObjectKey]]:
-        """Compress a batch of gathered chunks in one codec call.
+        """Compress gathered chunks into exact-sized host destinations.
 
         Each item pairs one ObjectKey with the contiguous CUDA staging views
-        of its chunk. All chunks share one ``tensors_split_compress`` call;
-        every chunk still becomes its own self-contained L1 blob, so the
+        of its chunk. Whole chunks are batched by bytes; each chunk has its own
+        self-contained L1 blob, so the
         per-key cache object model is unchanged.
 
         Returns ``(results, alloc_failed_keys)`` where ``results`` maps each
@@ -102,166 +106,67 @@ class L1CompressionController:
         raw_bytes = _logical_bytes(raw_layout_desc)
         total_t0 = time.perf_counter()
 
-        try:
-            compress_t0 = time.perf_counter()
-            parts_list, report_stats = (
-                self._codec.compress_tensor_groups_to_parts_with_report(
-                    [tensors for _, tensors in items],
-                    external_stream=external_stream,
-                )
-            )
-            if len(parts_list) != len(items):
-                raise RuntimeError(
-                    "bftc returned an unexpected blob count: "
-                    f"{len(parts_list)} for {len(items)} input chunks"
-                )
-            self._metrics.record_store_report(report_stats)
-            compress_ms = (time.perf_counter() - compress_t0) * 1000.0
-        except Exception:
-            total_ms = (time.perf_counter() - total_t0) * 1000.0
-            for _ in keys:
-                self._metrics.record_store(
-                    success=False,
-                    existing_key=False,
-                    raw_bytes=raw_bytes,
-                    blob_bytes=0,
-                    total_ms=total_ms / len(keys),
-                    compress_ms=0.0,
-                    allocate_ms=0.0,
-                    blob_write_ms=0.0,
-                )
-            self._publish_store_event(
-                attempt_count=len(keys),
-                success_count=0,
-                existing_key_count=0,
-                raw_bytes_total=raw_bytes * len(keys),
-                blob_bytes_total=0,
-                total_ms=total_ms,
-                compress_ms=0.0,
-                allocate_ms=0.0,
-                blob_write_ms=0.0,
-            )
-            raise
-
-        # Stage every blob first. write_blob_parts() enqueues async D2H
-        # copies from the shared device package into the pinned L1 blobs,
-        # so nothing may be inserted or freed before the stream sync below.
         staged: list[CompressedMemoryObj | None] = [None] * len(items)
-        rollback_objects: list[MemoryObj] = []
-        blob_bytes_by_key: list[int] = [0] * len(items)
+        blob_bytes_by_key = [0] * len(items)
         alloc_failed_keys: list[ObjectKey] = []
-        allocate_ms = 0.0
-        blob_write_ms = 0.0
-        write_error: BaseException | None = None
-        for index, ((key, _), parts) in enumerate(zip(items, parts_list, strict=True)):
-            if write_error is not None:
-                continue
+        allocate_ms, blob_write_ms = 0.0, 0.0
+        visited: set[int] = set()
+
+        def allocate(index: int, layout: Any) -> MemoryObj | None:
+            nonlocal allocate_ms
+            if index < 0 or index >= len(items) or index in visited:
+                raise ValueError("invalid or duplicate BFTC destination index")
+            visited.add(index)
+            size = int(layout.serialized_size)
+            if size <= 0:
+                raise ValueError("bftc blob size must be positive")
+            blob_bytes_by_key[index] = size
+            if size > raw_bytes:
+                return None  # Admission remains host policy, with no allocation.
+            start = time.perf_counter()
             try:
-                serialized_size = int(parts.serialized_size)
-                if serialized_size <= 0:
-                    raise ValueError(
-                        "bftc blob size must be positive, got "
-                        f"{serialized_size} for {key}"
-                    )
-                blob_bytes_by_key[index] = serialized_size
-                # Preserve the existing admission policy: a representation
-                # that is larger than the raw KV object provides no capacity
-                # benefit and is left uncached for later recomputation.
-                if serialized_size > raw_bytes:
-                    logger.warning(
-                        "Skipping expanded bftc KV blob for %s: "
-                        "%d serialized bytes exceed the %d-byte raw object",
-                        key,
-                        serialized_size,
-                        raw_bytes,
-                    )
-                    continue
-                compressed_obj, one_allocate_ms, one_write_ms = (
-                    self._allocate_compressed_obj(
-                        parts,
-                        raw_layout_desc,
-                        external_stream=external_stream,
-                        rollback_objects=rollback_objects,
-                    )
-                )
-                allocate_ms += one_allocate_ms
-                blob_write_ms += one_write_ms
-                staged[index] = compressed_obj
+                storage = self._allocate_one_untracked(
+                    _byte_layout_desc(size),
+                    error_message="not enough L1 memory for compressed KV blob")
             except MemoryError:
-                logger.warning("Not enough L1 memory for compressed KV blob of %s", key)
-                alloc_failed_keys.append(key)
-            except BaseException as exc:
-                write_error = exc
+                alloc_failed_keys.append(keys[index])
+                return None
+            finally:
+                allocate_ms += (time.perf_counter() - start) * 1000
+            try:
+                staged[index] = CompressedMemoryObj(storage, raw_layout_desc, size)
+            except BaseException:
+                self._l1_manager.free_untracked([storage])
+                raise
+            return staged[index]
 
-        # Drain the enqueued D2H copies before publishing or freeing any
-        # blob, and before dropping the parts that keep the shared device
-        # package alive.
+        compress_t0 = time.perf_counter()
         try:
-            if any(obj is not None for obj in staged) or rollback_objects:
-                self._codec.synchronize_external_stream(external_stream)
+            report_stats = self._codec.compress_tensor_groups_into(
+                [tensors for _, tensors in items], allocate, external_stream=external_stream)
+            if len(visited) != len(items):
+                raise RuntimeError("bftc returned an unexpected blob count")
+            # The native call has completed every write and protects destinations
+            # through exceptional stream draining. No controller CUDA wait.
+            compress_ms = (time.perf_counter() - compress_t0) * 1000
+            self._metrics.record_store_report(report_stats)
         except BaseException:
-            del parts_list
-            total_ms = (time.perf_counter() - total_t0) * 1000.0
-            self._release_untracked_noexcept(
-                [obj for obj in staged if obj is not None] + rollback_objects,
-                context="failed bftc store stream synchronization",
-            )
-            rollback_objects.clear()
-            for index in range(len(staged)):
+            self._release_untracked_noexcept([obj for obj in staged if obj is not None],
+                                             context="failed direct bftc store")
+            total_ms = (time.perf_counter() - total_t0) * 1000
+            compress_ms = (time.perf_counter() - compress_t0) * 1000
+            for index in range(len(keys)):
                 self._metrics.record_store(
-                    success=False,
-                    existing_key=False,
-                    raw_bytes=raw_bytes,
-                    blob_bytes=blob_bytes_by_key[index],
-                    total_ms=total_ms / len(keys),
-                    compress_ms=compress_ms / len(keys),
-                    allocate_ms=allocate_ms / len(keys),
-                    blob_write_ms=blob_write_ms / len(keys),
-                )
+                    success=False, existing_key=False, raw_bytes=raw_bytes,
+                    blob_bytes=blob_bytes_by_key[index], total_ms=total_ms / len(keys),
+                    compress_ms=compress_ms / len(keys), allocate_ms=allocate_ms / len(keys),
+                    blob_write_ms=0.0)
             self._publish_store_event(
-                attempt_count=len(keys),
-                success_count=0,
-                existing_key_count=0,
-                raw_bytes_total=raw_bytes * len(keys),
-                blob_bytes_total=0,
-                total_ms=total_ms,
-                compress_ms=compress_ms,
-                allocate_ms=allocate_ms,
-                blob_write_ms=blob_write_ms,
-            )
+                attempt_count=len(keys), success_count=0, existing_key_count=0,
+                raw_bytes_total=raw_bytes * len(keys), blob_bytes_total=0,
+                total_ms=total_ms, compress_ms=compress_ms, allocate_ms=allocate_ms,
+                blob_write_ms=0.0)
             raise
-        del parts_list
-
-        if write_error is not None:
-            total_ms = (time.perf_counter() - total_t0) * 1000.0
-            self._release_untracked_noexcept(
-                [obj for obj in staged if obj is not None] + rollback_objects,
-                context="failed bftc blob staging",
-            )
-            rollback_objects.clear()
-            for index in range(len(staged)):
-                self._metrics.record_store(
-                    success=False,
-                    existing_key=False,
-                    raw_bytes=raw_bytes,
-                    blob_bytes=blob_bytes_by_key[index],
-                    total_ms=total_ms / len(keys),
-                    compress_ms=compress_ms / len(keys),
-                    allocate_ms=allocate_ms / len(keys),
-                    blob_write_ms=blob_write_ms / len(keys),
-                )
-            self._publish_store_event(
-                attempt_count=len(keys),
-                success_count=0,
-                existing_key_count=0,
-                raw_bytes_total=raw_bytes * len(keys),
-                blob_bytes_total=0,
-                total_ms=total_ms,
-                compress_ms=compress_ms,
-                allocate_ms=allocate_ms,
-                blob_write_ms=blob_write_ms,
-            )
-            raise write_error
 
         results: list[tuple[ObjectKey, int | None]] = []
         existing_flags: list[bool] = []
@@ -479,52 +384,6 @@ class L1CompressionController:
                 )
         except Exception:
             logger.exception("Failed to release %s", context)
-
-    def _allocate_compressed_obj(
-        self,
-        parts: Any,
-        raw_layout_desc: MemoryLayoutDesc,
-        *,
-        external_stream: int,
-        rollback_objects: list[MemoryObj],
-    ) -> tuple[CompressedMemoryObj, float, float]:
-        serialized_size = int(parts.serialized_size)
-        allocate_t0 = time.perf_counter()
-        storage = self._allocate_one_untracked(
-            _byte_layout_desc(serialized_size),
-            error_message="not enough L1 memory for compressed KV blob",
-        )
-        allocate_ms = (time.perf_counter() - allocate_t0) * 1000.0
-        blob_write_ms = 0.0
-        try:
-            tensor = storage.tensor
-            if tensor is None:
-                raise ValueError("compressed KV storage must be tensor-backed")
-            write_t0 = time.perf_counter()
-            written = int(
-                self._codec.write_blob_parts(
-                    parts,
-                    storage,
-                    external_stream=external_stream,
-                )
-            )
-            blob_write_ms = (time.perf_counter() - write_t0) * 1000.0
-            if written != serialized_size:
-                raise ValueError(
-                    f"bftc blob writer returned {written} bytes, "
-                    f"expected {serialized_size}"
-                )
-            return (
-                CompressedMemoryObj(storage, raw_layout_desc, serialized_size),
-                allocate_ms,
-                blob_write_ms,
-            )
-        except BaseException:
-            # write_blob_parts() may already have enqueued a D2H copy into this
-            # pinned allocation. Keep it alive until the caller drains the
-            # external stream, then release it with the rest of the transaction.
-            rollback_objects.append(storage)
-            raise
 
     def wrap_prefetched_blob(
         self,

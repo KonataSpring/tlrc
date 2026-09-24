@@ -128,6 +128,11 @@ ScratchStats finalize_decompress_device_buffers_batched(
     cudaStream_t stream,
     bool stream_already_synchronized = false);
 
+// Advance only completed stages. Checks preflight before submitting decode;
+// true means the final status check has passed, not merely that work was queued.
+bool progress_decompress_device_buffers_batched(
+    PendingBatchedDecompression& pending, cudaStream_t stream);
+
 void decompress_device_buffers_batched_with_oom_retry(
     const BatchedCompressedBuffer& compressed,
     const std::vector<BatchedOutputBufferView>& outputs,

@@ -4,6 +4,7 @@
 #include "nvcomp_codec/common/alloc_internal.h"
 #include "nvcomp_codec/common/batched_cleanup.h"
 #include "nvcomp_codec/low_level/utils.h"
+#include "nvcomp_codec/low_level/control_buffers.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -96,75 +97,6 @@ inline void rebuild_exact_slab_views(
     views[i].ptr = (base == nullptr) ? nullptr : base + offsets[i];
     views[i].bytes = bounds[i];
   }
-}
-
-struct LowLevelHostDescriptorViews {
-  const void** input_ptrs = nullptr;
-  std::size_t* input_sizes = nullptr;
-  void** output_ptrs = nullptr;
-  std::size_t* output_sizes = nullptr;
-};
-
-template <typename T>
-inline std::size_t append_descriptor_array(
-    std::size_t offset,
-    std::size_t count,
-    T** out,
-    std::uint8_t* base) {
-  offset = align_up(offset, alignof(T));
-  if (out != nullptr) {
-    *out = (base == nullptr) ? nullptr : reinterpret_cast<T*>(base + offset);
-  }
-  return checked_size_add(
-      offset,
-      checked_size_mul(count, sizeof(T), "LOW_LEVEL descriptor array bytes"),
-      "LOW_LEVEL descriptor slab bytes");
-}
-
-inline std::size_t low_level_descriptor_slab_bytes(std::size_t count) {
-  std::size_t offset = 0;
-  offset = append_descriptor_array<const void*>(offset, count, nullptr, nullptr);
-  offset = append_descriptor_array<std::size_t>(offset, count, nullptr, nullptr);
-  offset = append_descriptor_array<void*>(offset, count, nullptr, nullptr);
-  offset = append_descriptor_array<std::size_t>(offset, count, nullptr, nullptr);
-  return offset;
-}
-
-inline void bind_low_level_descriptor_views(
-    PinnedByteBuffer& slab,
-    std::size_t count,
-    LowLevelHostDescriptorViews& views) {
-  std::uint8_t* base = static_cast<std::uint8_t*>(slab.ptr);
-  std::size_t offset = 0;
-  offset = append_descriptor_array<const void*>(
-      offset,
-      count,
-      &views.input_ptrs,
-      base);
-  offset = append_descriptor_array<std::size_t>(
-      offset,
-      count,
-      &views.input_sizes,
-      base);
-  offset = append_descriptor_array<void*>(
-      offset,
-      count,
-      &views.output_ptrs,
-      base);
-  offset = append_descriptor_array<std::size_t>(
-      offset,
-      count,
-      &views.output_sizes,
-      base);
-  static_cast<void>(offset);
-}
-
-inline LowLevelHostDescriptorViews bind_low_level_descriptor_views(
-    PinnedByteBuffer& slab,
-    std::size_t count) {
-  LowLevelHostDescriptorViews views;
-  bind_low_level_descriptor_views(slab, count, views);
-  return views;
 }
 
 class DeviceBufferCleanupGuard {
