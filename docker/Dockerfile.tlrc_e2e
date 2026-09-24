@@ -9,7 +9,7 @@
 # environments so their Python dependencies cannot silently overwrite each
 # other.
 
-ARG UV_VERSION=0.11.28
+ARG UV_VERSION=0.12.18
 ARG BASE_IMAGE=nvidia/cuda:13.2.1-devel-ubuntu24.04
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 FROM ${BASE_IMAGE}

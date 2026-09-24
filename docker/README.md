@@ -10,7 +10,10 @@ container:
 - `/opt/venvs/vllm`: vLLM + LMCache + TLRC
 - `/opt/venvs/sglang`: SGLang + LMCache + TLRC
 
-Both environments currently use CPython 3.12.14. We will migrate the Docker
+Both environments use CPython 3.12.14, installed with uv 0.12.18. uv bundles a
+fixed Python download catalog: an overridden uv version must include the selected
+Python release for each target platform. A download mirror changes the artifact
+host, not the versions available in that catalog. We will migrate the Docker
 environments to CPython 3.13.16 in a future update, once that release is available
 through the selected uv installer and the serving dependencies and native
 extensions have been validated against it. Python 3.13.16 is the planned target,
@@ -427,7 +430,7 @@ do not run automatically when building or starting the image.
 | --- | --- | --- |
 | `BASE_IMAGE` | `nvidia/cuda:13.2.1-devel-ubuntu24.04` | CUDA/toolchain base image. |
 | `TARGETARCH` | auto from BuildKit | Selects amd64/x86_64 or arm64/SBSA downloads. |
-| `UV_VERSION` | `0.11.28` | uv release copied from the official multi-architecture image. |
+| `UV_VERSION` | `0.12.18` | uv release copied from the official multi-architecture image; includes CPython 3.12.14 downloads. |
 | `PYTHON_VERSION` | `3.12.14` | Exact uv-managed CPython version used by both isolated environments. |
 | `UV_PYTHON_INSTALL_MIRROR` | empty | Optional mirror for uv's `python-build-standalone` downloads. |
 | `UBUNTU_APT_MIRROR` | empty | Optional replacement for Ubuntu apt endpoints, useful when `archive.ubuntu.com` or `security.ubuntu.com` is unreachable. |

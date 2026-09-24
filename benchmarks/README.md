@@ -131,7 +131,7 @@ are not identical. Install CUDA 13 development tools and nvCOMP 5.3.0.16 first,
 and expose the nvCOMP CMake package (for example `nvcomp_DIR=/opt/nvcomp/lib/cmake/nvcomp`).
 The TLRC Python build compiles its native core; a separately installed C++ SDK is
 not needed merely to run Python benchmarks.
-Install the pinned uv release from the
+Install uv 0.12.18, matching the Docker installer and its Python download catalog, from the
 [official uv installation guide](https://docs.astral.sh/uv/getting-started/installation/)
 before running the following commands.
 

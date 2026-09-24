@@ -19,7 +19,7 @@ environment's Torch; do not reuse extension binaries from the older stack.
 
 ## Dependency Findings
 
-Dependency metadata was resolved with uv 0.11.28 (the Docker version), Python
+Dependency metadata was resolved with uv 0.11.28 (the Docker version at audit time), Python
 3.12 and the `x86_64-manylinux_2_35` target matching Ubuntu 22.04's glibc.
 `--no-build` prevented source builds during the audit. No serving packages
 were installed into the local workstation. Both resolutions included the
