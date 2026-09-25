@@ -196,6 +196,19 @@ Record the actual installed CUDA build suffix as well; the selected CUDA index i
 cu132. Other dependencies remain environment-specific, and changing an engine
 version can change its Torch requirement.
 
+Build TorchAudio 2.11.0 from the pinned upstream source against each installed
+Torch/CUDA environment. Both engines require this TorchAudio version; a GPU
+wheel from another CUDA minor release can satisfy package metadata yet fail
+during engine import. The shared build helper keeps its CUDA operators enabled,
+uses all nvcc-supported targets without GPU detection, and checks the source
+archive's SHA-256. CUDA toolkit major/minor must match `torch.version.cuda`.
+
+```bash
+for PYTHON in "$VLLM_PYTHON" "$SGLANG_PYTHON"; do
+  "$PYTHON" "$WORKSPACE/docker/build_torchaudio.py" --jobs 4
+done
+```
+
 Install TLRC inside each benchmark environment. The native core defaults to all
 CUDA 13 compiler-supported targets; no architecture flag is needed for that default:
 

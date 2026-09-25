@@ -256,6 +256,17 @@ RUN --mount=type=cache,target=/root/.cache/uv \
        uv pip install --python "${SGLANG_PYTHON}" --no-cache --no-build-isolation --no-deps . \
     && rm -rf build
 
+# Rebuild TorchAudio's CUDA extensions for each installed Torch environment.
+# The source helper owns the exact upstream version/hash and GPU-less nvcc flags.
+# This step only builds/installs; user-invoked checks remain outside image builds.
+COPY docker/build_torchaudio.py /opt/tlrc/build_torchaudio.py
+RUN --mount=type=cache,target=/root/.cache/uv \
+    set -eux; \
+    for python in "${VLLM_PYTHON}" "${SGLANG_PYTHON}"; do \
+        "$python" /opt/tlrc/build_torchaudio.py --jobs "${TLRC_BUILD_JOBS}"; \
+    done; \
+    rm /tmp/torchaudio-2.11.0.tar.gz
+
 # Functional validation is user-invoked after installation; no tests run at build time.
 WORKDIR /workspace
 

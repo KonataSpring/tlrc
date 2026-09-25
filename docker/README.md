@@ -143,6 +143,16 @@ aiohttp
 This Dockerfile installs vLLM and SGLang from Python package indexes and builds
 LMCache and TLRC from this workspace.
 
+TorchAudio 2.11.0 is rebuilt from its checksum-pinned official source by
+[`build_torchaudio.py`](build_torchaudio.py) after dependency installation.
+Each environment gets its own build against the installed Torch and matching
+CUDA toolkit; the default result is `torchaudio==2.11.0+cu132`. RNNT, forced
+alignment and CUDA CTC decoding remain enabled. The helper changes only the
+upstream nvcc build flags to `-arch=all`, allowing GPU-less builds to cover the
+compiler's targets without a fixed GPU list. It does not patch runtime imports
+or disable CUDA compatibility checks. Source version and SHA-256 are owned by
+the helper; its temporary build trees and wheels are not reused across venvs.
+
 SGLang 0.5.20 requires `flash-attn-4>=4.0.0b18` and `cuda-tile==1.6.0rc5`.
 Both are direct requirements to opt into these prereleases without globally
 allowing prereleases. The cuda-tile wheel is served by `https://pypi.nvidia.com`;
@@ -163,8 +173,9 @@ Architecture options are component-local. `TLRC_CUDA_ARCHS` accepts `all` or
 semicolon-separated SM numbers such as `86;90`. `LMCACHE_TORCH_CUDA_ARCH_LIST`
 accepts `all` or numeric capabilities such as `8.6;9.0+PTX`, and is passed only
 to LMCache source installation. TLRC's CMake owner handles its own CUDA targets,
-including the import of Torch build metadata. No architecture overrides are
-applied while installing vLLM, SGLang or other third-party Python dependencies.
+including the import of Torch build metadata. Prebuilt dependencies such as
+vLLM and SGLang receive no architecture overrides. The TorchAudio source build
+uses the compiler-wide target policy described above.
 nvCOMP remains the explicit CUDA 13 prebuilt archive selected for the CPU platform.
 
 If `apt-get update` times out on `archive.ubuntu.com`,
@@ -373,6 +384,18 @@ during image construction. Build success establishes installation/compilation,
 not a functional test result.
 
 ### Recommended optional Python validation
+
+Package metadata checks do not detect every CUDA binary mismatch. To check
+TorchAudio and the engine import paths separately from core functional tests:
+
+```bash
+docker run --rm --gpus all tlrc_e2e:local tlrc-vllm python -c \
+  'import torch, torchaudio; print(torch.__version__, torch.version.cuda, torchaudio.__version__)'
+docker run --rm --gpus all tlrc_e2e:local tlrc-sglang python -c \
+  'import torch, torchaudio; print(torch.__version__, torch.version.cuda, torchaudio.__version__)'
+docker run --rm --gpus all tlrc_e2e:local tlrc-vllm vllm serve --help
+docker run --rm --gpus all tlrc_e2e:local tlrc-sglang python -m sglang.launch_server --help
+```
 
 Use pytest to check the installed Python package and the native core it invokes.
 The suite uses synthetic tensors and generated temporary files: no models,
