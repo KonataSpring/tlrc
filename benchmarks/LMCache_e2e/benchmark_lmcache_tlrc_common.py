@@ -29,6 +29,11 @@ BENCHMARKS_DIR = SCRIPT_DIR.parent
 PROJECT_ROOT = BENCHMARKS_DIR.parent
 sys.path.insert(0, str(BENCHMARKS_DIR))
 from common.experiment_utils import runtime_info, write_json
+from LMCache_e2e.engine_configuration import (
+    aligned_chunk_from_startup, chunk_size_argument, model_profile, recorded_geometry,
+    validate_server_extra_args,
+)
+from LMCache_e2e.engine_metrics import cache_counter_delta, read_cache_counters
 
 DEFAULT_MODEL_DIR = PROJECT_ROOT / "model"
 DEFAULT_DATASET_ROOT = PROJECT_ROOT / "dataset"
@@ -638,6 +643,13 @@ class IterationMetric:
     engine_rss_bytes: int | None
     lmcache_rss_bytes: int | None
     notes: str
+    lmcache_chunk_tokens: int | None = None
+    gpu_prefix_queried_tokens_delta: float | None = None
+    gpu_prefix_hit_tokens_delta: float | None = None
+    gpu_prefix_hit_rate: float | None = None
+    connector_prefix_queried_tokens_delta: float | None = None
+    connector_prefix_hit_tokens_delta: float | None = None
+    connector_prefix_hit_rate: float | None = None
     p50_ttft_ms: float | None = None
     p95_ttft_ms: float | None = None
     p99_ttft_ms: float | None = None
@@ -2436,10 +2448,14 @@ def chat_completion(
                       tokens, usage.get("prompt_tokens"), tpot, finish_reason)
 
 
-def request_input_metadata(prompt: PromptRecord) -> dict[str, Any]:
-    return {name: getattr(prompt, name) for name in (
+def request_input_metadata(prompt: PromptRecord, chunk_tokens: int | None = None) -> dict[str, Any]:
+    result = {name: getattr(prompt, name) for name in (
         "input_preparation", "source_text_tokens", "retained_text_tokens",
         "previous_request_shared_tokens", "chunk_aligned_shared_tokens", "history_turns", "source_round_index")}
+    if chunk_tokens is not None and result["previous_request_shared_tokens"] is not None:
+        shared = result["previous_request_shared_tokens"]
+        result["chunk_aligned_shared_tokens"] = shared // chunk_tokens * chunk_tokens
+    return result
 
 
 def run_one_request(
@@ -2500,7 +2516,7 @@ def run_one_request(
             input_trace_sha256=hashlib.sha256(json.dumps(prompt.messages, sort_keys=True).encode()).hexdigest(),
             started_at_unix_ns=started_ns,
             finished_at_unix_ns=time.time_ns(),
-            **request_input_metadata(prompt),
+            **request_input_metadata(prompt, args.lmcache_chunk_size),
         ), output_text
     except Exception as exc:
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -2526,7 +2542,7 @@ def run_one_request(
             started_at_unix_ns=started_ns,
             finished_at_unix_ns=time.time_ns(),
             engine_prompt_tokens=None if completion is None else completion.prompt_tokens,
-            **request_input_metadata(prompt),
+            **request_input_metadata(prompt, args.lmcache_chunk_size),
         ), ""
 
 
@@ -3307,12 +3323,15 @@ def aggregate_iteration(
     engine_pid: int | None,
     lmcache_pid: int | None,
     notes: str = "",
+    engine_cache_counters: dict | None = None,
+    previous_engine_cache_counters: dict | None = None,
 ) -> IterationMetric:
     ok_metrics = [item for item in request_metrics if item.ok]
     latencies = [item.latency_ms for item in ok_metrics]
     ttfts = [item.ttft_ms for item in ok_metrics if item.ttft_ms is not None]
     tpots = [item.tpot_ms for item in ok_metrics if item.tpot_ms is not None]
     token_delta = lookup_delta(lmcache_status, previous_lmcache_status)
+    engine_delta = cache_counter_delta(engine_cache_counters, previous_engine_cache_counters)
     total_input = sum(item.input_tokens for item in request_metrics)
     total_output = sum_optional_int(item.output_tokens for item in ok_metrics)
     lmcache = extract_lmcache_status(lmcache_status)
@@ -3925,6 +3944,13 @@ def aggregate_iteration(
         engine_rss_bytes=process_rss_bytes(engine_pid),
         lmcache_rss_bytes=process_rss_bytes(lmcache_pid),
         notes=notes,
+        lmcache_chunk_tokens=args.lmcache_chunk_size,
+        gpu_prefix_queried_tokens_delta=None if engine_delta is None else engine_delta["gpu_queried_tokens"],
+        gpu_prefix_hit_tokens_delta=None if engine_delta is None else engine_delta["gpu_hit_tokens"],
+        gpu_prefix_hit_rate=None if engine_delta is None else _safe_rate(engine_delta["gpu_hit_tokens"], engine_delta["gpu_queried_tokens"]),
+        connector_prefix_queried_tokens_delta=None if engine_delta is None else engine_delta["connector_queried_tokens"],
+        connector_prefix_hit_tokens_delta=None if engine_delta is None else engine_delta["connector_hit_tokens"],
+        connector_prefix_hit_rate=None if engine_delta is None else _safe_rate(engine_delta["connector_hit_tokens"], engine_delta["connector_queried_tokens"]),
     )
 
 
@@ -4099,7 +4125,7 @@ def build_vllm_command(args: argparse.Namespace, model_dir: Path) -> list[str]:
         args.host,
         "--port",
         str(args.port),
-        "--no-enable-prefix-caching",
+        "--enable-prefix-caching",
         "--language-model-only",
         "--kv-transfer-config",
         json.dumps(kv_transfer_config, separators=(",", ":")),
@@ -4110,8 +4136,15 @@ def build_vllm_command(args: argparse.Namespace, model_dir: Path) -> list[str]:
         cmd.extend(["--max-model-len", str(args.max_model_len)])
     if args.gpu_memory_utilization is not None:
         cmd.extend(["--gpu-memory-utilization", str(args.gpu_memory_utilization)])
+    if args.kv_cache_memory_bytes is not None:
+        cmd.extend(["--kv-cache-memory-bytes", str(args.kv_cache_memory_bytes)])
     if args.tensor_parallel_size is not None:
         cmd.extend(["--tensor-parallel-size", str(args.tensor_parallel_size)])
+    if model_profile(model_dir)["has_recurrent_layers"] and not any(
+        value == "--mamba-cache-mode" or value.startswith("--mamba-cache-mode=")
+        for value in args.server_extra_args
+    ):
+        cmd.extend(["--mamba-cache-mode", "align"])
     cmd.extend(args.server_extra_args)
     return cmd
 
@@ -4164,6 +4197,7 @@ def build_sglang_command(
 def read_engine_kv_capacity(args: argparse.Namespace, engine: str) -> dict[str, Any]:
     result: dict[str, Any] = {"engine": engine, "source": "vllm:cache_config_info",
                              "gpu_memory_utilization_override": args.gpu_memory_utilization,
+                             "kv_cache_memory_bytes_override": args.kv_cache_memory_bytes,
                              "records": [], "allocated_kv_bytes": None,
                              "note": "Exact KV allocation bytes are not exposed here; do not derive them from token count for hybrid models"}
     if engine != "vllm":
@@ -4206,6 +4240,98 @@ def load_tokenizer_for_counting(model_dir: Path, trust_remote_code: bool) -> Any
     )
 
 
+def start_engine_services(
+    args: argparse.Namespace, *, engine: Engine, scenario: Scenario,
+    model_dir: Path, scenario_dir: Path, logs_dir: Path, tmp_dir: Path, l2_path: Path,
+) -> tuple[ManagedProcess, ManagedProcess, dict[str, Any]]:
+    """Start one pair, with at most one explicit auto-chunk alignment restart."""
+    startup: dict[str, Any] = {
+        "cache_policy": "native_cooperation",
+        "model_profile": model_profile(model_dir),
+        "requested_lmcache_chunk_size": args.requested_lmcache_chunk_size,
+        "attempts": [],
+    }
+    for attempt in range(2):
+        attempt_logs = logs_dir / f"attempt-{attempt + 1}"
+        attempt_logs.mkdir(parents=True, exist_ok=True)
+        lmcache_proc = engine_proc = None
+        record = {"attempt": attempt + 1, "lmcache_chunk_size": args.lmcache_chunk_size}
+        startup["attempts"].append(record)
+        try:
+            env = os.environ.copy()
+            env.setdefault("PYTHONHASHSEED", "0")
+            if args.cuda_visible_devices:
+                env["CUDA_VISIBLE_DEVICES"] = args.cuda_visible_devices
+            if engine == "vllm":
+                # Used once after warmup, never to clear cache during measurement.
+                env["VLLM_SERVER_DEV_MODE"] = "1"
+            lmcache_env = make_lmcache_env(args, tmp_dir / f"attempt-{attempt + 1}")
+            if args.cuda_visible_devices:
+                lmcache_env["CUDA_VISIBLE_DEVICES"] = args.cuda_visible_devices
+            lmcache_cmd = build_lmcache_mp_command(
+                args, tlrc_enabled=scenario == "tlrc", l2_path=l2_path)
+            record["lmcache_command"] = lmcache_cmd
+            lmcache_proc = ManagedProcess("lmcache", lmcache_cmd, lmcache_env, attempt_logs / "lmcache.log")
+            lmcache_proc.start()
+            wait_for_url(f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/healthcheck",
+                         timeout_s=args.lmcache_startup_timeout_s, process=lmcache_proc, label="LMCache")
+            if engine == "vllm":
+                engine_cmd = build_vllm_command(args, model_dir)
+            else:
+                config_path = scenario_dir / "lmcache_config.yaml"
+                write_sglang_lmcache_config(args, config_path)
+                env["LMCACHE_CONFIG_FILE"] = str(config_path)
+                engine_cmd = build_sglang_command(args, model_dir, lmcache_config_path=config_path)
+            record["engine_command"] = engine_cmd
+            engine_proc = ManagedProcess(engine, engine_cmd, env, attempt_logs / f"{engine}.log")
+            engine_proc.start()
+            wait_for_url(f"http://{args.host}:{args.port}/v1/models",
+                         timeout_s=args.engine_startup_timeout_s, process=engine_proc, label=engine)
+        except BaseException as error:
+            if engine_proc is not None:
+                engine_proc.stop()
+            if lmcache_proc is not None:
+                lmcache_proc.stop()
+            log = (attempt_logs / f"{engine}.log").read_text(errors="replace") if (attempt_logs / f"{engine}.log").exists() else ""
+            record.update(status="failed", error=str(error)[-4000:], geometry=recorded_geometry(log))
+            next_chunk = (aligned_chunk_from_startup(log, args.lmcache_chunk_size)
+                          if isinstance(error, Exception) and engine == "vllm" and attempt == 0
+                          and args.requested_lmcache_chunk_size == "auto"
+                          and not getattr(args, "_chunk_negotiated", False) else None)
+            record["alignment_retry_chunk_size"] = next_chunk
+            write_json(scenario_dir / "startup.json", startup)
+            if next_chunk is None:
+                raise
+            args.lmcache_chunk_size = next_chunk
+            print(f"[config] engine-reported alignment selects LMCache chunk={next_chunk}; "
+                  "restarting both services before warmup/measurement", flush=True)
+            continue
+        log = (attempt_logs / f"{engine}.log").read_text(errors="replace")
+        record.update(status="ready", geometry=recorded_geometry(log))
+        startup["effective_lmcache_chunk_size"] = args.lmcache_chunk_size
+        write_json(scenario_dir / "startup.json", startup)
+        args._chunk_negotiated = True
+        return lmcache_proc, engine_proc, startup
+    raise RuntimeError("Engine chunk alignment did not converge")
+
+
+def clear_vllm_warmup_cache(args: argparse.Namespace) -> dict[str, Any]:
+    """Remove GPU warmup entries once, preserving the external cache contract."""
+    start = time.perf_counter()
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        request = urllib.request.Request(
+            f"http://{args.host}:{args.port}/reset_prefix_cache?reset_external=false",
+            data=b"", method="POST")
+        with urllib.request.urlopen(request, timeout=10) as response:
+            result = json.load(response)
+        if result.get("success") is True:
+            return {"success": True, "reset_external": False,
+                    "scope": "after warmup only", "elapsed_ms": (time.perf_counter() - start) * 1000}
+        time.sleep(0.05)
+    raise RuntimeError("vLLM could not release warmup prefix-cache entries")
+
+
 def run_engine_scenario(
     args: argparse.Namespace,
     *,
@@ -4232,58 +4358,11 @@ def run_engine_scenario(
     lmcache_proc: ManagedProcess | None = None
     engine_proc: ManagedProcess | None = None
     scenario_manifest: dict[str, Any] | None = None
-    env = os.environ.copy()
-    env.setdefault("PYTHONHASHSEED", "0")
-    if args.cuda_visible_devices:
-        env["CUDA_VISIBLE_DEVICES"] = args.cuda_visible_devices
 
     try:
-        lmcache_env = make_lmcache_env(args, tmp_dir)
-        if args.cuda_visible_devices:
-            lmcache_env["CUDA_VISIBLE_DEVICES"] = args.cuda_visible_devices
-        lmcache_proc = ManagedProcess(
-            "lmcache",
-            build_lmcache_mp_command(
-                args,
-                tlrc_enabled=tlrc_enabled,
-                l2_path=l2_path,
-            ),
-            lmcache_env,
-            logs_dir / "lmcache.log",
-        )
-        lmcache_proc.start()
-        wait_for_url(
-            f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/healthcheck",
-            timeout_s=args.lmcache_startup_timeout_s,
-            process=lmcache_proc,
-            label="LMCache",
-        )
-
-        if engine == "vllm":
-            engine_cmd = build_vllm_command(args, model_dir)
-        elif engine == "sglang":
-            lmcache_config_path = scenario_dir / "lmcache_config.yaml"
-            write_sglang_lmcache_config(
-                args,
-                lmcache_config_path,
-            )
-            env["LMCACHE_CONFIG_FILE"] = str(lmcache_config_path)
-            engine_cmd = build_sglang_command(
-                args,
-                model_dir,
-                lmcache_config_path=lmcache_config_path,
-            )
-        else:  # pragma: no cover
-            raise ValueError(f"Unsupported engine: {engine}")
-
-        engine_proc = ManagedProcess(engine, engine_cmd, env, logs_dir / f"{engine}.log")
-        engine_proc.start()
-        wait_for_url(
-            f"http://{args.host}:{args.port}/v1/models",
-            timeout_s=args.engine_startup_timeout_s,
-            process=engine_proc,
-            label=engine,
-        )
+        lmcache_proc, engine_proc, startup = start_engine_services(
+            args, engine=engine, scenario=scenario, model_dir=model_dir,
+            scenario_dir=scenario_dir, logs_dir=logs_dir, tmp_dir=tmp_dir, l2_path=l2_path)
 
         engine_warmup_prompts = make_engine_warmup_prompt_records(args, tokenizer)
         run_warmup_prompts(
@@ -4297,6 +4376,8 @@ def run_engine_scenario(
         )
         settle_lmcache_storage(args)
         warmup_cleanup = clear_lmcache_l1_after_engine_warmup(args)
+        engine_warmup_cleanup = clear_vllm_warmup_cache(args) if engine == "vllm" else None
+        write_json(scenario_dir / "engine_warmup_cache.json", engine_warmup_cleanup)
         engine_kv_capacity = read_engine_kv_capacity(args, engine)
         write_json(scenario_dir / "engine_kv_capacity.json", engine_kv_capacity)
 
@@ -4312,6 +4393,7 @@ def run_engine_scenario(
         validate_cold_storage_baseline(warmup_cleanup.status)
         previous_lmcache_status = warmup_cleanup.status
         previous_lmcache_status["benchmark_lookup_counters"] = read_lookup_counters(args, fresh_server=True)
+        previous_engine_cache = read_cache_counters(args, engine, len(engine_warmup_prompts))
         continuous_started_at: float | None = None
         continuous_ok_request_count = 0
         mrc_batches = prepared_mrc_batches
@@ -4327,7 +4409,7 @@ def run_engine_scenario(
             settle_after: bool,
             notes: str,
         ) -> None:
-            nonlocal previous_lmcache_status, continuous_ok_request_count
+            nonlocal previous_lmcache_status, previous_engine_cache, continuous_ok_request_count
             req_metrics, wall_ms = run_workload_batch(
                 args=args,
                 scenario=scenario,
@@ -4374,6 +4456,13 @@ def run_engine_scenario(
                     iteration=iteration,
                     status=status,
                 )
+            # Continuous chat must not gain a metrics-polling barrier between
+            # passes. Its final counter delta spans the complete window, just
+            # like the LMCache storage counters.
+            window_requests = continuous_ok_request_count if storage_mode == "continuous" else ok_request_count
+            expected_requests = (None if previous_engine_cache is None else
+                                 previous_engine_cache["completed_requests"] + window_requests)
+            engine_cache = read_cache_counters(args, engine, expected_requests) if status is not None else None
             all_req.extend(req_metrics)
             with (output_dir / "requests.jsonl").open("a", encoding="utf-8") as handle:
                 for metric in req_metrics:
@@ -4408,8 +4497,16 @@ def run_engine_scenario(
                         else lmcache_proc.pid
                     ),
                     notes=notes,
+                    engine_cache_counters=engine_cache,
+                    previous_engine_cache_counters=previous_engine_cache,
                 )
             )
+            with (output_dir / "engine_cache_counters.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"scenario": scenario, "phase": phase, "iteration": iteration,
+                                         "scope": storage_metric_scope,
+                                         "current": engine_cache, "previous": previous_engine_cache}) + "\n")
+            if status is not None:
+                previous_engine_cache = engine_cache
             if status is not None:
                 with (output_dir / "telemetry.jsonl").open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps({"scenario": scenario, "phase": phase, "iteration": iteration,
@@ -4463,6 +4560,10 @@ def run_engine_scenario(
             "quiescent" if args.workload == "long-doc-qa" else "continuous"
         )
         scenario_manifest = {
+            "startup": startup,
+            "engine_cache_policy": "native_cooperation",
+            "engine_warmup_cache_cleanup": engine_warmup_cleanup,
+            "lmcache_chunk_size": args.lmcache_chunk_size,
             "engine_kv_capacity": engine_kv_capacity,
             "scenario": scenario,
             "engine": engine,
@@ -4592,6 +4693,8 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     )
     parser.add_argument("--tensor-parallel-size", type=positive_int, default=None)
     parser.add_argument("--gpu-memory-utilization", type=float, default=None)
+    parser.add_argument("--kv-cache-memory-bytes", type=positive_int, default=None,
+                        help="Explicit vLLM GPU KV budget in bytes; default uses native automatic sizing")
     parser.add_argument("--mem-fraction-static", type=float, default=None)
     parser.add_argument("--engine-startup-timeout-s", type=positive_float, default=900.0, **hidden)
     parser.add_argument("--server-extra-args", nargs=argparse.REMAINDER, default=[], **hidden)
@@ -4667,7 +4770,8 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--lmcache-http-port", type=int, default=8080, **hidden)
     parser.add_argument("--lmcache-startup-timeout-s", type=positive_float, default=180.0, **hidden)
     parser.add_argument("--lmcache-l1-size-gb", type=positive_float, default=20.0)
-    parser.add_argument("--lmcache-chunk-size", type=positive_int, default=256)
+    parser.add_argument("--lmcache-chunk-size", type=chunk_size_argument, default="auto",
+                        help="Token chunk size, or auto: start at 256 and accept an engine-reported alignment with one pre-measurement restart")
     parser.add_argument("--lmcache-eviction-policy", choices=["LRU", "IsolatedLRU", "noop"], default="LRU", **hidden)
     parser.add_argument("--lmcache-eviction-trigger-watermark", type=float, default=0.8, **hidden)
     parser.add_argument("--lmcache-eviction-ratio", type=float, default=0.2, **hidden)
@@ -4727,6 +4831,15 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
+    args.requested_lmcache_chunk_size = args.lmcache_chunk_size
+    args.lmcache_chunk_size = 256 if args.lmcache_chunk_size == "auto" else args.lmcache_chunk_size
+    if not float(args.lmcache_l1_size_gb).is_integer():
+        raise ValueError("E2E requires an integer GiB CPU L1 budget so --l1-init-size-gb initializes the full cache before measurement")
+    for name in ("gpu_memory_utilization", "mem_fraction_static"):
+        value = getattr(args, name)
+        if value is not None and not 0 < value <= 1:
+            raise ValueError(f"{name} must be in (0, 1]")
+    validate_server_extra_args(args.server_extra_args)
     if args.sample_limit is None:
         tasks = [args.dataset_config] if args.dataset_config else args.scbench_task_filter
         args.sample_limit = ((len(args.scbench_source_ids) if args.scbench_source_ids else len(tasks))
@@ -4769,7 +4882,7 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
         else default_output_dir(args.model_name, args.run_id, engine)
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("requests.jsonl", "telemetry.jsonl"):
+    for name in ("requests.jsonl", "telemetry.jsonl", "engine_cache_counters.jsonl"):
         (output_dir / name).write_text("", encoding="utf-8")
 
     tokenizer = load_tokenizer_for_counting(model_dir, args.trust_remote_code)
@@ -4842,6 +4955,11 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
             all_iterations.extend(iteration_metrics)
             all_requests.extend(request_metrics)
             scenario_manifests.append(scenario_manifest)
+            prompt_sets[-1]["lmcache_chunk_size"] = runtime_args.lmcache_chunk_size
+            for record in prompt_sets[-1]["mrc_prompts"]:
+                shared = record.get("previous_request_shared_tokens")
+                if shared is not None:
+                    record["chunk_aligned_shared_tokens"] = shared // runtime_args.lmcache_chunk_size * runtime_args.lmcache_chunk_size
 
     runs_csv = output_dir / f"{engine}_lmcache_tlrc_runs.csv"
     requests_csv = output_dir / f"{engine}_lmcache_tlrc_requests.csv"
@@ -4885,4 +5003,9 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
         print(f"Incomplete token accounting: {missing_usage} successful responses omitted completion usage", file=sys.stderr)
     if missing_lookup:
         print(f"Incomplete lookup accounting: {missing_lookup} committed windows lack reliable token counters", file=sys.stderr)
-    return 1 if missing_usage or missing_lookup or any(not row.ok for row in all_requests) else 0
+    missing_engine_cache = (sum(row.storage_metric_scope != "continuous_progress"
+                               and row.gpu_prefix_queried_tokens_delta is None for row in all_iterations)
+                            if engine == "vllm" else 0)
+    if missing_engine_cache:
+        print(f"Incomplete engine cache accounting: {missing_engine_cache} windows lack fresh GPU/connector counters", file=sys.stderr)
+    return 1 if missing_usage or missing_lookup or missing_engine_cache or any(not row.ok for row in all_requests) else 0

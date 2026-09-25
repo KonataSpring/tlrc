@@ -642,6 +642,11 @@ These are LMCache CPU cache budgets, not whole-container RAM limits. Leave room
 for the serving processes and system overhead, especially at 80 GiB. The vLLM
 GPU KV capacity uses native automatic profiling, preserving vLLM 0.29's default
 gpu_memory_utilization=0.92. No fixed KV bytes or utilization override are passed.
+Per-model `e2e` profiles and matrix CLI options can explicitly override TP and GPU
+budgets. The default vLLM token chunk is `auto`: a connector-reported block-size
+constraint permits one pre-measurement alignment restart. An explicit token chunk
+is never changed. See [model/server configuration](LMCache_e2e/README.md#model-and-server-configuration)
+before moving a run between models or server configurations.
 Available startup cache-config metrics are saved in engine_kv_capacity.json;
 unavailable exact allocation bytes are not inferred from hybrid-model token counts.
 
@@ -670,6 +675,13 @@ guarantee FS hits: use the recorded counters as evidence.
 No special experiment forces a cache tier, and measured fill/reuse passes do not
 clear L1 between passes. Normal fresh-service initialization and post-warmup
 cleanup remain in place.
+vLLM prefix caching remains enabled, including the state snapshots required by
+recurrent/attention hybrids. GPU warmup entries are cleared once before measurement;
+measured passes preserve native cache cooperation. GPU-local prefix, connector
+prefix and LMCache L1/L2 counters are recorded separately with their own query
+denominators. Continuous-chat deltas cover the final committed window without
+adding metrics-polling barriers between passes. High GPU hit rates can reduce
+LMCache/TLRC work, so use the counters when interpreting latency differences.
 
 ```bash
 # Retention-only diagnostic, already included in the default; no extra run needed.

@@ -26,6 +26,10 @@
   },
   "e2e": {
     "engine": "vllm",
+    "engine_options": {
+      "vllm": {"lmcache_chunk_size": "auto"},
+      "sglang": {"lmcache_chunk_size": 256}
+    },
     "run_repeats": 3,
     "passes": 3,
     "sample_limit": 8,

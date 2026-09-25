@@ -93,7 +93,7 @@ def cool_gpu(gpu: int, seconds: float) -> dict:
     time.sleep(seconds)
     deadline = time.monotonic() + 120
     samples = []
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+    visible = [value.strip() for value in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")]
     physical = visible[gpu] if visible != [""] and gpu < len(visible) else str(gpu)
     while True:
         result = subprocess.run(["nvidia-smi", "-i", physical,
@@ -111,7 +111,7 @@ def cool_gpu(gpu: int, seconds: float) -> dict:
 @contextmanager
 def device_monitor(gpu: int, path: Path):
     """Sample whole-device memory without CUDA synchronization; never call it an exact peak."""
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+    visible = [value.strip() for value in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")]
     physical = visible[gpu] if visible != [""] and gpu < len(visible) else str(gpu)
     with path.open("w", encoding="utf-8") as output:
         process = subprocess.Popen(["nvidia-smi", "-i", physical,

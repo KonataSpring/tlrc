@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from datetime import datetime
 import json
 import math
@@ -16,6 +17,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.experiment_utils import MATRIX_MANIFEST_SCHEMA_VERSION, validate_matrix_manifest, ROOT, append_jsonl, case_id, cool_gpu, device_monitor, fatal_gpu_error, runtime_info, snapshot_is_complete, workspace_path, write_json
 from common.experiment_utils import REPRESENTATION_CHOICES
+from LMCache_e2e.engine_configuration import (
+    chunk_size_argument, engine_option_arguments, matrix_engine_options, select_engine_devices,
+)
 
 GROUPS = ("weight", "kv", "kv-context", "kv-chunk", "e2e",
           "e2e-retention")
@@ -55,7 +59,8 @@ def input_inventory(cases: list[dict]) -> list[dict]:
     return files
 
 
-def expand(config: dict, groups: list[str], models: list[str] | None) -> list[dict]:
+def expand(config: dict, groups: list[str], models: list[str] | None,
+           engine_overrides: dict | None = None) -> list[dict]:
     cases: dict[str, dict] = {}
     micro, e2e = config["micro"], config["e2e"]
     if not micro["representations"] or any(
@@ -104,6 +109,13 @@ def expand(config: dict, groups: list[str], models: list[str] | None) -> list[di
                                 add(group, case)
                 continue
             concurrencies = [e2e["concurrency"]]
+            engine_options = matrix_engine_options(e2e, model, e2e["engine"])
+            engine_options.update(engine_overrides or {})
+            engine_option_arguments(engine_options, e2e["engine"])
+            gpu_policy = ("explicit_kv_bytes" if engine_options.get("kv_cache_memory_bytes") is not None
+                          else "explicit_utilization" if engine_options.get("gpu_memory_utilization") is not None
+                          else "explicit_static_fraction" if engine_options.get("mem_fraction_static") is not None
+                          else "engine_default_auto")
             budgets = e2e["capacity_gib"]
             if not budgets:
                 raise ValueError("E2E requires a nonempty CPU L1 capacity_gib list")
@@ -131,7 +143,9 @@ def expand(config: dict, groups: list[str], models: list[str] | None) -> list[di
                                                 "retain": retain, "context_tokens": context, "output_tokens": e2e["output_tokens"],
                                                 "concurrency": concurrency, "l1_size_gib": budget, "repeat": repeat + 1,
                                                 "context_window_limit": context_limit,
-                                                "gpu_kv_budget_policy": "engine_default_auto",
+                                                "gpu_kv_budget_policy": gpu_policy,
+                                                "engine_cache_policy": "native_cooperation",
+                                                "engine_options": engine_options,
                                                 "passes": e2e["passes"],
                                                 "sample_limit": (len(e2e["scbench_tasks"]) * e2e["scbench_samples_per_config"]
                                                                  if source == "scbench" else e2e["sample_limit"]),
@@ -176,6 +190,7 @@ def e2e_command(case: dict, directory: Path, python: str) -> list[str]:
         command += ["--mrc-schedule-policy", case["schedule"], "--mrc-rounds", str(case["mrc_rounds"])]
     command += ["--ldqa-query-per-document", str(case["queries_per_document"]),
                 "--ldqa-max-queries-per-document", str(case["max_queries_per_document"])]
+    command += engine_option_arguments(case["engine_options"], case["engine"])
     return command
 
 
@@ -199,11 +214,17 @@ def main() -> int:
                         help="CPU L1 capacities for every selected E2E group; one value runs one capacity")
     parser.add_argument("--python", default=os.environ.get("PYTHON_BIN", sys.executable))
     parser.add_argument("--engine", choices=("vllm", "sglang"))
+    parser.add_argument("--tensor-parallel-size", type=int)
+    parser.add_argument("--gpu-memory-utilization", type=float)
+    parser.add_argument("--kv-cache-memory-bytes", type=int)
+    parser.add_argument("--lmcache-chunk-size", type=chunk_size_argument)
     args = parser.parse_args()
     config = json.loads(workspace_path(args.config).read_text(encoding="utf-8"))
     config["gpu"] = args.gpu
     if args.engine:
         config["e2e"]["engine"] = args.engine
+    if any(group.startswith("e2e") for group in args.groups):
+        config["e2e"]["cuda_visible_devices"] = os.environ.get("CUDA_VISIBLE_DEVICES")
     if args.iters is not None:
         config["micro"]["iters"] = args.iters
     if args.run_repeats is not None:
@@ -213,15 +234,19 @@ def main() -> int:
     if config["micro"]["iters"] < 1 or config["e2e"]["run_repeats"] < 1 or args.gpu < 0:
         parser.error("Iterations, repeats and GPU index are invalid")
     if not config["e2e"]["capacity_gib"] or any(
-        not math.isfinite(value) or value <= 0 for value in config["e2e"]["capacity_gib"]
+        isinstance(value, bool) or not math.isfinite(value) or value <= 0 or not float(value).is_integer()
+        for value in config["e2e"]["capacity_gib"]
     ):
-        parser.error("L1 budgets must be a nonempty list of finite positive GiB values")
+        parser.error("L1 budgets must be a nonempty list of positive integer GiB values")
     e2e = config["e2e"]
     if not 0 <= e2e["synthetic_min_input_tokens"] <= e2e["synthetic_input_tokens"]:
         parser.error("synthetic_min_input_tokens must be within the synthetic input cap")
     if e2e["synthetic_input_tokens"] + e2e["output_tokens"] + 16 > e2e["context_window_limit"]:
         parser.error("Synthetic input plus output and safety margin exceeds context_window_limit")
-    cases = expand(config, list(dict.fromkeys(args.groups)), args.models)
+    engine_overrides = {name: getattr(args, name) for name in (
+        "tensor_parallel_size", "gpu_memory_utilization", "kv_cache_memory_bytes", "lmcache_chunk_size")
+        if getattr(args, name) is not None}
+    cases = expand(config, list(dict.fromkeys(args.groups)), args.models, engine_overrides)
     if args.sources:
         cases = [case for case in cases if case.get("source") in args.sources]
     if not cases:
@@ -291,7 +316,15 @@ def main() -> int:
     failures = 0
     for index, bundle in enumerate(bundles.values()):
         first = bundle[0]
-        telemetry = cool_gpu(args.gpu, config["cooldown_seconds"])
+        device_count = (first["engine_options"].get("tensor_parallel_size") or 1) if first["kind"] == "e2e" else 1
+        selected_devices = (select_engine_devices(args.gpu, device_count, os.environ.get("CUDA_VISIBLE_DEVICES"))
+                            if first["kind"] == "e2e" else None)
+        device_telemetry = [
+            {"logical_gpu": args.gpu + rank,
+             "device_id": None if selected_devices is None else selected_devices[rank],
+             **cool_gpu(args.gpu + rank, config["cooldown_seconds"] if rank == 0 else 0)}
+            for rank in range(device_count)]
+        telemetry = {**device_telemetry[0], "devices": device_telemetry}
         attempt = f"{first['case_id']}_{time.time_ns()}"
         log = root / "logs" / f"worker_{attempt}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -301,19 +334,21 @@ def main() -> int:
         if first["kind"] == "e2e":
             interpreter = os.environ.get(f"{first['engine'].upper()}_PYTHON", args.python)
             command = e2e_command(first, root / "cases" / first["case_id"], interpreter)
+            write_json(root / "cases" / first["case_id"] / "engine_launch.json",
+                       {"command": command, "cuda_visible_devices": selected_devices})
         else:
             bundle_path = root / "logs" / f"worker_{attempt}.json"
             write_json(bundle_path, {"root": str(root), "cases": bundle, "continue_on_error": args.continue_on_error,
                                     "snapshot_export": snapshot_spec if first["kind"] == "kv" else None})
             command = [args.python, str(ROOT / "benchmarks/pythonAPI/benchmark_suite.py"), str(bundle_path)]
         print(f"[worker] {first['kind']} model={first['model']} cases={len(bundle)} log={log}", flush=True)
-        with device_monitor(args.gpu, log.with_suffix(".gpu.csv")), log.open("w", encoding="utf-8") as stream:
+        with ExitStack() as monitors, log.open("w", encoding="utf-8") as stream:
+            for rank in range(device_count):
+                sample_path = log.with_suffix(".gpu.csv" if rank == 0 else f".gpu-rank{rank}.csv")
+                monitors.enter_context(device_monitor(args.gpu + rank, sample_path))
             env = dict(os.environ, PYTHONUNBUFFERED="1")
             if first["kind"] == "e2e":
-                visible = env.get("CUDA_VISIBLE_DEVICES", "").split(",")
-                if visible != [""] and args.gpu >= len(visible):
-                    raise ValueError("GPU index is outside CUDA_VISIBLE_DEVICES")
-                env["CUDA_VISIBLE_DEVICES"] = visible[args.gpu] if visible != [""] else str(args.gpu)
+                env["CUDA_VISIBLE_DEVICES"] = ",".join(selected_devices)
             process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, cwd=ROOT, env=env,
                 start_new_session=os.name != "nt",
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)

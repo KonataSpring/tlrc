@@ -172,12 +172,87 @@ not independent repetitions.
 The vLLM GPU KV budget uses native automatic profiling after model loading.
 The default command passes neither --kv-cache-memory-bytes nor
 --gpu-memory-utilization, preserving vLLM 0.29's default utilization of 0.92.
-An explicit utilization override is available on the direct runner. Startup
+Explicit utilization overrides are available on the direct and matrix runners;
+`--kv-cache-memory-bytes` selects an explicit GPU KV budget. Startup
 engine_kv_capacity.json records available cache-config metrics (blocks, token
 capacity and concurrency); unavailable exact allocation bytes remain null.
+When a fixed KV budget is selected, vLLM uses its explicit-budget behavior rather
+than automatic KV sizing from the utilization fraction.
 No automatic shortening, precision change, or concurrency reduction occurs on OOM.
 Text-only serving uses --language-model-only. Full-checkpoint weight benchmarks
 are a different scope and include all supported checkpoint tensors.
+
+## Model and Server Configuration
+
+vLLM prefix caching remains enabled so GPU-local cache and LMCache cooperate.
+After engine warmup, GPU-local entries are cleared once through the native reset
+endpoint with `reset_external=false`; no GPU or LMCache cache is forcibly cleared
+during measured fill/reuse/chat. The runner enables vLLM's developer endpoints
+for that initial cleanup. Keep the benchmark server on its default localhost
+binding unless remote access is deliberately needed.
+
+Model profiles come from each local `config.json`, including its text config,
+layer types, sliding window and shared-KV fields. Models with declared recurrent
+layers (such as Qwen3.5's `linear_attention`) use Mamba `align` snapshots by
+default. Gemma's sliding/global attention and shared-KV layouts remain owned by
+the engine and connector. Model names and a different model's observed block
+size are not used to guess tensor geometry.
+
+`--lmcache-chunk-size auto` starts with 256 tokens. If the installed vLLM/LMCache
+connector reports that this must be a multiple of its resolved block size, the
+runner stops both services and restarts once with the smallest valid multiple
+at least 256, before warmup or measurement. All attempts, declared model profile,
+resolved geometry and effective chunk size are recorded in `startup.json`.
+Explicit integer values are never adjusted. OOM, IPC, import and other startup
+errors do not trigger configuration changes. For a fixed deployment, use the
+recorded valid value explicitly to avoid the extra startup; revalidate after
+changing model, TP, dtype, attention backend or engine version. This token chunk
+is independent of TLRC's 65,536-byte codec chunk.
+
+Per-model server settings can be added to the corresponding entry in
+`benchmarks/configs/matrix_config.json`. For example, the following fields on a
+model entry request TP=2 while retaining automatic token-chunk negotiation:
+
+```json
+{
+  "id": "Qwen/Qwen3.5-4B",
+  "sensitivity": true,
+  "e2e": {
+    "vllm": {
+      "tensor_parallel_size": 2,
+      "lmcache_chunk_size": "auto"
+    }
+  }
+}
+```
+
+The global `e2e.engine_options` profile supplies defaults; a model's `e2e` profile
+overrides them, and matrix CLI overrides take precedence. Supported fields are
+`tensor_parallel_size`, `lmcache_chunk_size`, `server_extra_args` (a list of native
+engine arguments), vLLM's `gpu_memory_utilization` / `kv_cache_memory_bytes`, and
+SGLang's `mem_fraction_static` / `sglang_page_size`. Final options and native-cache
+policy participate in case identities and resume matching. Use a new run ID for
+changed settings. CPU L1 capacities must be integer GiB so the entire requested
+cache is initialized before measurement.
+
+For E2E, matrix `--gpu` is the first logical device in the caller's
+`CUDA_VISIBLE_DEVICES` order; TP selects that many consecutive entries. Without
+an existing mask, it selects consecutive device ordinals. All selected devices
+are checked for idleness and monitored, and `engine_launch.json` records the
+selection. A changed visibility mask invalidates E2E resume. Put TP, GPU budget
+and chunk overrides in the typed benchmark options, not `server_extra_args`.
+
+```bash
+# Preview only; choose TP and GPU budgets for the actual Linux server.
+"$PYTHON_BIN" benchmarks/common/run_matrix.py --engine vllm --groups e2e \
+  --models Qwen/Qwen3.5-4B --sources synthetic --l1-budgets-gib 16 \
+  --run-repeats 1 --tensor-parallel-size 2 --lmcache-chunk-size auto --dry-run
+```
+
+Remove `--dry-run` and add a fresh `--run-id` to execute. These settings do not
+add WSL options, force eager mode, reduce model precision, shorten the workload,
+or reduce concurrency after failures. SGLang retains its independent native
+configuration and still requires its own model/connector validation.
 
 ## Sample and Request Counts
 
@@ -229,6 +304,16 @@ independent restarts and workload-specific passes; these are different units.
   subscribers disabled. Core generate_report remains off. Lookup token counters
   distinguish L1 from L2; missing counters or dropped events invalidate token
   deltas. Existing object-hit, eviction, admission, FS I/O, and backlog metrics remain.
+- vLLM `gpu_prefix_*` counters describe GPU-local queried/hit tokens;
+  `connector_prefix_*` counters describe the engine's external-cache queries/hits.
+  Existing `lookup_*` counters separately describe LMCache L1/L2 lookup events.
+  These denominators are different: do not add hit percentages or attribute a
+  GPU-local hit to TLRC. The runner waits for the engine's completed-request
+  counter before accepting a snapshot; missing/stale counters remain unavailable.
+  Continuous chat polls only at its final committed boundary, preserving the
+  no-barrier protocol between passes. Its intermediate rows contain no cache
+  delta; summaries count the final whole-window delta once. SGLang's GPU-local
+  counters are not claimed by this vLLM-specific collector.
 - Cache placement is natural throughout measured passes: no forced L1 clearing
   between fill and reuse, and no requested-tier pass/fail rule. L1/L2 lookup,
   eviction and FS I/O counters still report where data was actually retrieved.
@@ -240,6 +325,7 @@ independent restarts and workload-specific passes; these are different units.
 
 Matrix output is BM_results/<run_id>/manifest.json, cases/<case_id>/, and logs/.
 Cases contain the exact config, runs.csv, requests.jsonl, telemetry.jsonl,
+engine_cache_counters.jsonl, per-scenario startup.json,
 native runner manifests, server logs, and status.json. Failed cases are not
 successful zero-latency rows; failures.jsonl records worker failures.
 Worker logs also include 200-ms device-memory samples and their sampled peak,

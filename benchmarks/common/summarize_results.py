@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 from collections import defaultdict
 import json
 from pathlib import Path
@@ -40,6 +41,8 @@ def summarize(root: Path) -> None:
             continue
         if case["kind"] == "e2e":
             records = json_lines(directory / "requests.jsonl")
+            with (directory / "runs.csv").open(newline="", encoding="utf-8") as handle:
+                windows = list(csv.DictReader(handle))
             phases = defaultdict(list)
             for row in records:
                 phases[row["phase"]].append(row)
@@ -51,6 +54,16 @@ def summarize(root: Path) -> None:
                     result[metric + "_n"] = len(values)
                     for q in (50, 95, 99):
                         result[f"{metric}_p{q}"] = quantile(values, q / 100) if q != 99 or len(values) >= 1000 else None
+                committed = [row for row in windows if row["phase"] == phase
+                             and row.get("storage_metric_scope") != "continuous_progress"]
+                for metric in ("gpu_prefix_queried_tokens_delta", "gpu_prefix_hit_tokens_delta",
+                               "connector_prefix_queried_tokens_delta", "connector_prefix_hit_tokens_delta",
+                               "lookup_requested_tokens_delta", "lookup_l1_hit_tokens_delta", "lookup_l2_hit_tokens_delta"):
+                    values = [row.get(metric) for row in committed]
+                    result[metric] = sum(float(value) for value in values) if values and all(value not in (None, "") for value in values) else None
+                for prefix in ("gpu_prefix", "connector_prefix"):
+                    queries, hits = result[f"{prefix}_queried_tokens_delta"], result[f"{prefix}_hit_tokens_delta"]
+                    result[f"{prefix}_hit_rate"] = hits / queries if queries and hits is not None else None
                 summaries.append(result)
         else:
             rows = json_lines(directory / "runs.jsonl")
@@ -67,6 +80,7 @@ def summarize(root: Path) -> None:
         "percentiles": "individual successful requests grouped by case and phase; never means of percentiles",
         "p99_minimum_samples": 1000,
         "inference": "descriptive statistics only; no confidence interval or significance claim",
+        "cache_counters": "sum committed window deltas; continuous chat uses its final whole-window delta once. GPU, connector and LMCache lookup counters have separate denominators",
         "pairing": "use config.json; same model/input/seed/context/tier/repeat with only representation or policy changed"})
 
 
