@@ -15,7 +15,8 @@ enum class TensorPrecision {
   FP16 = 1,
   BF16 = 2,
   FP8_E5M2 = 3,
-  FP8_E4M3FN = 4
+  FP8_E4M3FN = 4,
+  INT8 = 5  // Signed quantized values; tensor NONE/DIRECT only, no split encoding.
 };
 
 struct TensorLayout {

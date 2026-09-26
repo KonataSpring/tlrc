@@ -46,11 +46,18 @@ inline void validate_compression_mode(CompressionMode mode) {
   common::require_enum(kCompressionModes, mode, "compression_mode");
 }
 
+inline void validate_tensor_compression_mode(CompressionMode mode, TensorPrecision precision) {
+  (void)storage_element_size(precision);
+  if (precision == TensorPrecision::INT8 && uses_split(mode))
+    common::throw_invalid("INT8 supports NONE and DIRECT; EXP, SM and BOTH require floating-point tensors");
+}
+
 // nvCOMP 5.3 ans.h: FLOAT16 covers all 16-bit floating formats; E4M3
 // has its own mode. Neither FP32 nor E5M2 has a native ANS mode.
 // Bitcomp/Cascaded operate on same-width integer bit patterns, not a
 // numeric cast. Byte codecs see the unchanged byte sequence (no shuffle).
 inline DataType direct_codec_data_type(CodecAlgorithm algorithm, TensorPrecision precision) {
+  if (precision == TensorPrecision::INT8) return DataType::CHAR;
   if (algorithm == CodecAlgorithm::ANS) {
     switch (precision) {
       case TensorPrecision::BF16:

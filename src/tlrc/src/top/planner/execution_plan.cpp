@@ -336,7 +336,7 @@ ExecutionPlan make_execution_plan(const TlrPackageMeta& meta,
 }
 
 InternalSplitCompressPlan make_tensor_plan(const EncodeRequest& req, bool metrics) {
-  auto plan = make_split_compress_plan(req.tensors, metrics);
+  auto plan = make_split_compress_plan(req.tensors, req.compression_mode, metrics);
   if (!uses_split(req.compression_mode)) {
     for (std::size_t i = 0; i < req.tensors.size(); ++i) {
       const auto& input = req.tensors[i];

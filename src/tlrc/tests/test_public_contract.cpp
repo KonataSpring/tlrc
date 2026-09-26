@@ -56,3 +56,11 @@ TEST(PublicCpu, ScalarAndPackedTailSizes) {
     EXPECT_GE(encoding.sm_bytes(65), encoding.sm_bytes(64));
   }
 }
+
+TEST(PublicCpu, Int8IsAStoragePrecisionWithoutSplitFields) {
+  EXPECT_EQ(static_cast<int>(TensorPrecision::INT8), 5);
+  EXPECT_EQ(storage_element_size(TensorPrecision::INT8), 1u);
+  EXPECT_EQ(tensor_precision_from_string("int8"), TensorPrecision::INT8);
+  EXPECT_EQ(tensor_precision_to_string(TensorPrecision::INT8), "int8");
+  EXPECT_THROW(split_encoding_for_precision(TensorPrecision::INT8), std::invalid_argument);
+}

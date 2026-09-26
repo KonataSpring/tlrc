@@ -49,6 +49,10 @@ TEST_P(TensorCuda, BitExactLayoutsAndReports) {
     }
   }
 }
+INSTANTIATE_TEST_SUITE_P(Int8Representations, TensorCuda, testing::Combine(
+    testing::Values(CompressionMode::NONE, CompressionMode::DIRECT),
+    testing::Values(TensorPrecision::INT8)));
+
 INSTANTIATE_TEST_SUITE_P(AllModesAndPrecisions, TensorCuda, testing::Combine(
     testing::Values(CompressionMode::NONE, CompressionMode::EXP, CompressionMode::SM,
                     CompressionMode::BOTH, CompressionMode::DIRECT),

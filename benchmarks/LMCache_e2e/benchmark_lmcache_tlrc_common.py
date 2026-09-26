@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -2105,47 +2106,32 @@ def http_request_body(
     return body.decode("utf-8", errors="replace")
 
 
-def try_http_request_json(
-    method: str, url: str, payload: dict[str, Any] | None = None, timeout_s: float = 10.0
-) -> Any | None:
-    try:
-        return http_request_json(method, url, payload, timeout_s)
-    except Exception:
-        return None
-
-
-def lmcache_storage_idle(status: Any | None) -> bool | None:
+def lmcache_storage_idle(status: Any) -> bool:
     """Return whether LMCache has no pending store or prefetch work."""
     if not isinstance(status, dict):
-        return None
+        raise ValueError("status response must be a JSON object")
     sm = status.get("storage_manager")
     if not isinstance(sm, dict):
         sm = status
-    if not isinstance(sm, dict):
-        return None
-    l1 = sm.get("l1_manager")
-    store = sm.get("store_controller")
-    prefetch = sm.get("prefetch_controller")
-    if not all(isinstance(item, dict) for item in (l1, store, prefetch)):
-        return None
-    assert (
-        isinstance(l1, dict)
-        and isinstance(store, dict)
-        and isinstance(prefetch, dict)
+    required = (
+        ("l1_manager", "pending_unpublished_write_count"),
+        ("store_controller", "in_flight_task_count"),
+        ("store_controller", "pending_keys_count"),
+        ("prefetch_controller", "submission_queue_size"),
+        ("prefetch_controller", "pending_queue_size"),
+        ("prefetch_controller", "in_flight_request_count"),
+        ("prefetch_controller", "lookup_phase_count"),
+        ("prefetch_controller", "load_phase_count"),
     )
-    raw_values = (
-        l1.get("pending_unpublished_write_count"),
-        store.get("in_flight_task_count"),
-        store.get("pending_keys_count"),
-        prefetch.get("submission_queue_size"),
-        prefetch.get("pending_queue_size"),
-        prefetch.get("in_flight_request_count"),
-        prefetch.get("lookup_phase_count"),
-        prefetch.get("load_phase_count"),
-    )
-    if any(value is None for value in raw_values):
-        return None
-    pending_values = [int(value or 0) for value in raw_values]
+    pending_values = []
+    for controller, field in required:
+        section = sm.get(controller)
+        if not isinstance(section, dict) or field not in section:
+            raise ValueError(f"missing required status field: {controller}.{field}")
+        value = section[field]
+        if type(value) is not int or value < 0:
+            raise ValueError(f"status field {controller}.{field} must be a nonnegative integer; got {value!r}")
+        pending_values.append(value)
     return all(value == 0 for value in pending_values)
 
 
@@ -2153,46 +2139,91 @@ def wait_for_lmcache_storage_idle(
     args: argparse.Namespace,
     *,
     poll_s: float = 0.25,
+    process: ManagedProcess | None = None,
+    diagnostics_path: Path | None = None,
 ) -> StorageSettleResult:
     """Poll LMCache /status until all asynchronous storage work drains."""
     started = time.perf_counter()
     deadline = started + args.request_timeout_s
     poll_count = 0
+    url = f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/status"
+    last_error: Exception | None = None
+    last_status: Any = None
+
+    def record(outcome: str, **details: Any) -> None:
+        entry = {"recorded_at_unix_ns": time.time_ns(), "url": url,
+                 "poll_count": poll_count, "elapsed_ms": (time.perf_counter() - started) * 1000,
+                 "outcome": outcome, **details}
+        if diagnostics_path is not None:
+            try:
+                with diagnostics_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            except OSError as error:
+                print(f"Could not write storage diagnostics to {diagnostics_path}: {error}", file=sys.stderr)
+
     while True:
-        status = try_http_request_json(
-            "GET",
-            f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/status",
-            timeout_s=10.0,
-        )
-        poll_count += 1
-        idle = lmcache_storage_idle(status)
-        if idle is True:
-            assert isinstance(status, dict)
-            return StorageSettleResult(
-                elapsed_ms=(time.perf_counter() - started) * 1000.0,
-                poll_count=poll_count,
-                status=status,
-            )
-        if idle is None:
-            raise RuntimeError(
-                "LMCache /status does not expose enough controller state to "
-                "establish storage quiescence"
-            )
-        if time.perf_counter() >= deadline:
+        if process is not None and (returncode := process.poll()) is not None:
+            record("service_exited", returncode=returncode, last_status=last_status)
+            raise RuntimeError(f"LMCache exited with returncode={returncode} while waiting for {url}") from last_error
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            record("deadline_exceeded", last_status=last_status,
+                   last_error=None if last_error is None else repr(last_error))
+            detail = (f"last request error: {last_error!r}" if last_error is not None
+                      else "no confirmed idle state within the deadline")
             raise TimeoutError(
-                "Timed out waiting for LMCache storage to become quiescent "
-                f"after {args.request_timeout_s:.1f}s"
-            )
-        time.sleep(poll_s)
+                f"Timed out waiting for {url} to become quiescent after "
+                f"{args.request_timeout_s:.1f}s ({poll_count} polls; {detail})"
+            ) from last_error
+        poll_count += 1
+        try:
+            body = http_request_body("GET", url, timeout_s=min(10.0, remaining))
+        except urllib.error.HTTPError as error:
+            retry = error.code in (408, 429) or 500 <= error.code < 600
+            record("http_error", error_type=type(error).__name__, error=str(error),
+                   http_status=error.code, retry=retry)
+            error.close()
+            if not retry:
+                raise RuntimeError(f"LMCache status request failed: {url}: HTTP {error.code} {error.reason}") from error
+            last_error = error
+        except (OSError, urllib.error.URLError, http.client.HTTPException) as error:
+            record("transport_error", error_type=type(error).__name__, error=str(error), retry=True)
+            last_error = error
+        else:
+            try:
+                status = json.loads(body)
+            except json.JSONDecodeError as error:
+                record("invalid_json", error_type=type(error).__name__, error=str(error),
+                       response_excerpt=body[:4096], response_characters=len(body))
+                raise RuntimeError(f"LMCache {url} returned invalid JSON: {error}") from error
+            try:
+                idle = lmcache_storage_idle(status)
+            except ValueError as error:
+                record("invalid_state", error=str(error), response=status)
+                raise RuntimeError(f"LMCache {url} returned invalid controller state: {error}") from error
+            last_status = status
+            last_error = None
+            if idle and time.perf_counter() <= deadline:
+                record("idle")
+                return StorageSettleResult(
+                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    poll_count=poll_count,
+                    status=status,
+                )
+        time.sleep(min(poll_s, max(0.0, deadline - time.perf_counter())))
 
 
-def settle_lmcache_storage(args: argparse.Namespace) -> StorageSettleResult:
+def settle_lmcache_storage(
+    args: argparse.Namespace, *, process: ManagedProcess | None = None,
+    diagnostics_path: Path | None = None,
+) -> StorageSettleResult:
     """Commit asynchronous LMCache work and return its terminal status."""
-    return wait_for_lmcache_storage_idle(args)
+    return wait_for_lmcache_storage_idle(args, process=process, diagnostics_path=diagnostics_path)
 
 
 def clear_lmcache_l1_after_engine_warmup(
     args: argparse.Namespace,
+    *, process: ManagedProcess | None = None, diagnostics_path: Path | None = None,
 ) -> StorageSettleResult:
     """Clear warmup objects after storage is idle, then verify an empty L1."""
     response = http_request_json(
@@ -2202,7 +2233,7 @@ def clear_lmcache_l1_after_engine_warmup(
     )
     if not isinstance(response, dict) or response.get("status") != "ok":
         raise RuntimeError(f"LMCache /cache/clear failed: {response!r}")
-    result = settle_lmcache_storage(args)
+    result = settle_lmcache_storage(args, process=process, diagnostics_path=diagnostics_path)
     metrics = extract_lmcache_status(result.status)
     if metrics["lmcache_l1_object_count"] != 0:
         raise RuntimeError(
@@ -2327,6 +2358,14 @@ def validate_lmcache_metrics_available(
         )
 
     if scenario == "tlrc":
+        if (phase != "baseline"
+                and (metrics.get("lmcache_tlrc_store_attempt_count") or 0) > 0
+                and metrics.get("lmcache_tlrc_store_success_count") == 0
+                and (metrics.get("lmcache_tlrc_store_failure_count") or 0) > 0):
+            raise RuntimeError(
+                f"TLRC has no successful compressed stores for {location}; "
+                "inspect the LMCache store errors before accepting performance results"
+            )
         if not _has_any_metric(
             metrics,
             (
@@ -4358,12 +4397,16 @@ def run_engine_scenario(
     lmcache_proc: ManagedProcess | None = None
     engine_proc: ManagedProcess | None = None
     scenario_manifest: dict[str, Any] | None = None
+    progress: dict[str, Any] = {"stage": "startup", "persisted_request_count": 0}
 
     try:
         lmcache_proc, engine_proc, startup = start_engine_services(
             args, engine=engine, scenario=scenario, model_dir=model_dir,
             scenario_dir=scenario_dir, logs_dir=logs_dir, tmp_dir=tmp_dir, l2_path=l2_path)
+        settle_options = {"process": lmcache_proc,
+                          "diagnostics_path": scenario_dir / "storage_status.jsonl"}
 
+        progress["stage"] = "engine_warmup"
         engine_warmup_prompts = make_engine_warmup_prompt_records(args, tokenizer)
         run_warmup_prompts(
             args=args,
@@ -4374,8 +4417,10 @@ def run_engine_scenario(
             base_url=f"http://{args.host}:{args.port}",
             tokenizer=tokenizer,
         )
-        settle_lmcache_storage(args)
-        warmup_cleanup = clear_lmcache_l1_after_engine_warmup(args)
+        progress["stage"] = "warmup_storage_settle"
+        settle_lmcache_storage(args, **settle_options)
+        progress["stage"] = "warmup_cache_cleanup"
+        warmup_cleanup = clear_lmcache_l1_after_engine_warmup(args, **settle_options)
         engine_warmup_cleanup = clear_vllm_warmup_cache(args) if engine == "vllm" else None
         write_json(scenario_dir / "engine_warmup_cache.json", engine_warmup_cleanup)
         engine_kv_capacity = read_engine_kv_capacity(args, engine)
@@ -4410,6 +4455,9 @@ def run_engine_scenario(
             notes: str,
         ) -> None:
             nonlocal previous_lmcache_status, previous_engine_cache, continuous_ok_request_count
+            progress.update(stage="requests", phase=phase, iteration=iteration,
+                            pass_requests_persisted=False, pass_request_count=None,
+                            foreground_wall_ms=None)
             req_metrics, wall_ms = run_workload_batch(
                 args=args,
                 scenario=scenario,
@@ -4422,8 +4470,21 @@ def run_engine_scenario(
                 source_texts=source_texts,
                 prepared_mrc_batches=mrc_batches,
             )
+            post_request_started = time.perf_counter()
+            # Preserve completed foreground observations even when the storage
+            # drain or subsequent metrics validation fails. These rows alone do
+            # not establish a committed storage window or a successful case.
+            progress["stage"] = "persist_requests"
+            with (output_dir / "requests.jsonl").open("a", encoding="utf-8") as handle:
+                for metric in req_metrics:
+                    handle.write(json.dumps(asdict(metric), ensure_ascii=False) + "\n")
+            all_req.extend(req_metrics)
+            progress.update(pass_requests_persisted=True,
+                            persisted_request_count=len(all_req),
+                            pass_request_count=len(req_metrics), foreground_wall_ms=wall_ms)
             ok_request_count = sum(item.ok for item in req_metrics)
-            settle_result = settle_lmcache_storage(args) if settle_after else None
+            progress["stage"] = "storage_settle"
+            settle_result = settle_lmcache_storage(args, **settle_options) if settle_after else None
             status = (
                 settle_result.status
                 if settle_result is not None
@@ -4432,7 +4493,11 @@ def run_engine_scenario(
             if storage_mode == "quiescent":
                 assert settle_result is not None
                 committed_request_count: int | None = ok_request_count
-                committed_wall_ms: float | None = wall_ms + settle_result.elapsed_ms
+                # Persistence may overlap asynchronous storage work; include
+                # that interval in committed throughput rather than hiding it.
+                committed_wall_ms: float | None = (
+                    wall_ms + (time.perf_counter() - post_request_started) * 1000.0
+                )
                 storage_metric_scope = "quiescent_pass"
             else:
                 continuous_ok_request_count += ok_request_count
@@ -4447,6 +4512,7 @@ def run_engine_scenario(
                         time.perf_counter() - continuous_started_at
                     ) * 1000.0
                     storage_metric_scope = "continuous_final"
+            progress["stage"] = "metrics"
             if status is not None:
                 status["benchmark_lookup_counters"] = read_lookup_counters(args)
                 validate_lmcache_metrics_available(
@@ -4463,10 +4529,7 @@ def run_engine_scenario(
             expected_requests = (None if previous_engine_cache is None else
                                  previous_engine_cache["completed_requests"] + window_requests)
             engine_cache = read_cache_counters(args, engine, expected_requests) if status is not None else None
-            all_req.extend(req_metrics)
-            with (output_dir / "requests.jsonl").open("a", encoding="utf-8") as handle:
-                for metric in req_metrics:
-                    handle.write(json.dumps(asdict(metric), ensure_ascii=False) + "\n")
+            progress["stage"] = "record_iteration"
             all_iter.append(
                 aggregate_iteration(
                     scenario=scenario,
@@ -4591,6 +4654,19 @@ def run_engine_scenario(
             "l2_fs_cleaned": False,
         }
         return all_iter, all_req, scenario_manifest
+    except BaseException as error:
+        failure = {"scenario": scenario, "engine": engine,
+                   "token_pair_label": args.token_pair_label,
+                   "recorded_at_unix_ns": time.time_ns(), **progress,
+                   "error_type": type(error).__name__, "error": str(error),
+                   "cause": None if error.__cause__ is None else repr(error.__cause__),
+                   "committed_window_valid": False}
+        try:
+            write_json(scenario_dir / "failure.json", failure)
+        except OSError as write_error:
+            print(f"Could not write scenario failure record: {write_error}; original error: {error!r}",
+                  file=sys.stderr)
+        raise
     finally:
         if engine_proc is not None:
             engine_proc.stop()

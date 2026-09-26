@@ -8,6 +8,8 @@ namespace tlrc {
 namespace {
 TensorPrecision precision_for_tensor(const at::Tensor& tensor) {
   switch (tensor.scalar_type()) {
+    case at::ScalarType::Char:
+      return TensorPrecision::INT8;
     case at::ScalarType::Float:
       return TensorPrecision::FP32;
     case at::ScalarType::Half:
@@ -26,6 +28,8 @@ TensorPrecision precision_for_tensor(const at::Tensor& tensor) {
 
 at::ScalarType scalar_type_for_precision(TensorPrecision precision) {
   switch (precision) {
+    case TensorPrecision::INT8:
+      return at::ScalarType::Char;
     case TensorPrecision::FP32:
       return at::ScalarType::Float;
     case TensorPrecision::FP16:

@@ -49,6 +49,19 @@ length, so it does not assume an integer EXP/SM byte count per tensor element.
 Core FP8 support requires correctly typed FP8 tensors at the staging boundary;
 it does not reinterpret an engine's opaque `uint8` cache or manage its scales.
 
+For vLLM's unified recurrent-state pages, registration uses the engine's
+`MambaSpec.shapes` and `dtypes` to expose each real state as a typed, borrowed
+view. Each snapshot is one physical slot with the original logical block size.
+The same grouping and block IDs drive raw and TLRC transfers. Gather/scatter
+touch only state bytes; page padding and sibling layers remain unchanged in
+the engine allocation. No numeric cast, model-name inference or extra repacking
+copy is required. BF16 convolution state and FP32 recurrent state therefore
+reach TLRC as their actual types, rather than as an opaque INT8 transfer pool.
+Cache contents are layout-specific: use a fresh cache namespace when registered
+state layouts change. Paper runs start each case with an empty L2 directory.
+True `torch.int8` quantized tensors use TLRC DIRECT; integer tensors are not
+eligible for EXP/SM/BOTH and their quantization parameters remain host-owned.
+
 The TLRC JSON option `compression_mode` selects `exp` (default), `sm`, `both`,
 or `direct`. The mode and both fields' backend/subchunk descriptors survive
 per-key slicing and batched restore. DIRECT uses the core's algorithm-specific
@@ -150,6 +163,7 @@ runtime's generated gRPC interfaces.
 |---|---|
 | `lmcache/v1/multiprocess/client_lifecycle.py` | Shared heartbeat, ping, timeout and chunk-size queries for both serving engines. |
 | `lmcache/integration/vllm/vllm_multi_process_adapter.py` | vLLM MP request/transfer adaptation and client lifecycle handoff. |
+| `lmcache/integration/vllm/recurrent_state_views.py`, `lmcache_mp_connector.py` | Validate unified recurrent-state regions, register zero-copy typed views, and regroup their transfer geometry while preserving engine block IDs, snapshot windows and allocation ownership. |
 | `lmcache/integration/sglang/multi_process_adapter.py` | SGLang MP request/transfer adaptation and client lifecycle handoff. |
 | `lmcache/v1/distributed/config.py` | Parses and validates `tlrc_mode`; restricts compressed objects to L2 adapters that report exact sizes during lookup. |
 | `lmcache/v1/distributed/storage_manager.py` | Owns the compression controller and exposes compressed store, restore, publication, rollback, status, and shutdown hooks; also reports capacity-driven L1 store admission rejections. |

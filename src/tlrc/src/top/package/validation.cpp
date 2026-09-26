@@ -80,6 +80,7 @@ void validate_tlr_package_meta(const TlrPackageMeta& meta) {
   BatchedCodecBackend package_exp_backend = BatchedCodecBackend::LOW_LEVEL;
 
   for (const auto& t : meta.tensors) {
+    top::planner::validate_tensor_compression_mode(meta.compression_mode, t.precision);
     validate_tensor_layout(TensorInfo{t.name, t.tensor_index, t.layer_name, t.precision, t.layout,
                                      t.source_storage_byte_offset, t.source_storage_byte_size});
     if (t.name.empty()) {
@@ -106,7 +107,8 @@ void validate_tlr_package_meta(const TlrPackageMeta& meta) {
       common::throw_invalid("tensor source storage bytes are smaller than layout requires");
     }
 
-    const auto enc = split_encoding_for_precision(t.precision);
+    const auto enc = top::planner::uses_split(meta.compression_mode)
+        ? split_encoding_for_precision(t.precision) : SplitEncoding{};
     const auto expected_exp_logical_bytes = top::planner::uses_split(meta.compression_mode)
         ? enc.exp_bytes(t.layout.numel()) : top::planner::raw_part_bytes(t.precision, t.layout, t.source_storage_byte_size);
     const auto expected_sm_logical_bytes = top::planner::uses_split(meta.compression_mode)

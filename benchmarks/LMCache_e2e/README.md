@@ -328,6 +328,20 @@ Cases contain the exact config, runs.csv, requests.jsonl, telemetry.jsonl,
 engine_cache_counters.jsonl, per-scenario startup.json,
 native runner manifests, server logs, and status.json. Failed cases are not
 successful zero-latency rows; failures.jsonl records worker failures.
+Each measured pass writes its completed request records before storage settling
+and metrics validation. If either step fails, those foreground observations remain
+in requests.jsonl; they do not establish a valid committed storage window.
+Per-scenario failure.json records the stage, pass, original error/cause and
+whether that pass's requests were persisted.
+
+Storage settling retries connection/read failures and transient HTTP responses
+(408, 429 and 5xx) within --request-timeout-s, checking LMCache process liveness
+between attempts. Each HTTP attempt sets a connection/read timeout of 10 seconds,
+clipped to the remaining budget. Invalid JSON, missing/invalid controller counters and permanent
+HTTP errors fail with distinct diagnostics. Per-scenario storage_status.jsonl
+records request errors, response excerpts for malformed JSON, invalid state,
+deadline failures and successful idle observations. Unavailable status is never
+treated as idle storage.
 Worker logs also include 200-ms device-memory samples and their sampled peak,
 including native allocations. This is not an exact peak or process attribution;
 request and telemetry timestamps distinguish serving from startup/cleanup.
@@ -343,6 +357,8 @@ or large input payloads.
 Model/connector support still requires server-side verification. The benchmark
 does not claim that mixed recurrent/attention state is fully supported merely
 because the model starts; missing required status/counter data is an error.
+Measured TLRC windows with failed store attempts and no successful compressed
+stores fail acceptance even when inference requests succeeded.
 SGLang remains available via --engine sglang and SGLANG_PYTHON; its serving
 workflow still needs separate validation. No Llama/Mistral or datacenter-GPU
 evidence is implied.

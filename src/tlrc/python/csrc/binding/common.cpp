@@ -64,11 +64,13 @@ torch::ScalarType scalar_type_for_precision(TensorPrecision precision) {
     case TensorPrecision::BF16: return torch::kBFloat16;
     case TensorPrecision::FP8_E5M2: return at::ScalarType::Float8_e5m2;
     case TensorPrecision::FP8_E4M3FN: return at::ScalarType::Float8_e4m3fn;
+    case TensorPrecision::INT8: return torch::kInt8;
   }
   throw std::runtime_error("Unsupported TensorPrecision value.");
 }
 
 TensorPrecision precision_for_tensor(const torch::Tensor& tensor) {
+  if (tensor.scalar_type() == torch::kInt8) return TensorPrecision::INT8;
   if (tensor.scalar_type() == torch::kFloat32) {
     return TensorPrecision::FP32;
   }
@@ -85,7 +87,7 @@ TensorPrecision precision_for_tensor(const torch::Tensor& tensor) {
     return TensorPrecision::FP8_E4M3FN;
   }
   throw std::runtime_error(
-      "Supported dtypes: float32, float16, bfloat16, float8_e5m2, float8_e4m3fn.");
+      "Supported dtypes: float32, float16, bfloat16, float8_e5m2, float8_e4m3fn, int8 (NONE/DIRECT).");
 }
 
 MemoryLocation memory_location_for_tensor(const torch::Tensor& tensor) {

@@ -170,6 +170,14 @@ or quantization is performed, including for NaNs and signed zero. FP8 support
 refers to E5M2 and E4M3FN, not FNUZ variants. Quantization scales belong to the
 caller and must be preserved along with the encoded tensors where applicable.
 
+Signed `INT8` is a separate tensor precision (wire ID 5, one byte per element).
+It supports `NONE` and `DIRECT`, preserving all signed values and layout bits.
+`EXP`, `SM`, `BOTH` and split/merge primitives require floating-point types and
+reject INT8. INT8 DIRECT uses `CHAR`: signed byte input for Bitcomp/Cascaded and
+byte input for ANS and byte codecs, subject to each algorithm's capabilities.
+Quantization scales, zero points and their granularity remain caller-owned;
+TLRC does not quantize, dequantize, or infer them.
+
 Package metadata and its binary format use version **6**. The 8-byte magic
 values are `TLRPK001` for the container and `TLRMTA01` for its binary metadata.
 The container header is 64 bytes. Readers validate both magic values and

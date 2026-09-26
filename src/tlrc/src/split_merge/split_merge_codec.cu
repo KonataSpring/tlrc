@@ -598,6 +598,8 @@ SplitEncoding split_encoding_for_precision(TensorPrecision precision) {
     case TensorPrecision::BF16: return {8, 8, 1};
     case TensorPrecision::FP8_E5M2: return cluster_encoding<split_merge::Fp8E5M2Cluster>();
     case TensorPrecision::FP8_E4M3FN: return cluster_encoding<split_merge::Fp8E4M3FNCluster>();
+    case TensorPrecision::INT8:
+      throw std::invalid_argument("INT8 has no floating-point split encoding; use NONE or DIRECT");
   }
   throw std::runtime_error("Unsupported precision");
 }
@@ -608,7 +610,8 @@ std::size_t storage_element_size(TensorPrecision precision) {
     case TensorPrecision::FP16: return 2;
     case TensorPrecision::BF16: return 2;
     case TensorPrecision::FP8_E5M2:
-    case TensorPrecision::FP8_E4M3FN: return 1;
+    case TensorPrecision::FP8_E4M3FN:
+    case TensorPrecision::INT8: return 1;
   }
   throw std::runtime_error("Unsupported precision");
 }
@@ -620,6 +623,7 @@ std::string tensor_precision_to_string(TensorPrecision precision) {
     case TensorPrecision::BF16: return "bf16";
     case TensorPrecision::FP8_E5M2: return "fp8_e5m2";
     case TensorPrecision::FP8_E4M3FN: return "fp8_e4m3fn";
+    case TensorPrecision::INT8: return "int8";
   }
   throw std::runtime_error("Unsupported precision");
 }
@@ -630,6 +634,7 @@ TensorPrecision tensor_precision_from_string(const std::string& s) {
   if (s == "bf16") return TensorPrecision::BF16;
   if (s == "fp8_e5m2") return TensorPrecision::FP8_E5M2;
   if (s == "fp8_e4m3fn") return TensorPrecision::FP8_E4M3FN;
+  if (s == "int8") return TensorPrecision::INT8;
   throw std::runtime_error("Unsupported precision string: " + s);
 }
 

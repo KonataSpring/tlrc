@@ -149,6 +149,7 @@ void validate_compress_tensor_views_request(const EncodeRequest& req) {
   validate_unique_tensor_indices(req.tensors, "encode");
 
   for (const auto& tensor : req.tensors) {
+    top::planner::validate_tensor_compression_mode(req.compression_mode, tensor.precision);
     validate_tensor_view_common(tensor, req.split_merge_opts.gpu, "tensor view");
     if (!top::planner::uses_split(req.compression_mode)) {
       common::validate_range_within(top::planner::raw_part_offset(tensor.precision, tensor.layout),

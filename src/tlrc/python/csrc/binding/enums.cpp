@@ -72,7 +72,8 @@ void bind_enums(py::module_& m) {
        {"FP16", TensorPrecision::FP16},
        {"BF16", TensorPrecision::BF16},
        {"FP8_E5M2", TensorPrecision::FP8_E5M2},
-       {"FP8_E4M3FN", TensorPrecision::FP8_E4M3FN}});
+       {"FP8_E4M3FN", TensorPrecision::FP8_E4M3FN},
+       {"INT8", TensorPrecision::INT8}});
 
   bind_basic_enum<StoredPartKind>(
       m,

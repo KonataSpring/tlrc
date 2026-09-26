@@ -2,6 +2,7 @@
 
 #include "common/memory.h"
 #include "tlrc/split_merge.h"
+#include "top/planner/representation.h"
 
 #include <chrono>
 #include <utility>
@@ -10,6 +11,7 @@ namespace tlrc::top::planner {
 
 InternalSplitCompressPlan make_split_compress_plan(
     const std::vector<TensorInputView>& tensors,
+    CompressionMode mode,
     bool collect_metrics) {
   const auto t0 = collect_metrics
                       ? std::chrono::steady_clock::now()
@@ -27,9 +29,12 @@ InternalSplitCompressPlan make_split_compress_plan(
     task.info.storage_byte_offset = 0;
     task.info.storage_byte_size = view.storage_byte_size;
 
-    const auto enc = split_encoding_for_precision(view.precision);
-    task.exp_logical_bytes = enc.exp_bytes(view.layout.numel());
-    task.sm_logical_bytes = enc.sm_bytes(view.layout.numel());
+    validate_tensor_compression_mode(mode, view.precision);
+    if (uses_split(mode)) {
+      const auto enc = split_encoding_for_precision(view.precision);
+      task.exp_logical_bytes = enc.exp_bytes(view.layout.numel());
+      task.sm_logical_bytes = enc.sm_bytes(view.layout.numel());
+    }
 
     plan.tasks.push_back(std::move(task));
   }

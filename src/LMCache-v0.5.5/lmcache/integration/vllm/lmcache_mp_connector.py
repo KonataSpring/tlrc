@@ -44,6 +44,9 @@ from lmcache.integration.vllm.kv_cache_groups import (
     create_engine_group_infos_from_vllm,
     get_tokens_per_block,
 )
+from lmcache.integration.vllm.recurrent_state_views import (
+    expand_recurrent_state_views,
+)
 from lmcache.integration.vllm.lazy_offload_pending_store import (
     LazyOffloadPendingStore,
 )
@@ -712,9 +715,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """
         logger.info("Registering kv caches!")
         kv_cache_config = getattr(self, "_kv_cache_config", None)
-        # Must precede both group-info creation and transfer registration so
-        # they see the same edited views.
+        # Establish block/window policy from edited views, then rebucket typed
+        # recurrent regions for transfer without changing that engine policy.
         layout_hints = vllm_layout_hints(self._vllm_config)
+        raw_caches = kv_caches
         kv_caches = apply_kv_cache_group_edits(
             kv_cache_config, kv_caches, layout_hints=layout_hints
         )
@@ -724,8 +728,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             layout_hints=layout_hints,
             dcp_size=self._dcp_size,
         )
+        transfer_caches, engine_group_infos = expand_recurrent_state_views(
+            raw_caches, kv_caches, engine_group_infos, kv_cache_config, layout_hints
+        )
         self.worker_adapter.register_kv_caches(
-            kv_caches,
+            transfer_caches,
             engine_group_infos=engine_group_infos,
             layout_hints=layout_hints,
         )

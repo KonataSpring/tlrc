@@ -16,6 +16,13 @@ TLRC core directory is not a Python packaging entry point.
 Supported tensor dtypes are `torch.float32`, `torch.float16`, `torch.bfloat16`,
 `torch.float8_e5m2`, and `torch.float8_e4m3fn`. The corresponding FP8 precision
 enum members are `TensorPrecision.FP8_E5M2` and `TensorPrecision.FP8_E4M3FN`.
+`torch.int8` / `TensorPrecision.INT8` supports `compression_mode="none"` and
+`"direct"`; floating-field modes (`"exp"`, `"sm"`, `"both"`) reject it.
+The default mode is still EXP, so INT8 callers select their mode explicitly.
+INT8 values, strides, offsets and dtype are preserved without numeric conversion.
+This supports ordinary signed-byte tensors holding quantized values; quantization
+scales/zero points remain caller-owned, and PyTorch `torch.qint8` wrapper tensors
+are not an accepted input type.
 FP16 automatically packs eight elements into 5 EXP + 11 SM bytes; E5M2 packs
 eight into 5 + 3 bytes, and E4M3FN packs two into 1 + 1 bytes. Partial clusters
 occupy only the bytes needed for their valid bits. The split modes use this
