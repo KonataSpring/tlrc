@@ -19,6 +19,7 @@ from common.experiment_utils import MATRIX_MANIFEST_SCHEMA_VERSION, validate_mat
 from common.experiment_utils import REPRESENTATION_CHOICES
 from LMCache_e2e.engine_configuration import (
     chunk_size_argument, engine_option_arguments, matrix_engine_options, select_engine_devices,
+    workload_request_concurrency,
 )
 
 GROUPS = ("weight", "kv", "kv-context", "kv-chunk", "e2e",
@@ -108,7 +109,6 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
                                                 execution_mode="multi_stream", workspace_reuse=micro["workspace_reuse"])
                                 add(group, case)
                 continue
-            concurrencies = [e2e["concurrency"]]
             engine_options = matrix_engine_options(e2e, model, e2e["engine"])
             engine_options.update(engine_overrides or {})
             engine_option_arguments(engine_options, e2e["engine"])
@@ -126,41 +126,42 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
                 workloads = [("synthetic", "long-doc-qa")]
             for repeat in range(e2e["run_repeats"]):
                 for context_limit in [e2e["context_window_limit"]]:
-                    for concurrency in concurrencies:
-                        for budget in budgets:
-                            for source, workload in workloads:
-                                context = (e2e["synthetic_input_tokens"] if source == "synthetic" else
-                                           context_limit - e2e["output_tokens"] - 16)
-                                schedules = e2e["schedules"] if workload == "multi-round-chat" else [None]
-                                for schedule in schedules:
-                                    for retain in ([False, True] if group == "e2e-retention" else [False]):
-                                        variants = ["baseline", "tlrc"]
-                                        if repeat % 2:
-                                            variants.reverse()
-                                        for variant in variants:
-                                            add(group, {"kind": "e2e", "model": name, "engine": e2e["engine"],
-                                                "source": source, "workload": workload, "scenario": variant,
-                                                "retain": retain, "context_tokens": context, "output_tokens": e2e["output_tokens"],
-                                                "concurrency": concurrency, "l1_size_gib": budget, "repeat": repeat + 1,
-                                                "context_window_limit": context_limit,
-                                                "gpu_kv_budget_policy": gpu_policy,
-                                                "engine_cache_policy": "native_cooperation",
-                                                "engine_options": engine_options,
-                                                "passes": e2e["passes"],
-                                                "sample_limit": (len(e2e["scbench_tasks"]) * e2e["scbench_samples_per_config"]
-                                                                 if source == "scbench" else e2e["sample_limit"]),
-                                                "source_manifest": (str(Path(e2e["source_manifest_root"]) / name / f"{source}.json").replace("\\", "/")
-                                                                    if source != "synthetic" else None),
-                                                "min_input_tokens": e2e["synthetic_min_input_tokens"] if source == "synthetic" else 0,
-                                                "document_target_tokens": e2e["longbench_target_tokens"] if source == "longbench" else None,
-                                                "scbench_tasks": e2e["scbench_tasks"] if source == "scbench" else None,
-                                                "scbench_samples_per_config": e2e["scbench_samples_per_config"] if source == "scbench" else None,
-                                                "scbench_source_ids": e2e["scbench_source_ids"] if source == "scbench" else None,
-                                                "scbench_overflow_body_tokens": e2e["scbench_overflow_body_tokens"] if source == "scbench" else None,
-                                                "queries_per_document": e2e["queries_per_document"],
-                                                "max_queries_per_document": e2e["max_queries_per_document"],
-                                                "mrc_rounds": e2e["mrc_rounds"],
-                                                "schedule": schedule})
+                    for budget in budgets:
+                        for source, workload in workloads:
+                            concurrency = workload_request_concurrency(workload, e2e["concurrency"])
+                            context = (e2e["synthetic_input_tokens"] if source == "synthetic" else
+                                       context_limit - e2e["output_tokens"] - 16)
+                            schedules = e2e["schedules"] if workload == "multi-round-chat" else [None]
+                            for schedule in schedules:
+                                for retain in ([False, True] if group == "e2e-retention" else [False]):
+                                    variants = ["baseline", "tlrc"]
+                                    if repeat % 2:
+                                        variants.reverse()
+                                    for variant in variants:
+                                        add(group, {"kind": "e2e", "model": name, "engine": e2e["engine"],
+                                            "source": source, "workload": workload, "scenario": variant,
+                                            "retain": retain, "context_tokens": context, "output_tokens": e2e["output_tokens"],
+                                            "concurrency": concurrency, "l1_size_gib": budget, "repeat": repeat + 1,
+                                            "context_window_limit": context_limit,
+                                            "gpu_kv_budget_policy": gpu_policy,
+                                            "engine_cache_policy": "native_cooperation",
+                                            "tlrc_transport": "lmcache",
+                                            "engine_options": engine_options,
+                                            "passes": e2e["passes"],
+                                            "sample_limit": (len(e2e["scbench_tasks"]) * e2e["scbench_samples_per_config"]
+                                                             if source == "scbench" else e2e["sample_limit"]),
+                                            "source_manifest": (str(Path(e2e["source_manifest_root"]) / name / f"{source}.json").replace("\\", "/")
+                                                                if source != "synthetic" else None),
+                                            "min_input_tokens": e2e["synthetic_min_input_tokens"] if source == "synthetic" else 0,
+                                            "document_target_tokens": e2e["longbench_target_tokens"] if source == "longbench" else None,
+                                            "scbench_tasks": e2e["scbench_tasks"] if source == "scbench" else None,
+                                            "scbench_samples_per_config": e2e["scbench_samples_per_config"] if source == "scbench" else None,
+                                            "scbench_source_ids": e2e["scbench_source_ids"] if source == "scbench" else None,
+                                            "scbench_overflow_body_tokens": e2e["scbench_overflow_body_tokens"] if source == "scbench" else None,
+                                            "queries_per_document": e2e["queries_per_document"],
+                                            "max_queries_per_document": e2e["max_queries_per_document"],
+                                            "mrc_rounds": e2e["mrc_rounds"],
+                                            "schedule": schedule})
     return list(cases.values())
 
 
@@ -169,9 +170,9 @@ def e2e_command(case: dict, directory: Path, python: str) -> list[str]:
                "--model-name", case["model"], "--data-source", case["source"], "--workload", case["workload"],
                "--scenarios", case["scenario"], "--token-pairs", f"({case['context_tokens']},{case['output_tokens']})",
                "--request-concurrency", str(case["concurrency"]), "--sample-limit", str(case["sample_limit"]),
-               "--iters", str(case["passes"]), "--lmcache-l1-size-gb", str(case["l1_size_gib"]),
+               "--iters", str(case["passes"]), "--l1-size-gb", str(case["l1_size_gib"]),
                "--seed", str(case["seed"]), "--output-dir", str(directory), "--run-id", case["case_id"],
-               "--prefetch-policy", "retain" if case["retain"] else "default"]
+               "--l2-prefetch-policy", "retain" if case["retain"] else "default"]
     command += ["--codec-chunk-size", "65536"]
     command += ["--min-input-tokens", str(case["min_input_tokens"])]
     command += ["--context-window-limit", str(case["context_window_limit"])]
@@ -214,10 +215,16 @@ def main() -> int:
                         help="CPU L1 capacities for every selected E2E group; one value runs one capacity")
     parser.add_argument("--python", default=os.environ.get("PYTHON_BIN", sys.executable))
     parser.add_argument("--engine", choices=("vllm", "sglang"))
+    parser.allow_abbrev = False
     parser.add_argument("--tensor-parallel-size", type=int)
+    parser.add_argument("--tp-size", type=int)
+    parser.add_argument("--mem-fraction-static", type=float)
+    parser.add_argument("--page-size", type=int)
+    parser.add_argument("--l1-read-ttl-seconds", type=int)
+    parser.add_argument("--l1-write-ttl-seconds", type=int)
     parser.add_argument("--gpu-memory-utilization", type=float)
     parser.add_argument("--kv-cache-memory-bytes", type=int)
-    parser.add_argument("--lmcache-chunk-size", type=chunk_size_argument)
+    parser.add_argument("--chunk-size", type=chunk_size_argument)
     args = parser.parse_args()
     config = json.loads(workspace_path(args.config).read_text(encoding="utf-8"))
     config["gpu"] = args.gpu
@@ -244,7 +251,8 @@ def main() -> int:
     if e2e["synthetic_input_tokens"] + e2e["output_tokens"] + 16 > e2e["context_window_limit"]:
         parser.error("Synthetic input plus output and safety margin exceeds context_window_limit")
     engine_overrides = {name: getattr(args, name) for name in (
-        "tensor_parallel_size", "gpu_memory_utilization", "kv_cache_memory_bytes", "lmcache_chunk_size")
+        "tensor_parallel_size", "tp_size", "gpu_memory_utilization", "kv_cache_memory_bytes", "chunk_size",
+        "mem_fraction_static", "page_size", "l1_read_ttl_seconds", "l1_write_ttl_seconds")
         if getattr(args, name) is not None}
     cases = expand(config, list(dict.fromkeys(args.groups)), args.models, engine_overrides)
     if args.sources:
@@ -316,7 +324,10 @@ def main() -> int:
     failures = 0
     for index, bundle in enumerate(bundles.values()):
         first = bundle[0]
-        device_count = (first["engine_options"].get("tensor_parallel_size") or 1) if first["kind"] == "e2e" else 1
+        device_count = 1
+        if first["kind"] == "e2e":
+            tp_key = "tensor_parallel_size" if first["engine"] == "vllm" else "tp_size"
+            device_count = first["engine_options"].get(tp_key) or 1
         selected_devices = (select_engine_devices(args.gpu, device_count, os.environ.get("CUDA_VISIBLE_DEVICES"))
                             if first["kind"] == "e2e" else None)
         device_telemetry = [

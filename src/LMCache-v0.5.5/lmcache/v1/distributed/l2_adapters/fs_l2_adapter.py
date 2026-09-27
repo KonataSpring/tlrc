@@ -294,9 +294,7 @@ class FSL2Adapter(L2AdapterInterface):
         self._next_task_id: L2TaskId = 0
         self._completed_store_tasks: dict[L2TaskId, L2StoreResult] = {}
         self._completed_lookup_tasks: dict[L2TaskId, Bitmap] = {}
-        # ------------------for lmcache+tlrc------------------
         self._completed_lookup_object_sizes: dict[L2TaskId, tuple[int | None, ...]] = {}
-        # ------------------for lmcache+tlrc------------------
         self._completed_load_tasks: dict[L2TaskId, Bitmap] = {}
         self._lock = threading.Lock()
 
@@ -379,24 +377,24 @@ class FSL2Adapter(L2AdapterInterface):
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
         with self._lock:
-            bitmap = self._completed_lookup_tasks.pop(task_id, None)
-            if bitmap is not None:
-                self._completed_lookup_object_sizes.pop(task_id, None)
-            return bitmap
+            return self._completed_lookup_tasks.pop(task_id, None)
 
-    # ------------------for lmcache+tlrc------------------
-    def query_lookup_and_lock_result_info(
-        self, task_id: L2TaskId
-    ) -> L2LookupResult | None:
-        """Return the lookup bitmap and sizes captured by the same stat calls."""
+    def submit_lookup_and_lock_task_info(
+        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+    ) -> L2TaskId:
+        with self._lock:
+            task_id = self._get_next_task_id()
+        asyncio.run_coroutine_threadsafe(
+            self._execute_lookup(keys, task_id, include_sizes=True), self._loop)
+        return task_id
+
+    def query_lookup_and_lock_result_info(self, task_id: L2TaskId) -> L2LookupResult | None:
         with self._lock:
             bitmap = self._completed_lookup_tasks.pop(task_id, None)
             if bitmap is None:
                 return None
-            sizes = self._completed_lookup_object_sizes.pop(task_id, None)
+            sizes = self._completed_lookup_object_sizes.pop(task_id)
         return L2LookupResult(bitmap=bitmap, object_sizes=sizes)
-
-    # ------------------for lmcache+tlrc------------------
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         # No-op: the FS adapter tracks no per-key locks — a delete
@@ -523,27 +521,18 @@ class FSL2Adapter(L2AdapterInterface):
     def _key_to_path(self, key: ObjectKey) -> Path:
         return self._base_path / _object_key_to_filename(key)
 
-    # ------------------for lmcache+tlrc------------------
-    async def _key_size_on_disk(
+    async def _key_exists_on_disk(
         self,
         key: ObjectKey,
-    ) -> int | None:
-        """Return the current file size for *key*, or ``None`` if absent.
+    ) -> bool:
+        """Check whether the file for *key* exists on disk.
 
-        One asynchronous ``stat`` supplies both existence and exact object
-        length, so compressed prefetch does not require another metadata I/O
-        after L1 allocation.
+        Uses ``aiofiles.os.path.exists`` so the check is
+        non-blocking and always reflects the real FS state,
+        which is critical for multi-node shared-FS setups.
         """
         path = self._key_to_path(key)
-        try:
-            return int((await aiofiles.os.stat(path)).st_size)
-        except FileNotFoundError:
-            return None
-        except OSError:
-            logger.warning("Failed to stat L2 object %s", path, exc_info=True)
-            return None
-
-    # ------------------for lmcache+tlrc------------------
+        return await aiofiles.os.path.exists(path)
 
     def _key_to_file_and_tmp_path(self, key: ObjectKey) -> tuple[Path, Path]:
         """Return ``(final_path, tmp_path)``.
@@ -711,25 +700,24 @@ class FSL2Adapter(L2AdapterInterface):
         self,
         keys: list[ObjectKey],
         task_id: L2TaskId,
+        include_sizes: bool = False,
     ) -> None:
         bitmap = Bitmap(len(keys))
-        # ------------------for lmcache+tlrc------------------
-        object_sizes: list[int | None] = [None] * len(keys)
-        # ------------------for lmcache+tlrc------------------
+        sizes: list[int | None] = [None] * len(keys) if include_sizes else []
         for i, key in enumerate(keys):
-            size = await self._key_size_on_disk(key)
-            if size is None:
+            if include_sizes:
+                try:
+                    sizes[i] = int((await aiofiles.os.stat(self._key_to_path(key))).st_size)
+                except OSError:
+                    continue
+            elif not await self._key_exists_on_disk(key):
                 continue
             bitmap.set(i)
-            # ------------------for lmcache+tlrc------------------
-            object_sizes[i] = size
-            # ------------------for lmcache+tlrc------------------
 
         with self._lock:
             self._completed_lookup_tasks[task_id] = bitmap
-            # ------------------for lmcache+tlrc------------------
-            self._completed_lookup_object_sizes[task_id] = tuple(object_sizes)
-            # ------------------for lmcache+tlrc------------------
+            if include_sizes:
+                self._completed_lookup_object_sizes[task_id] = tuple(sizes)
         self._lookup_efd.notify()
 
     # ---- load -----------------------------------------------------------
@@ -741,67 +729,71 @@ class FSL2Adapter(L2AdapterInterface):
         task_id: L2TaskId,
     ) -> None:
         bitmap = Bitmap(len(keys))
-        if len(keys) != len(objects):
-            logger.error(
-                "FSL2Adapter load task %s has %d keys but %d objects",
-                task_id,
-                len(keys),
-                len(objects),
-            )
-            with self._lock:
-                self._completed_load_tasks[task_id] = bitmap
-            self._load_efd.notify()
-            return
-
-        for i, (key, obj) in enumerate(zip(keys, objects, strict=True)):
+        for i, key in enumerate(keys):
             file_path = self._key_to_path(key)
             try:
-                dst_buf = obj.byte_array
+                dst_buf = objects[i].byte_array
                 expected = len(dst_buf)
-                num_read: Optional[int]
-                read_mode = "standard"
+                num_read: Optional[int] = None
 
                 # O_DIRECT path (sync, via executor)
                 if self._use_odirect:
-                    read_mode = "O_DIRECT"
                     num_read = await self._loop.run_in_executor(
                         None,
                         self._read_with_odirect,
                         file_path,
                         dst_buf,
                     )
-                else:
-                    # Standard async path with optional read-ahead.
-                    async with aiofiles.open(file_path, "rb") as f:
-                        if self._read_ahead_size is None:
-                            num_read = await _async_readinto_full(f, dst_buf)
-                        else:
-                            # Trigger readahead with a small initial read.
-                            ra = min(self._read_ahead_size, expected)
-                            n_head = await _async_readinto_full(f, dst_buf[:ra])
-                            if n_head == ra and ra < expected:
-                                n_tail = await _async_readinto_full(f, dst_buf[ra:])
-                                num_read = n_head + n_tail
-                            else:
-                                num_read = n_head
-
-                if num_read != expected:
-                    logger.warning(
-                        "Incomplete %s read for %s: expected %d, got %d",
-                        read_mode,
-                        file_path.name,
-                        expected,
-                        num_read or 0,
-                    )
+                    if num_read != expected:
+                        logger.warning(
+                            "Incomplete O_DIRECT read for %s: expected %d, got %d",
+                            file_path.name,
+                            expected,
+                            num_read or 0,
+                        )
+                    else:
+                        bitmap.set(i)
+                        logger.debug(
+                            "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
+                            file_path.name,
+                            num_read,
+                        )
                     continue
 
-                bitmap.set(i)
-                logger.debug(
-                    "FSL2Adapter loaded key %s (%d bytes, %s)",
-                    file_path.name,
-                    num_read,
-                    read_mode,
-                )
+                # Standard async path with optional
+                # read-ahead
+                expected = len(dst_buf)
+                async with aiofiles.open(file_path, "rb") as f:
+                    if self._read_ahead_size is None:
+                        num_read = await _async_readinto_full(f, dst_buf)
+                    else:
+                        if not isinstance(dst_buf, memoryview):
+                            dst_buf = memoryview(dst_buf)
+                        # Trigger readahead with a
+                        # small initial read
+                        ra = self._read_ahead_size
+                        n_head = await _async_readinto_full(f, dst_buf[:ra])
+                        if n_head == ra:
+                            n_tail = await _async_readinto_full(f, dst_buf[ra:])
+                            num_read = n_head + n_tail
+                        else:
+                            num_read = n_head
+
+                    if num_read != expected:
+                        logger.warning(
+                            "Incomplete read for %s: expected %d, got %d",
+                            file_path.name,
+                            expected,
+                            num_read,
+                        )
+                        continue
+
+                    bitmap.set(i)
+                    logger.debug(
+                        "FSL2Adapter loaded key %s (%d bytes)",
+                        file_path.name,
+                        num_read,
+                    )
             except FileNotFoundError:
                 continue
             except Exception:

@@ -442,9 +442,6 @@ class GPUCacheContext(BaseCacheContext):
             device=self.device_,
             max_batch_size=4,
         )
-        self._tlrc_staging_buffer: _TempGPUBuffer | None = None
-        self._tlrc_staging_chunks = 0
-        self._tlrc_staging_policy: tuple[int, int] | None = None
 
         # GPU streams
         self.cuda_stream_ = torch_dev.Stream(device=self.device_)
@@ -482,8 +479,6 @@ class GPUCacheContext(BaseCacheContext):
         right after this call.
         """
         self.cuda_stream_.synchronize()
-        self._tlrc_staging_buffer = None
-        self._tlrc_staging_chunks = 0
         with torch_dev.stream(self.cuda_stream_):
             get_gds_context().deregister_gpu_buffer(self._temp_buffer.buffer)
         self._close_kv_wrappers()
@@ -551,68 +546,6 @@ class GPUCacheContext(BaseCacheContext):
         """
         return self._temp_buffer.get_temp_object_group_buffer(
             batch_idx, object_group_idx
-        )
-
-    def configure_tlrc_staging(self, max_chunks: int, batch_bytes: int) -> int:
-        """Share a bounded codec staging area between store and restore.
-
-        Whole keys are the minimum unit. An oversized key occupies one slot.
-        Allocation failure propagates; no raw/CPU fallback changes the contract.
-        """
-        if max_chunks <= 0 or batch_bytes <= 0:
-            raise ValueError("TLRC staging key and byte budgets must be positive")
-        policy = (max_chunks, batch_bytes)
-        if self._tlrc_staging_buffer is not None:
-            if self._tlrc_staging_policy != policy:
-                raise ValueError(
-                    "TLRC staging is already configured with another budget"
-                )
-            return self._tlrc_staging_chunks
-        bytes_per_slot = self._temp_buffer.buffer.numel() // self.max_batch_size
-        if bytes_per_slot <= 0:
-            raise ValueError("TLRC staging requires a nonempty KV layout")
-        capacity = min(max_chunks, max(1, batch_bytes // bytes_per_slot))
-        with torch_dev.stream(self.cuda_stream_):
-            buffer = _TempGPUBuffer(
-                kv_layer_groups_manager=self.kv_layer_groups_manager_,
-                lmcache_tokens_per_chunk=self.lmcache_tokens_per_chunk,
-                device=self.device_,
-                max_batch_size=capacity,
-            )
-        self._tlrc_staging_buffer = buffer
-        self._tlrc_staging_chunks = capacity
-        self._tlrc_staging_policy = policy
-        return capacity
-
-    @property
-    def tlrc_staging_capacity(self) -> int:
-        return self._tlrc_staging_chunks
-
-    @property
-    def tlrc_staging_bytes(self) -> int:
-        buffer = self._tlrc_staging_buffer
-        return 0 if buffer is None else buffer.buffer.numel()
-
-    def get_tlrc_object_group_buffer(
-        self, batch_idx: int, object_group_idx: int
-    ) -> torch.Tensor:
-        if self._tlrc_staging_buffer is None:
-            raise RuntimeError("TLRC GPU staging is not configured")
-        return self._tlrc_staging_buffer.get_temp_object_group_buffer(
-            batch_idx, object_group_idx
-        )
-
-    def get_tlrc_kernel_group_buffer(
-        self,
-        chunk_slot: int,
-        kernel_group_idx: int,
-    ) -> torch.Tensor:
-        """Return a typed view in the shared TLRC store/restore staging area."""
-        if self._tlrc_staging_buffer is None:
-            raise RuntimeError("TLRC GPU staging is not configured")
-        return self._tlrc_staging_buffer.get_temp_kernel_group_buffer(
-            chunk_slot,
-            kernel_group_idx,
         )
 
     def get_kernel_group_shape_dtype(

@@ -22,8 +22,6 @@ import threading
 
 # Third Party
 import pytest
-
-pytestmark = pytest.mark.cuda
 import torch
 
 # First Party
@@ -31,7 +29,7 @@ from lmcache import torch_dev, torch_device_type
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.config import L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
-from .utils import should_use_lazy_alloc
+from tests.v1.distributed.utils import should_use_lazy_alloc
 
 try:
     # First Party

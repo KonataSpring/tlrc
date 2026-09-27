@@ -1,38 +1,74 @@
-# Focused TLRC fork regression tests
+# LMCache Tests: Structure and Contribution Rules
 
-Upstream source: LMCache v0.5.5, commit
-`05a013b29da78cf2321b9b46ec5039dde2fb0bb0`.
-The two engine MP adapter suites, four distributed manager/prefetch suites and
-distributed utilities derive from that revision and retain their SPDX notices.
+This document describes the current test layout under `tests/` and the baseline rules for adding new tests.
 
-The local harness uses relative support imports, explicit CUDA markers and minimal
-fixtures. Shared-client tests patch definitions in `client_lifecycle.py`.
-Tests exercise the installed native extensions and allocator contracts; the
-reference checkout is not a runtime dependency.
-The TLRC host boundary is covered by `test_tlrc_contracts.py`,
-`test_tlrc_restore_lifecycle.py`, `test_tlrc_transfer_batching.py` and
-`test_tlrc_fs_roundtrip.py` under `v1/distributed/`. These are ongoing correctness
-regressions, including raw/disabled behavior, not performance probes.
+## Current Structure
 
-Run from outside the source package in each serving environment:
-`python -m pytest -c /path/to/tests/pytest.ini /path/to/tests -m "not cuda"`.
-CUDA acceptance adds `--require-cuda` and selects the CUDA suites. Missing
-native extensions or required CUDA must not be treated as successful validation.
-TLRC-specific tests cover configuration, object ownership and publication.
+Top-level test areas:
 
-Use at least 1 GiB of container shared memory for the real allocator suites
-(`docker run --shm-size=1g`); Docker's default 64 MiB is insufficient.
-The CPU suite does not start a model server. CUDA tests include real TLRC
-round-trips through CPU L1 and FS L2 after eligible L1 eviction, in addition to
-controlled boundary doubles used by CPU failure-injection tests.
+- `tests/benchmarks/`: benchmark-oriented tests and benchmark validation helpers.
+- `tests/cli/`: tests for CLI commands and user-facing CLI behavior.
+- `tests/data/`: test fixtures and data-driven inputs.
+- `tests/disagg/`: disaggregated-mode tests and related docs.
+- `tests/lmcache_frontend/`: frontend integration tests.
+- `tests/sdk/`: SDK-level tests.
+- `tests/tools/`: utility/tooling tests.
+- `tests/v1/`: core v1 unit and integration-style tests (platform, storage, multiprocess, compute, etc.); representative v1 sub-areas include:
+- Top-level files like `tests/test_*.py`: cross-cutting tests (utils, serde, telemetry, observability, and similar).
 
-`test_tlrc_restore_lifecycle.py` checks segmented-call validation failure,
-single host read-lock release, successful retry, and blobs spanning lazy pinned-memory
-registration boundaries. Partial native-upload failure/drain/retry is covered by
-TLRC's `test_input_prefetch.cpp`. Source allocations and CUDA operations are real;
-only the selected failure point is injected. `test_tlrc_transfer_batching.py`
-uses real paged CUDA kernels to check contiguous gather runs, skipped keys,
-independent codec/scatter batch widths, mixed raw objects, prefix protection,
-bounded shared staging and failure-before-scatter. Codec-boundary doubles isolate
-transfer geometry; real codec/L1 lifecycle checks remain in their own suites.
-The benchmark harness's `test_adapter_workload.py` checks its experiment driver.
+- `tests/v1/platform/`: platform abstraction and device-specific behavior tests.
+- `tests/v1/storage_backend/`: storage backends and storage path behavior tests.
+- `tests/v1/multiprocess/`: multiprocess runtime behavior, IPC primitives, engine-driven transfer, and process-interaction scenarios.
+- `tests/v1/mp_coordinator/`: coordinator lifecycle, worker orchestration, and MP control-plane coordination checks.
+- `tests/v1/mp_observability/`: MP observability coverage, including event recording, error surfacing, and timeout/reporting behavior.
+- `tests/v1/shm_allocator/`: shared-memory allocation, reuse, boundary handling, and allocator safety checks.
+- Other v1 areas (for example `compute`, `gpu_connector`, `distributed`, `cache_controller`, etc.): specialized kernel, connector, distributed, and service-behavior tests.
+
+## Requirements for New Tests
+
+### 1) Local validation is mandatory
+
+Before opening or updating a PR, new/changed tests must pass locally.
+
+Recommended baseline checks:
+
+```bash
+pre-commit run --all-files
+pytest -q tests/<target_path>
+```
+
+If your change impacts multiple modules, run a broader test selection, not only a single file.
+
+### 2) Do not hardcode torch device APIs
+
+Do not introduce direct hardcoded device usage patterns like:
+
+- `torch.cuda.*`, `torch.xpu.*`, `torch.musa.*` in generic/shared logic
+- `torch.device("cuda")`, `torch.device("xpu")`, `torch.device("musa")`
+
+Prefer LMCache abstractions:
+
+- `from lmcache import torch_dev, torch_device_type`
+- platform/spec abstractions in `lmcache.v1.platform.*`
+
+This aligns with repository policy enforced by pre-commit (`Ban direct torch device usage`).
+
+### 3) Device-related tests must include proper marks
+
+If a test depends on a specific device/runtime, add matching pytest marks defined in `pytest.ini`:
+
+- `@pytest.mark.cuda`
+- `@pytest.mark.xpu`
+- `@pytest.mark.musa`
+- `@pytest.mark.sglang` (for SGLang-specific tests)
+
+When the test is runtime-availability dependent, also gate with `skipif`, for example:
+
+```python
+@pytest.mark.skipif(
+    not torch_dev.is_available(),
+    reason=f"Requires available {torch_device_type} runtime",
+)
+```
+
+Use marks and skip conditions together where appropriate so CI and local runs remain explicit and predictable.

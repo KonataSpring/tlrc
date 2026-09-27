@@ -193,8 +193,8 @@ has no corresponding RequestType enum member. Add 'RequestType.NEW_OP' to protoc
 
 ## Current Protocol Groups
 
-Each module's `REQUEST_NAMES` defines its request group. The groups below explain
-their responsibilities and wire-level operations.
+The authoritative list of request names is `REQUEST_NAMES` in each module; the
+list below is a snapshot as of this file's last update.
 
 ### Engine Operations (`engine.py`)
 Core KV cache operations and their split-phase variants:
@@ -227,8 +227,8 @@ cacheblend plugin dispatches on these.
 - `CB_UNIFIED_LOOKUP`
 
 `CB_REGISTER_ROPE_V3`, `CB_UNREGISTER_ROPE_V3` and `CB_RETRIEVE_PRE_COMPUTED_V3`
-are enum aliases of the corresponding unversioned names, with the same member
-and wire value; they are not separate requests. Use the unversioned names in callers.
+remain as deprecated enum aliases (same member and wire value) for plugins that
+have not yet moved to the unversioned names; they are not separate requests.
 
 ### Observability (`observability.py`)
 Server-side observability events:
@@ -244,4 +244,4 @@ Peer-to-peer transfer operations:
 
 - `HandlerType.SYNC`: Fast operations that run directly in the main loop
 - `HandlerType.BLOCKING`: Operations that may block, run in a thread pool
-- `HandlerType.NON_BLOCKING`: Reserved; no handler implementation is available
+- `HandlerType.NON_BLOCKING`: Not yet supported (for future async handlers)

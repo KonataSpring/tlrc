@@ -1,1 +1,1 @@
-"""Optional LMCache adapter. Import its factory from .codec and parts from .package."""
+"""Optional GPU codec adapter; import its factory from .codec."""

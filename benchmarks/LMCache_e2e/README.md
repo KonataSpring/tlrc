@@ -55,6 +55,12 @@ group. Override the list with --l1-budgets-gib; a single value narrows a diagnos
 to one capacity. There is no separate scalar matrix budget option. This is the
 LMCache CPU L1 budget, not the container's total RAM limit; leave additional RAM
 for serving processes, model loading and system overhead.
+Both raw and TLRC runs set LMCache's L1 read-lock and write-lock TTL to
+**1,200 seconds (20 minutes)** through its native startup options. Direct runners
+expose --l1-read-ttl-seconds and --l1-write-ttl-seconds; matrix
+engine profiles use l1_read_ttl_seconds and l1_write_ttl_seconds.
+Both values participate in case identities and are recorded in startup commands.
+Use a new run ID when changing them; upstream lock semantics remain unchanged.
 The same source count, token limit, seed and trace are reused across capacities.
 Budget size alone does not establish cache tier or hit rate: inspect committed
 bytes, lookup counters, eviction and FS I/O. No tokens-per-GiB estimate or
@@ -65,12 +71,22 @@ working-set-ratio argument is used.
 All four configured models participate in the main group:
 Qwen3.5-4B/9B, Gemma-4-E4B-it/12B-it. Sensitivity groups use Qwen3.5-4B and
 Gemma-4-E4B-it. The default engine is vLLM. TLRC uses EXP, ANS, 64 KiB,
-LOW_LEVEL + MULTI_STREAM, workspace reuse, and no core report collection.
-The E2E total context ceiling is 128K (131,072 tokens), with up to 256 output tokens
-and request concurrency 4. There are no context-length or concurrency sweep
-groups. Multi-round schedules characterize request ordering and history reuse,
-not scaling across concurrency levels. PythonAPI provides separate KV context
-and logical-chunk experiments.
+the core's device-operation defaults, and upstream LMCache batching/transport.
+Codec JSON only selects representation, algorithm and codec chunk bytes.
+The E2E total context ceiling is 128K (131,072 tokens), with up to 256 output tokens.
+Synthetic long-doc QA, SCBench QA and LongBench QA use request concurrency **1**
+for both fill and reuse. Synthetic and ShareGPT multi-round chat use concurrency
+up to **4** across distinct sessions; turns within a session remain ordered.
+The matrix config stores these limits in
+`e2e.concurrency: {"long-doc-qa": 1, "multi-round-chat": 4}`. Both raw and TLRC
+receive the same workload-specific limit, including retention cases and the
+helper diagnostic. Direct engine runners use the same defaults when
+`--request-concurrency` is omitted; an explicit value overrides that default.
+Concurrency is recorded in each matrix case and participates in its identity;
+use a new run ID when changing it. There are no context-length or concurrency
+sweep groups. Multi-round schedules characterize request ordering and history
+reuse, not scaling across concurrency levels. PythonAPI provides separate KV
+context and logical-chunk experiments.
 
 | Group | Default design | Cases including 3 independent repeats |
 | --- | --- | ---: |
@@ -198,7 +214,7 @@ default. Gemma's sliding/global attention and shared-KV layouts remain owned by
 the engine and connector. Model names and a different model's observed block
 size are not used to guess tensor geometry.
 
-`--lmcache-chunk-size auto` starts with 256 tokens. If the installed vLLM/LMCache
+`--chunk-size auto` starts with 256 tokens. If the installed vLLM/LMCache
 connector reports that this must be a multiple of its resolved block size, the
 runner stops both services and restarts once with the smallest valid multiple
 at least 256, before warmup or measurement. All attempts, declared model profile,
@@ -220,7 +236,7 @@ model entry request TP=2 while retaining automatic token-chunk negotiation:
   "e2e": {
     "vllm": {
       "tensor_parallel_size": 2,
-      "lmcache_chunk_size": "auto"
+      "chunk_size": "auto"
     }
   }
 }
@@ -228,9 +244,10 @@ model entry request TP=2 while retaining automatic token-chunk negotiation:
 
 The global `e2e.engine_options` profile supplies defaults; a model's `e2e` profile
 overrides them, and matrix CLI overrides take precedence. Supported fields are
-`tensor_parallel_size`, `lmcache_chunk_size`, `server_extra_args` (a list of native
-engine arguments), vLLM's `gpu_memory_utilization` / `kv_cache_memory_bytes`, and
-SGLang's `mem_fraction_static` / `sglang_page_size`. Final options and native-cache
+`chunk_size`, `server_extra_args` (a list of native engine arguments),
+`l1_read_ttl_seconds`, `l1_write_ttl_seconds`,
+vLLM's `tensor_parallel_size` / `gpu_memory_utilization` / `kv_cache_memory_bytes`, and
+SGLang's `tp_size` / `mem_fraction_static` / `page_size`. Final options and native-cache
 policy participate in case identities and resume matching. Use a new run ID for
 changed settings. CPU L1 capacities must be integer GiB so the entire requested
 cache is initialized before measurement.
@@ -246,8 +263,28 @@ and chunk overrides in the typed benchmark options, not `server_extra_args`.
 # Preview only; choose TP and GPU budgets for the actual Linux server.
 "$PYTHON_BIN" benchmarks/common/run_matrix.py --engine vllm --groups e2e \
   --models Qwen/Qwen3.5-4B --sources synthetic --l1-budgets-gib 16 \
-  --run-repeats 1 --tensor-parallel-size 2 --lmcache-chunk-size auto --dry-run
+  --run-repeats 1 --tensor-parallel-size 2 --chunk-size auto --dry-run
 ```
+
+Service options use their native CLI names. LMCache options include
+`--l1-size-gb`, `--chunk-size`, `--l1-read-ttl-seconds`,
+`--l1-write-ttl-seconds`, `--l2-prefetch-policy`, `--eviction-policy`,
+`--eviction-trigger-watermark`, `--eviction-ratio`, `--max-workers`,
+`--max-gpu-workers`, `--max-cpu-workers`, `--http-host`, `--http-port`
+and `--disable-observability`. vLLM uses `--tensor-parallel-size` and
+`--max-model-len`; SGLang uses `--tp-size`, `--context-length` and `--page-size`.
+Each engine runner accepts its own engine's options. Matrix profile keys use
+the corresponding underscore spelling; CLI overrides use the native flags.
+
+Both services define `--host` and `--port`. Top-level flags select the engine
+endpoint; LMCache RPC flags use a separate JSON argv list, for example
+`--lmcache-endpoint-args '["--host","127.0.0.1","--port","6555"]'`.
+`--http-host` and `--http-port` select LMCache's HTTP endpoint.
+Benchmark controls such as model/dataset selection, repeats, capacity sweeps,
+startup deadlines and connector settings remain benchmark controls.
+`--chunk-size auto` is benchmark negotiation; the LMCache service receives only
+the resolved integer. `--l1-budgets-gib` enumerates capacity cases, each launched
+with native `--l1-size-gb` and a matching `--l1-init-size-gb`.
 
 Remove `--dry-run` and add a fresh `--run-id` to execute. These settings do not
 add WSL options, force eager mode, reduce model precision, shorten the workload,
@@ -303,7 +340,8 @@ independent restarts and workload-specific passes; these are different units.
 - Native LMCache metrics are enabled symmetrically for both variants, with logging
   subscribers disabled. Core generate_report remains off. Lookup token counters
   distinguish L1 from L2; missing counters or dropped events invalidate token
-  deltas. Existing object-hit, eviction, admission, FS I/O, and backlog metrics remain.
+  deltas. Native status supplies L1 occupancy and pending-work counts; no private
+  eviction or backlog high-watermark extension is required.
 - vLLM `gpu_prefix_*` counters describe GPU-local queried/hit tokens;
   `connector_prefix_*` counters describe the engine's external-cache queries/hits.
   Existing `lookup_*` counters separately describe LMCache L1/L2 lookup events.
@@ -316,10 +354,10 @@ independent restarts and workload-specific passes; these are different units.
   counters are not claimed by this vLLM-specific collector.
 - Cache placement is natural throughout measured passes: no forced L1 clearing
   between fill and reuse, and no requested-tier pass/fail rule. L1/L2 lookup,
-  eviction and FS I/O counters still report where data was actually retrieved.
+  and recorded byte sizes describe cache behavior without inferred tier labels.
   Each variant uses the documented fresh-service setup and post-warmup cleanup.
-- Raw and TLRC use the same native --prefetch-policy default/retain option.
-  TLRC's retain_prefetched is derived from that option. No eviction-policy rewrite.
+- Raw and TLRC use the same native --l2-prefetch-policy default/retain option.
+  Both select the upstream policy directly; the codec has no retention option.
 
 ## Results and Safety
 
@@ -342,6 +380,20 @@ HTTP errors fail with distinct diagnostics. Per-scenario storage_status.jsonl
 records request errors, response excerpts for malformed JSON, invalid state,
 deadline failures and successful idle observations. Unavailable status is never
 treated as idle storage.
+
+vLLM cache-counter collection uses the same --request-timeout-s total budget,
+with connection/read timeouts clipped to the remaining budget (at most 5 seconds).
+It checks engine liveness and retries transient HTTP/transport failures and
+incomplete, malformed or stale metric responses. Acceptance requires two
+consecutive complete, identical snapshots and the absolute completed-request
+target; a missing pass snapshot never lowers that target. Counter resets and
+permanent HTTP errors remain failures. Continuous chat collects only its warmup
+baseline and final whole-window counters, without polling barriers between passes.
+Per-scenario engine_metrics.jsonl records each collection's phase, iteration,
+expected count, observed counters, response/counter timestamps and error category.
+Each terminal collection also saves its last received response in an accompanying
+engine_metrics-<capture_id>.prom file. Missing counters stay unavailable, never
+zero, and a case with incomplete cache accounting still fails acceptance.
 Worker logs also include 200-ms device-memory samples and their sampled peak,
 including native allocations. This is not an exact peak or process attribution;
 request and telemetry timestamps distinguish serving from startup/cleanup.
@@ -357,8 +409,9 @@ or large input payloads.
 Model/connector support still requires server-side verification. The benchmark
 does not claim that mixed recurrent/attention state is fully supported merely
 because the model starts; missing required status/counter data is an error.
-Measured TLRC windows with failed store attempts and no successful compressed
-stores fail acceptance even when inference requests succeeded.
+Measured TLRC windows with codec or copy errors fail acceptance even when
+inference requests succeeded. Ordinary reservation rejection remains a capacity
+or key-state outcome, not a codec error.
 SGLang remains available via --engine sglang and SGLANG_PYTHON; its serving
 workflow still needs separate validation. No Llama/Mistral or datacenter-GPU
 evidence is implied.

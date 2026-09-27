@@ -45,9 +45,6 @@ from lmcache.v1.mp_observability.subscribers.metrics.phase_timing import (
 from lmcache.v1.mp_observability.subscribers.metrics.sm_lifecycle import (
     SMLifecycleSubscriber,
 )
-from lmcache.v1.mp_observability.subscribers.metrics.tlrc import (
-    TlrcMetricsSubscriber,
-)
 from lmcache.v1.mp_observability.subscribers.metrics.timeout import (
     TimeoutMetricsSubscriber,
 )
@@ -68,7 +65,6 @@ __all__ = [
     "LookupMetricsSubscriber",
     "MPTransferCountersSubscriber",
     "SMLifecycleSubscriber",
-    "TlrcMetricsSubscriber",
     "TimeoutMetricsSubscriber",
     "TransferPhaseMetricsSubscriber",
 ]

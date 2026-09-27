@@ -79,9 +79,6 @@ class StoreListener(L1ManagerListener):
 
     def __init__(self) -> None:
         self._pending_keys: list[ObjectKey] = []
-        # ------------------for lmcache+tlrc------------------
-        self._pending_high_watermark = 0
-        # ------------------for lmcache+tlrc------------------
         self._lock = threading.Lock()
         self._event_fd = create_event_notifier()
 
@@ -119,14 +116,6 @@ class StoreListener(L1ManagerListener):
         with self._lock:
             return len(self._pending_keys)
 
-    # ------------------for lmcache+tlrc------------------
-    def pending_high_watermark(self) -> int:
-        """Return the largest pending-key queue observed since startup."""
-        with self._lock:
-            return self._pending_high_watermark
-
-    # ------------------for lmcache+tlrc------------------
-
     # L1ManagerListener implementation
 
     def on_l1_keys_write_finished(self, keys: list[ObjectKey]) -> None:
@@ -141,12 +130,6 @@ class StoreListener(L1ManagerListener):
         """
         with self._lock:
             self._pending_keys.extend(keys)
-            # ------------------for lmcache+tlrc------------------
-            self._pending_high_watermark = max(
-                self._pending_high_watermark,
-                len(self._pending_keys),
-            )
-            # ------------------for lmcache+tlrc------------------
         self._event_fd.notify()
 
     def on_l1_keys_reserved_read(self, keys: list[ObjectKey]) -> None:
@@ -278,9 +261,6 @@ class StoreController(StorageControllerInterface):
 
         # Shadow counter for status reporting (updated in background loop)
         self._status_in_flight_count: int = 0
-        # ------------------for lmcache+tlrc------------------
-        self._status_in_flight_high_watermark: int = 0
-        # ------------------for lmcache+tlrc------------------
 
         StoreController._gauge_target = self
         if not StoreController._gauge_registered:
@@ -349,10 +329,6 @@ class StoreController(StorageControllerInterface):
             "thread_alive": is_healthy,
             "pending_keys_count": self._listener.pending_count(),
             "in_flight_task_count": self._status_in_flight_count,
-            # ------------------for lmcache+tlrc------------------
-            "pending_keys_high_watermark": self._listener.pending_high_watermark(),
-            "in_flight_task_high_watermark": (self._status_in_flight_high_watermark),
-            # ------------------for lmcache+tlrc------------------
             "num_l2_adapters": len(self._l2_adapters),
             "num_active_adapters": len(self._l2_adapters) - num_draining,
             "num_draining_adapters": num_draining,
@@ -694,12 +670,6 @@ class StoreController(StorageControllerInterface):
                 read_locked_keys=list(successful_keys),
             )
             self._status_in_flight_count += 1
-            # ------------------for lmcache+tlrc------------------
-            self._status_in_flight_high_watermark = max(
-                self._status_in_flight_high_watermark,
-                self._status_in_flight_count,
-            )
-            # ------------------for lmcache+tlrc------------------
 
             # All objects for a single store task share one layout (L1
             # allocates uniform MemoryObjs per chunk), so total bytes is

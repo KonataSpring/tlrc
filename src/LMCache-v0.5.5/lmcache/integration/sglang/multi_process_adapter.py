@@ -19,7 +19,12 @@ from lmcache.integration.sglang.sglang_adapter import (
     LoadMetadata,
     StoreMetadata,
 )
-from lmcache.v1.multiprocess import client_lifecycle as _client_lifecycle
+from lmcache.integration.vllm.vllm_multi_process_adapter import (
+    DEFAULT_HEARTBEAT_INTERVAL,
+    DEFAULT_MQ_TIMEOUT,
+    HeartbeatThread,
+    get_lmcache_chunk_size,
+)
 from lmcache.logging import init_logger
 from lmcache.utils import EngineType
 from lmcache.v1.mp_observability.errors import LMCacheTimeoutError
@@ -177,8 +182,8 @@ class LMCacheMPConnector:
         k_pool: list[torch.Tensor],
         v_pool: list[torch.Tensor],
         tp_group: Optional[torch.distributed.ProcessGroup] = None,
-        mq_timeout: float = _client_lifecycle.DEFAULT_MQ_TIMEOUT,
-        heartbeat_interval: float = _client_lifecycle.DEFAULT_HEARTBEAT_INTERVAL,
+        mq_timeout: float = DEFAULT_MQ_TIMEOUT,
+        heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
     ):
         device = _validate_sglang_kv_pools(k_pool, v_pool)
         self.tp_size = tp_size
@@ -194,7 +199,7 @@ class LMCacheMPConnector:
         self._mq_timeout = mq_timeout
         self._heartbeat_interval = heartbeat_interval
         self._registered = False
-        self._heartbeat: _client_lifecycle.HeartbeatThread | None = None
+        self._heartbeat: HeartbeatThread | None = None
         self._health_event = threading.Event()
         self._health_event.set()
         self._pending_lookups: dict[str, _PendingLookup] = {}
@@ -207,7 +212,7 @@ class LMCacheMPConnector:
             context=self.context,
         )
 
-        self._lmcache_chunk_size = _client_lifecycle.get_lmcache_chunk_size(self.req_client)
+        self._lmcache_chunk_size = get_lmcache_chunk_size(self.req_client)
         if self._lmcache_chunk_size % self.page_size != 0:
             raise ValueError(
                 "LMCache chunk size must be a multiple of SGLang page size, got "
@@ -240,7 +245,7 @@ class LMCacheMPConnector:
     def _start_heartbeat(self) -> None:
         if self._heartbeat is not None:
             return
-        self._heartbeat = _client_lifecycle.HeartbeatThread(
+        self._heartbeat = HeartbeatThread(
             req_client=self.req_client,
             health_event=self._health_event,
             interval=self._heartbeat_interval,

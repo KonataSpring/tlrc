@@ -230,30 +230,6 @@ class MemoryObj(metaclass=abc.ABCMeta):
     def __init__(self, metadata: MemoryObjMetadata):
         self.meta = metadata
 
-    # ------------------for lmcache+tlrc------------------
-    def allocator_owned_obj(self) -> "MemoryObj":
-        """Return the concrete object that must be returned to its allocator.
-
-        Most memory objects are allocated directly and therefore own
-        themselves. Logical wrappers may override this hook so allocator free
-        lists never receive a wrapper in place of the concrete block they
-        originally produced.
-        """
-        return self
-
-    def host_transfer_spec(self) -> tuple[int, int]:
-        """Byte offset and registration granularity for host DMA segmentation.
-
-        Zero granularity permits one contiguous transfer. Logical wrappers use
-        their concrete allocator owner; callers must retain the normal read/write
-        ownership until transfers finish.
-        """
-        owner = self.allocator_owned_obj()
-        allocator = owner.parent()
-        return allocator.host_transfer_spec(owner.metadata.address) if allocator is not None else (0, 0)
-
-    # ------------------for lmcache+tlrc------------------
-
     @abc.abstractmethod
     def invalidate(self):
         """
@@ -1195,10 +1171,6 @@ class GDSMemoryObject(MemoryObj):
 
 
 class MemoryAllocatorInterface(metaclass=abc.ABCMeta):
-    def host_transfer_spec(self, offset: int) -> tuple[int, int]:
-        """Default allocation has no internal host-registration boundaries."""
-        return offset, 0
-
     @abc.abstractmethod
     def allocate(
         self,

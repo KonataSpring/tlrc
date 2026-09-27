@@ -6,7 +6,7 @@ Distributed multi-tier storage manager for MP mode
 # Standard
 from contextlib import contextmanager
 from dataclasses import replace
-from typing import Any, Iterator, Literal, Optional, Sequence
+from typing import Iterator, Literal, Optional
 import threading
 import time
 
@@ -29,12 +29,9 @@ from lmcache.v1.distributed.config import (
     EvictionConfig,
     StorageManagerConfig,
     get_configured_capacity_bytes,
-    validate_storage_manager_config,
-    validate_tlrc_l2_adapter_config,
 )
 from lmcache.v1.distributed.error import L1Error, strerror
 from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2AdapterListener
-from lmcache.v1.distributed.l1_compression import L1CompressionController
 from lmcache.v1.distributed.l1_manager import L1Manager
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
@@ -77,41 +74,17 @@ logger = init_logger(__name__)
 
 class StorageManager:
     def __init__(self, config: StorageManagerConfig):
-        # Revalidate at the runtime boundary in case a mutable config was
-        # modified after its dataclass initialization.
-        validate_storage_manager_config(config)
-
+        self.tlrc = None
+        if config.tlrc_mode is not None:
+            from lmcache.v1.distributed.config import validate_storage_manager_config
+            from lmcache.v1.distributed.tlrc import TlrcBridge
+            validate_storage_manager_config(config)
+            self.tlrc = TlrcBridge(config.tlrc_mode)
         self._l1_manager = L1Manager(config.l1_manager_config)
         # Retained for the L1 half of the capacity report; L1's configured
         # size is a pure function of it.
         self._l1_config = config.l1_manager_config
         self._event_bus = get_event_bus()
-        self._tlrc_controller = (
-            L1CompressionController(self._l1_manager, config.tlrc_mode)
-            if config.tlrc_mode is not None
-            else None
-        )
-        self._prefetch_metrics_lock = threading.Lock()
-        self._prefetch_metrics: dict[str, int | float] = {
-            "submitted_count": 0,
-            "completed_count": 0,
-            "requested_keys_total": 0,
-            "completed_requested_keys_total": 0,
-            "l1_hit_keys_total": 0,
-            "l1_miss_keys_total": 0,
-            "l2_hit_keys_total": 0,
-            "hit_keys_total": 0,
-            "miss_keys_total": 0,
-            "completion_elapsed_ms_total": 0.0,
-            "completion_max_elapsed_ms": 0.0,
-        }
-        # ------------------for lmcache+tlrc------------------
-        # Count only capacity-driven L1 store admission failures. Existing-key
-        # and lock conflicts are different semantics and remain excluded.
-        self._l1_admission_metrics_lock = threading.Lock()
-        self._l1_store_oom_rejection_event_count = 0
-        self._l1_store_oom_rejected_keys_total = 0
-        # ------------------for lmcache+tlrc------------------
 
         # L1 eviction controller
         self._eviction_controller = L1EvictionController(
@@ -190,12 +163,12 @@ class StorageManager:
 
         # Prefetch controller
         self._prefetch_controller = PrefetchController(
+            object_codec=self.tlrc,
             l1_manager=self._l1_manager,
             l2_adapters=list(self._l2_adapters.values()),
             adapter_descriptors=list(self._adapter_descriptors.values()),
             policy=create_prefetch_policy(config.prefetch_policy),
             max_in_flight=config.prefetch_max_in_flight,
-            tlrc_controller=self._tlrc_controller,
         )
         self._prefetch_controller.start()
 
@@ -211,177 +184,7 @@ class StorageManager:
             self.get_l2_usages,
         )
 
-    # Internal observability helpers
-    # ------------------for lmcache+tlrc------------------
-    def _publish_l1_allocation_failed(
-        self,
-        *,
-        during: str,
-        keys: Sequence[ObjectKey],
-    ) -> None:
-        failed_keys = list(keys)
-        if not failed_keys:
-            return
-        if during == "l1_store":
-            with self._l1_admission_metrics_lock:
-                self._l1_store_oom_rejection_event_count += 1
-                self._l1_store_oom_rejected_keys_total += len(failed_keys)
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_ALLOCATION_FAILED,
-                metadata={"during": during, "keys": failed_keys},
-            )
-        )
-
-    def _l1_admission_metrics_snapshot(self) -> dict[str, int]:
-        with self._l1_admission_metrics_lock:
-            return {
-                "store_oom_rejection_event_count": (
-                    self._l1_store_oom_rejection_event_count
-                ),
-                "store_oom_rejected_keys_total": (
-                    self._l1_store_oom_rejected_keys_total
-                ),
-            }
-
-    # ------------------for lmcache+tlrc------------------
-
     # External APIs for serving engine integration code to call
-    @property
-    def tlrc_mode_enabled(self) -> bool:
-        return self._tlrc_controller is not None
-
-    @property
-    def store_compress_batch_chunks(self) -> int:
-        controller = self._tlrc_controller
-        return 0 if controller is None else controller.store_batch_chunks
-
-    @property
-    def tlrc_batch_bytes(self) -> int:
-        controller = self._tlrc_controller
-        return 0 if controller is None else controller.batch_bytes
-
-    def should_store_gpu_staging(self, key: ObjectKey) -> bool:
-        controller = self._tlrc_controller
-        return controller is not None and controller.should_store_gpu_staging(key)
-
-    def record_tlrc_store_gather(
-        self,
-        *,
-        batch_size: int,
-        gather_ms: float,
-        gather_enqueue_ms: float,
-    ) -> None:
-        controller = self._tlrc_controller
-        if controller is not None:
-            controller.record_store_gather(
-                batch_size=batch_size,
-                gather_ms=gather_ms,
-                gather_enqueue_ms=gather_enqueue_ms,
-            )
-
-    @enable_tracing()
-    def store_compressed_gpu_staging_batch(
-        self,
-        items: Sequence[tuple[ObjectKey, Sequence[Any]]],
-        raw_layout_desc: MemoryLayoutDesc,
-        *,
-        external_stream: int,
-    ) -> list[tuple[ObjectKey, int | None]]:
-        """Store gathered GPU chunks as ready compressed L1 blobs."""
-        controller = self._tlrc_controller
-        if controller is None:
-            raise RuntimeError("L1 tlrc compression is disabled")
-        keys = [key for key, _ in items]
-        try:
-            results, alloc_failed_keys = controller.store_gpu_staging_batch(
-                items,
-                raw_layout_desc,
-                external_stream=external_stream,
-            )
-        except Exception as exc:
-            if isinstance(exc, MemoryError):
-                self._publish_l1_allocation_failed(
-                    during="l1_store",
-                    keys=keys,
-                )
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.SM_WRITE_FINISHED,
-                    metadata={"succeeded_keys": [], "failed_keys": keys},
-                )
-            )
-            raise
-
-        succeeded_keys = [key for key, size in results if size is not None]
-        failed_keys = [key for key, size in results if size is None]
-        try:
-            if alloc_failed_keys:
-                self._publish_l1_allocation_failed(
-                    during="l1_store",
-                    keys=alloc_failed_keys,
-                )
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.SM_WRITE_RESERVED,
-                    metadata={
-                        "succeeded_keys": succeeded_keys,
-                        "failed_keys": failed_keys,
-                    },
-                )
-            )
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.SM_WRITE_FINISHED,
-                    metadata={
-                        "succeeded_keys": succeeded_keys,
-                        "failed_keys": failed_keys,
-                    },
-                )
-            )
-        except BaseException:
-            # The caller has not received the successful-key list yet, so it
-            # cannot clean these unpublished objects itself.
-            try:
-                self._l1_manager.discard_unpublished_writes(succeeded_keys)
-            except Exception:
-                logger.exception("Failed to roll back tlrc writes after event failure")
-            raise
-        return results
-
-    def restore_compressed_gpu_staging_batch(
-        self,
-        memory_objs: Sequence[MemoryObj],
-        tensor_groups: Sequence[Sequence[Any]],
-        *,
-        external_stream: int,
-    ) -> list[bool]:
-        """Restore compressed blobs in-place into target contiguous CUDA views."""
-        controller = self._tlrc_controller
-        if controller is None:
-            return [False] * len(memory_objs)
-        return controller.restore_gpu_staging_batch(
-            memory_objs,
-            tensor_groups,
-            external_stream=external_stream,
-        )
-
-    def publish_unpublished_writes(
-        self,
-        keys: list[ObjectKey],
-        *,
-        include_reserved: bool,
-    ) -> list[ObjectKey]:
-        """Publish ready L1 writes as one prefix-ordered batch."""
-        return self._l1_manager.publish_unpublished_writes(
-            keys,
-            include_reserved=include_reserved,
-        )
-
-    def discard_unpublished_writes(self, keys: list[ObjectKey]) -> list[ObjectKey]:
-        """Discard unpublished L1 writes after a failed direct-write flow."""
-        return self._l1_manager.discard_unpublished_writes(keys)
-
     @enable_tracing()
     def reserve_write(
         self,
@@ -406,11 +209,6 @@ class StorageManager:
                 reserved memory objects. Note that not all requested keys could be
                 reserved (e.g., out of memory or write conflict)
         """
-        if self._tlrc_controller is not None:
-            raise RuntimeError(
-                "L1 tlrc mode accepts GPU staging writes only; "
-                "raw CPU reserve_write staging is disabled"
-            )
         reserve_result = self._l1_manager.reserve_write(
             keys=keys,
             is_temporary=[False] * len(keys),
@@ -435,9 +233,11 @@ class StorageManager:
             k for k, (e, _) in reserve_result.items() if e == L1Error.OUT_OF_MEMORY
         ]
         if oom_keys:
-            self._publish_l1_allocation_failed(
-                during="l1_store",
-                keys=oom_keys,
+            self._event_bus.publish(
+                Event(
+                    event_type=EventType.L1_ALLOCATION_FAILED,
+                    metadata={"during": "l1_store", "keys": oom_keys},
+                )
             )
 
         return result
@@ -636,7 +436,6 @@ class StorageManager:
 
         if spec.mode is PrefetchMode.WARM:
             # Warm path: load all keys, lock none. skip_l2 makes it a no-op.
-            self._record_prefetch_submit(len(keys), 0)
             prefetch_request_id = -1
             if not skip_l2 and keys and self._l2_adapters:
                 prefetch_request_id = self._prefetch_controller.submit_prefetch_request(
@@ -694,7 +493,6 @@ class StorageManager:
                 prefetch_request_id = self._prefetch_controller.submit_prefetch_request(
                     replace(spec, keys=remaining_keys)
                 )
-            self._record_prefetch_submit(len(keys), len(l1_found_indices))
             return PrefetchHandle(
                 prefetch_request_id=prefetch_request_id,
                 external_request_id=external_request_id,
@@ -773,8 +571,6 @@ class StorageManager:
         # Keys from chunk l1_hit_chunks onwards are candidates for L2.
         l1_key_boundary = l1_hit_chunks * stride
         remaining_keys = keys[l1_key_boundary:]
-
-        self._record_prefetch_submit(len(keys), len(retained_indices))
 
         self._event_bus.publish(
             Event(
@@ -946,15 +742,6 @@ class StorageManager:
                 handle.external_request_id,
                 handle.prefetch_request_id,
             )
-        else:
-            l1_hits = len(handle.l1_found_indices)
-            l2_hits = l2_r.popcount() if l2_r is not None else 0
-        self._record_prefetch_completion(
-            requested_keys=handle.total_requested_keys,
-            l1_hit_keys=l1_hits,
-            l2_hit_keys=l2_hits,
-            elapsed_ms=elapsed_ms,
-        )
         return found
 
     def touch_l1_keys(self, keys: list[ObjectKey]):
@@ -1337,8 +1124,6 @@ class StorageManager:
         self._store_controller.stop()
         self._eviction_controller.stop()
         self._l2_eviction_controller.stop()
-        if self._tlrc_controller is not None:
-            self._tlrc_controller.close()
 
         PeriodicEventNotifier.shutdown()
 
@@ -1355,26 +1140,15 @@ class StorageManager:
         l1_eviction = self._eviction_controller.report_status()
         l2_eviction = self._l2_eviction_controller.report_status()
         adapters = [a.report_status() for _id, _desc, a in self._snapshot_adapters()]
-        tlrc = (
-            self._tlrc_controller.report_status()
-            if self._tlrc_controller is not None
-            else None
-        )
         children = [l1, store, prefetch, l1_eviction, l2_eviction] + adapters
-        if tlrc is not None:
-            children.append(tlrc)
         return {
             "is_healthy": all(c["is_healthy"] for c in children),
             "l1_manager": l1,
             "store_controller": store,
             "prefetch_controller": prefetch,
-            "prefetch_metrics": self._prefetch_metrics_snapshot(),
-            # ------------------for lmcache+tlrc------------------
-            "l1_admission_metrics": self._l1_admission_metrics_snapshot(),
-            # ------------------for lmcache+tlrc------------------
+            "tlrc": None if self.tlrc is None else self.tlrc.report_status(),
             "l1_eviction_controller": l1_eviction,
             "l2_eviction_controller": l2_eviction,
-            "tlrc_controller": tlrc,
             "l2_adapters": adapters,
             "num_l2_adapters": len(adapters),
         }
@@ -1392,51 +1166,6 @@ class StorageManager:
             self._registered_l2_listeners.append(listener)
             for adapter in self._l2_adapters.values():
                 adapter.register_listener(listener)
-
-    def _record_prefetch_submit(self, requested_keys: int, l1_hit_keys: int) -> None:
-        l1_miss_keys = max(0, requested_keys - l1_hit_keys)
-        with self._prefetch_metrics_lock:
-            self._prefetch_metrics["submitted_count"] += 1
-            self._prefetch_metrics["requested_keys_total"] += requested_keys
-            self._prefetch_metrics["l1_hit_keys_total"] += l1_hit_keys
-            self._prefetch_metrics["l1_miss_keys_total"] += l1_miss_keys
-
-    def _record_prefetch_completion(
-        self,
-        *,
-        requested_keys: int,
-        l1_hit_keys: int,
-        l2_hit_keys: int,
-        elapsed_ms: float,
-    ) -> None:
-        hit_keys = min(requested_keys, l1_hit_keys + l2_hit_keys)
-        miss_keys = max(0, requested_keys - hit_keys)
-        with self._prefetch_metrics_lock:
-            self._prefetch_metrics["completed_count"] += 1
-            self._prefetch_metrics["completed_requested_keys_total"] += requested_keys
-            self._prefetch_metrics["l2_hit_keys_total"] += l2_hit_keys
-            self._prefetch_metrics["hit_keys_total"] += hit_keys
-            self._prefetch_metrics["miss_keys_total"] += miss_keys
-            self._prefetch_metrics["completion_elapsed_ms_total"] += elapsed_ms
-            self._prefetch_metrics["completion_max_elapsed_ms"] = max(
-                float(self._prefetch_metrics["completion_max_elapsed_ms"]),
-                elapsed_ms,
-            )
-
-    def _prefetch_metrics_snapshot(self) -> dict[str, int | float]:
-        with self._prefetch_metrics_lock:
-            snapshot = dict(self._prefetch_metrics)
-        requested = int(snapshot["requested_keys_total"])
-        completed_requested = int(snapshot["completed_requested_keys_total"])
-        snapshot["l1_hit_rate"] = (
-            float(snapshot["l1_hit_keys_total"]) / requested if requested else 0.0
-        )
-        snapshot["overall_hit_rate"] = (
-            float(snapshot["hit_keys_total"]) / completed_requested
-            if completed_requested
-            else 0.0
-        )
-        return snapshot
 
     # Functions for debugging and testing
     def memcheck(self) -> bool:
@@ -1483,9 +1212,9 @@ class StorageManager:
             the freshly allocated stable id, ``adapter`` is the new adapter
             instance, and ``descriptor`` is its descriptor carrying that id.
         """
-        if self._tlrc_controller is not None:
-            validate_tlrc_l2_adapter_config(config)
-
+        if self.tlrc is not None:
+            from lmcache.v1.distributed.config import validate_tlrc_l2_adapter
+            validate_tlrc_l2_adapter(config)
         adapter_id = self._next_adapter_id
         self._next_adapter_id += 1
         adapter: L2AdapterInterface = create_l2_adapter(config, self._l1_memory_desc)

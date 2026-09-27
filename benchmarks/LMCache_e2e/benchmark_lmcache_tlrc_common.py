@@ -31,8 +31,11 @@ PROJECT_ROOT = BENCHMARKS_DIR.parent
 sys.path.insert(0, str(BENCHMARKS_DIR))
 from common.experiment_utils import runtime_info, write_json
 from LMCache_e2e.engine_configuration import (
+    DEFAULT_LMCACHE_LOCK_TTL_SECONDS,
+    DEFAULT_REQUEST_CONCURRENCY,
     aligned_chunk_from_startup, chunk_size_argument, model_profile, recorded_geometry,
-    validate_server_extra_args,
+    lmcache_endpoint_arguments, validate_server_extra_args,
+    workload_request_concurrency,
 )
 from LMCache_e2e.engine_metrics import cache_counter_delta, read_cache_counters
 
@@ -78,188 +81,34 @@ MODEL_CONTEXT_LIMIT_KEYS = (
 )
 DATASET_METADATA_FILENAMES = {"dataset_infos.json", "dataset_info.json", "state.json"}
 TOKEN_PAIR_PATTERN = re.compile(r"\(?\s*(\d+)\s*,\s*(\d+)\s*\)?")
-TLRC_NUMERIC_METRIC_KEYS = (
-    "store_attempt_count",
-    "store_success_count",
-    "store_existing_key_count",
-    "store_failure_count",
-    "store_raw_bytes_total",
-    "store_blob_bytes_total",
-    "store_compression_ratio",
-    "store_total_ms_sum",
-    "store_split_compress_api_ms_sum",
-    "store_compact_blob_allocate_ms_sum",
-    "store_compact_blob_write_ms_sum",
-    "store_max_total_ms",
-    "store_gather_batch_count",
-    "store_gather_chunk_count",
-    "store_gather_ms_sum",
-    "store_gather_enqueue_ms_sum",
-    "store_report_count",
-    "store_report_split_ms_sum",
-    "store_report_codec_compress_ms_sum",
-    "store_report_plan_ms_sum",
-    "store_report_package_assembly_ms_sum",
-    "store_report_codec_finalize_sync_ms_sum",
-    "store_report_total_ms_sum",
-    "store_report_planned_batch_count_total",
-    "store_report_executed_batch_count_total",
-    "store_report_max_estimated_batch_bytes",
-    "store_report_max_actual_scratch_peak_bytes",
-    "store_report_total_actual_scratch_allocated_bytes",
-    "store_report_total_actual_scratch_allocation_count",
-    "retrieve_compressed_attempt_count",
-    "retrieve_compressed_success_count",
-    "retrieve_compressed_error_count",
-    "retrieve_raw_fallback_count",
-    "retrieve_raw_fallback_bytes_total",
-    "retrieve_compressed_raw_bytes_total",
-    "retrieve_compressed_blob_bytes_total",
-    "retrieve_compressed_compression_ratio",
-    "retrieve_compressed_total_ms_sum",
-    "retrieve_decompress_merge_api_ms_sum",
-    "retrieve_report_count",
-    "retrieve_report_codec_decompress_ms_sum",
-    "retrieve_report_merge_ms_sum",
-    "retrieve_report_plan_ms_sum",
-    "retrieve_report_total_ms_sum",
-    "retrieve_report_planned_batch_count_total",
-    "retrieve_report_executed_batch_count_total",
-    "retrieve_report_max_estimated_batch_bytes",
-    "retrieve_report_max_actual_scratch_peak_bytes",
-    "retrieve_report_total_actual_scratch_allocated_bytes",
-    "retrieve_report_total_actual_scratch_allocation_count",
-    "retrieve_compressed_max_total_ms",
-    "retrieve_error_tensor_count_mismatch_count",
-    "retrieve_error_shape_mismatch_count",
-    "retrieve_error_dtype_mismatch_count",
-    "retrieve_error_cuda_count",
-    "retrieve_error_nvcomp_count",
-    "retrieve_error_other_count",
-)
-TLRC_TEXT_METRIC_KEYS = (
-    "retrieve_last_error_type",
-    "retrieve_last_error_message",
-)
-TLRC_METRIC_KEYS = (
-    TLRC_NUMERIC_METRIC_KEYS + TLRC_TEXT_METRIC_KEYS
-)
-TLRC_COUNTER_DELTA_KEYS = (
-    "store_attempt_count",
-    "store_success_count",
-    "store_existing_key_count",
-    "store_failure_count",
-    "store_raw_bytes_total",
-    "store_blob_bytes_total",
-    "store_total_ms_sum",
-    "store_split_compress_api_ms_sum",
-    "store_compact_blob_allocate_ms_sum",
-    "store_compact_blob_write_ms_sum",
-    "store_gather_batch_count",
-    "store_gather_chunk_count",
-    "store_gather_ms_sum",
-    "store_gather_enqueue_ms_sum",
-    "store_report_count",
-    "store_report_split_ms_sum",
-    "store_report_codec_compress_ms_sum",
-    "store_report_plan_ms_sum",
-    "store_report_package_assembly_ms_sum",
-    "store_report_codec_finalize_sync_ms_sum",
-    "store_report_total_ms_sum",
-    "store_report_planned_batch_count_total",
-    "store_report_executed_batch_count_total",
-    "store_report_total_actual_scratch_allocated_bytes",
-    "store_report_total_actual_scratch_allocation_count",
-    "retrieve_compressed_attempt_count",
-    "retrieve_compressed_success_count",
-    "retrieve_compressed_error_count",
-    "retrieve_raw_fallback_count",
-    "retrieve_raw_fallback_bytes_total",
-    "retrieve_compressed_raw_bytes_total",
-    "retrieve_compressed_blob_bytes_total",
-    "retrieve_compressed_total_ms_sum",
-    "retrieve_decompress_merge_api_ms_sum",
-    "retrieve_report_count",
-    "retrieve_report_codec_decompress_ms_sum",
-    "retrieve_report_merge_ms_sum",
-    "retrieve_report_plan_ms_sum",
-    "retrieve_report_total_ms_sum",
-    "retrieve_report_planned_batch_count_total",
-    "retrieve_report_executed_batch_count_total",
-    "retrieve_report_total_actual_scratch_allocated_bytes",
-    "retrieve_report_total_actual_scratch_allocation_count",
-    "retrieve_error_tensor_count_mismatch_count",
-    "retrieve_error_shape_mismatch_count",
-    "retrieve_error_dtype_mismatch_count",
-    "retrieve_error_cuda_count",
-    "retrieve_error_nvcomp_count",
-    "retrieve_error_other_count",
-)
-PREFETCH_NUMERIC_METRIC_KEYS = (
-    "submitted_count",
-    "completed_count",
-    "requested_keys_total",
-    "completed_requested_keys_total",
-    "l1_hit_keys_total",
-    "l1_miss_keys_total",
-    "l2_hit_keys_total",
-    "hit_keys_total",
-    "miss_keys_total",
-    "l1_hit_rate",
-    "overall_hit_rate",
-    "completion_elapsed_ms_total",
-    "completion_max_elapsed_ms",
-)
-PREFETCH_COUNTER_DELTA_KEYS = (
-    "submitted_count",
-    "completed_count",
-    "requested_keys_total",
-    "completed_requested_keys_total",
-    "l1_hit_keys_total",
-    "l1_miss_keys_total",
-    "l2_hit_keys_total",
-    "hit_keys_total",
-    "miss_keys_total",
-    "completion_elapsed_ms_total",
-)
-L2_FS_NUMERIC_METRIC_KEYS = (
-    "store_task_count",
-    "store_success_task_count",
-    "store_failure_task_count",
-    "store_requested_keys_total",
-    "store_written_bytes_total",
-    "store_elapsed_ms_total",
-    "store_max_elapsed_ms",
-    "load_task_count",
-    "load_requested_keys_total",
-    "load_hit_keys_total",
-    "load_miss_keys_total",
-    "load_read_bytes_total",
-    "load_elapsed_ms_total",
-    "load_max_elapsed_ms",
-)
-L2_FS_COUNTER_DELTA_KEYS = (
-    "store_task_count",
-    "store_success_task_count",
-    "store_failure_task_count",
-    "store_requested_keys_total",
-    "store_written_bytes_total",
-    "store_elapsed_ms_total",
-    "load_task_count",
-    "load_requested_keys_total",
-    "load_hit_keys_total",
-    "load_miss_keys_total",
-    "load_read_bytes_total",
-    "load_elapsed_ms_total",
-)
+TLRC_METRIC_KEYS = ('encode_attempts',
+ 'encode_successes',
+ 'encode_errors',
+ 'store_submitted_objects',
+ 'store_rejected_objects',
+ 'store_copy_errors',
+ 'store_raw_bytes',
+ 'store_blob_bytes',
+ 'encode_ms',
+ 'decode_attempts',
+ 'decode_successes',
+ 'decode_errors',
+ 'decode_raw_bytes',
+ 'decode_blob_bytes',
+ 'restore_ms',
+ 'compression_ratio')
+LMCACHE_STATUS_FIELDS = {'lmcache_l1_used_bytes': ('l1_manager', 'memory_used_bytes'),
+ 'lmcache_l1_total_bytes': ('l1_manager', 'memory_total_bytes'),
+ 'lmcache_l1_object_count': ('l1_manager', 'total_object_count'),
+ 'lmcache_l1_write_locked_count': ('l1_manager', 'write_locked_count'),
+ 'lmcache_l1_read_locked_count': ('l1_manager', 'read_locked_count'),
+ 'lmcache_l1_temporary_count': ('l1_manager', 'temporary_count'),
+ 'lmcache_store_pending_keys_count': ('store_controller', 'pending_keys_count'),
+ 'lmcache_store_inflight_tasks': ('store_controller', 'in_flight_task_count'),
+ 'lmcache_prefetch_submission_queue_size': ('prefetch_controller', 'submission_queue_size'),
+ 'lmcache_prefetch_pending_queue_size': ('prefetch_controller', 'pending_queue_size'),
+ 'lmcache_prefetch_inflight_requests': ('prefetch_controller', 'in_flight_request_count')}
 DEFAULT_SCBENCH_TASKS = DEFAULT_SCBENCH_CONFIGS
-L1_CONTROL_COUNTER_DELTA_KEYS = (
-    "eviction_trigger_count",
-    "eviction_evicted_keys_total",
-    "eviction_failed_keys_total",
-    "store_oom_rejection_event_count",
-    "store_oom_rejected_keys_total",
-)
 
 
 Engine = Literal["vllm", "sglang"]
@@ -392,257 +241,50 @@ class IterationMetric:
     request_throughput_rps: float | None
     input_throughput_tokens_s: float | None
     output_throughput_tokens_s: float | None
-    lmcache_l1_used_bytes: int | None
-    lmcache_l1_total_bytes: int | None
-    lmcache_l1_object_count: int | None
-    lmcache_l1_write_locked_count: int | None
-    lmcache_l1_read_locked_count: int | None
-    lmcache_l1_temporary_count: int | None
-    lmcache_pending_compressed_writes: int | None
-    lmcache_store_pending_keys: int | None
-    lmcache_store_inflight_tasks: int | None
-    lmcache_store_pending_keys_high_watermark: int | None
-    lmcache_store_inflight_tasks_high_watermark: int | None
-    lmcache_prefetch_pending_queue: int | None
-    lmcache_prefetch_inflight_requests: int | None
-    lmcache_prefetch_pending_queue_high_watermark: int | None
-    lmcache_prefetch_inflight_requests_high_watermark: int | None
-    lmcache_prefetch_lookup_phase: int | None
-    lmcache_prefetch_load_phase: int | None
-    lmcache_prefetch_completed_results: int | None
-    lmcache_prefetch_submitted_count: int | float | None
-    lmcache_prefetch_completed_count: int | float | None
-    lmcache_prefetch_requested_keys_total: int | float | None
-    lmcache_prefetch_completed_requested_keys_total: int | float | None
-    lmcache_prefetch_l1_hit_keys_total: int | float | None
-    lmcache_prefetch_l1_miss_keys_total: int | float | None
-    lmcache_prefetch_l2_hit_keys_total: int | float | None
-    lmcache_prefetch_hit_keys_total: int | float | None
-    lmcache_prefetch_miss_keys_total: int | float | None
-    lmcache_prefetch_l1_hit_rate: int | float | None
-    lmcache_prefetch_overall_hit_rate: int | float | None
-    lmcache_prefetch_completion_elapsed_ms_total: int | float | None
-    lmcache_prefetch_completion_max_elapsed_ms: int | float | None
-    lmcache_prefetch_submitted_count_delta: int | float | None
-    lmcache_prefetch_completed_count_delta: int | float | None
-    lmcache_prefetch_requested_keys_delta: int | float | None
-    lmcache_prefetch_completed_requested_keys_delta: int | float | None
-    lmcache_prefetch_l1_hit_keys_delta: int | float | None
-    lmcache_prefetch_l1_miss_keys_delta: int | float | None
-    lmcache_prefetch_l2_hit_keys_delta: int | float | None
-    lmcache_prefetch_hit_keys_delta: int | float | None
-    lmcache_prefetch_miss_keys_delta: int | float | None
-    lmcache_prefetch_l1_hit_rate_delta: int | float | None
-    lmcache_prefetch_overall_hit_rate_delta: int | float | None
-    lmcache_prefetch_completion_elapsed_ms_delta: int | float | None
-    lmcache_l1_eviction_policy: str
-    lmcache_l1_eviction_trigger_watermark: float | None
-    lmcache_l1_eviction_ratio: float | None
-    lmcache_l1_eviction_trigger_count: int | float | None
-    lmcache_l1_eviction_evicted_keys_total: int | float | None
-    lmcache_l1_eviction_failed_keys_total: int | float | None
-    lmcache_l1_store_oom_rejection_event_count: int | float | None
-    lmcache_l1_store_oom_rejected_keys_total: int | float | None
-    lmcache_l1_eviction_trigger_count_delta: int | float | None
-    lmcache_l1_eviction_evicted_keys_delta: int | float | None
-    lmcache_l1_eviction_failed_keys_delta: int | float | None
-    lmcache_l1_store_oom_rejection_event_count_delta: int | float | None
-    lmcache_l1_store_oom_rejected_keys_delta: int | float | None
-    lmcache_l2_eviction_policy: str
-    lmcache_l2_eviction_current_usage: float | None
-    lmcache_l2_eviction_total_bytes_used: int | None
-    lmcache_l2_eviction_total_capacity_bytes: int | None
-    lmcache_l2_fs_store_task_count: int | float | None
-    lmcache_l2_fs_store_success_task_count: int | float | None
-    lmcache_l2_fs_store_failure_task_count: int | float | None
-    lmcache_l2_fs_store_requested_keys_total: int | float | None
-    lmcache_l2_fs_store_written_bytes_total: int | float | None
-    lmcache_l2_fs_store_elapsed_ms_total: int | float | None
-    lmcache_l2_fs_store_max_elapsed_ms: int | float | None
-    lmcache_l2_fs_load_task_count: int | float | None
-    lmcache_l2_fs_load_requested_keys_total: int | float | None
-    lmcache_l2_fs_load_hit_keys_total: int | float | None
-    lmcache_l2_fs_load_miss_keys_total: int | float | None
-    lmcache_l2_fs_load_read_bytes_total: int | float | None
-    lmcache_l2_fs_load_elapsed_ms_total: int | float | None
-    lmcache_l2_fs_load_max_elapsed_ms: int | float | None
-    lmcache_l2_fs_store_task_count_delta: int | float | None
-    lmcache_l2_fs_store_success_task_count_delta: int | float | None
-    lmcache_l2_fs_store_failure_task_count_delta: int | float | None
-    lmcache_l2_fs_store_requested_keys_delta: int | float | None
-    lmcache_l2_fs_store_written_bytes_delta: int | float | None
-    lmcache_l2_fs_store_elapsed_ms_delta: int | float | None
-    lmcache_l2_fs_store_throughput_gbs_delta: int | float | None
-    lmcache_l2_fs_load_task_count_delta: int | float | None
-    lmcache_l2_fs_load_requested_keys_delta: int | float | None
-    lmcache_l2_fs_load_hit_keys_delta: int | float | None
-    lmcache_l2_fs_load_miss_keys_delta: int | float | None
-    lmcache_l2_fs_load_read_bytes_delta: int | float | None
-    lmcache_l2_fs_load_elapsed_ms_delta: int | float | None
-    lmcache_l2_fs_load_throughput_gbs_delta: int | float | None
-    lmcache_tlrc_store_attempt_count: int | float | None
-    lmcache_tlrc_store_success_count: int | float | None
-    lmcache_tlrc_store_existing_key_count: int | float | None
-    lmcache_tlrc_store_failure_count: int | float | None
-    lmcache_tlrc_store_raw_bytes_total: int | float | None
-    lmcache_tlrc_store_blob_bytes_total: int | float | None
-    lmcache_tlrc_store_compression_ratio: int | float | None
-    lmcache_tlrc_store_total_ms_sum: int | float | None
-    lmcache_tlrc_store_split_compress_api_ms_sum: int | float | None
-    lmcache_tlrc_store_compact_blob_allocate_ms_sum: int | float | None
-    lmcache_tlrc_store_compact_blob_write_ms_sum: int | float | None
-    lmcache_tlrc_store_max_total_ms: int | float | None
-    lmcache_tlrc_store_gather_batch_count: int | float | None
-    lmcache_tlrc_store_gather_chunk_count: int | float | None
-    lmcache_tlrc_store_gather_ms_sum: int | float | None
-    lmcache_tlrc_store_gather_enqueue_ms_sum: int | float | None
-    lmcache_tlrc_store_report_count: int | float | None
-    lmcache_tlrc_store_report_split_ms_sum: int | float | None
-    lmcache_tlrc_store_report_codec_compress_ms_sum: int | float | None
-    lmcache_tlrc_store_report_plan_ms_sum: int | float | None
-    lmcache_tlrc_store_report_package_assembly_ms_sum: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_codec_finalize_sync_ms_sum: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_total_ms_sum: int | float | None
-    lmcache_tlrc_store_report_planned_batch_count_total: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_executed_batch_count_total: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_max_estimated_batch_bytes: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_max_actual_scratch_peak_bytes: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_total_actual_scratch_allocated_bytes: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_total_actual_scratch_allocation_count: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_compressed_attempt_count: int | float | None
-    lmcache_tlrc_retrieve_compressed_success_count: int | float | None
-    lmcache_tlrc_retrieve_compressed_error_count: int | float | None
-    lmcache_tlrc_retrieve_raw_fallback_count: int | float | None
-    lmcache_tlrc_retrieve_raw_fallback_bytes_total: int | float | None
-    lmcache_tlrc_retrieve_compressed_raw_bytes_total: int | float | None
-    lmcache_tlrc_retrieve_compressed_blob_bytes_total: int | float | None
-    lmcache_tlrc_retrieve_compressed_compression_ratio: int | float | None
-    lmcache_tlrc_retrieve_compressed_total_ms_sum: int | float | None
-    lmcache_tlrc_retrieve_decompress_merge_api_ms_sum: int | float | None
-    lmcache_tlrc_retrieve_report_count: int | float | None
-    lmcache_tlrc_retrieve_report_codec_decompress_ms_sum: int | float | None
-    lmcache_tlrc_retrieve_report_merge_ms_sum: int | float | None
-    lmcache_tlrc_retrieve_report_plan_ms_sum: int | float | None
-    lmcache_tlrc_retrieve_report_total_ms_sum: int | float | None
-    lmcache_tlrc_retrieve_report_planned_batch_count_total: int | float | None
-    lmcache_tlrc_retrieve_report_executed_batch_count_total: int | float | None
-    lmcache_tlrc_retrieve_report_max_estimated_batch_bytes: int | float | None
-    lmcache_tlrc_retrieve_report_max_actual_scratch_peak_bytes: int | float | None
-    lmcache_tlrc_retrieve_report_total_actual_scratch_allocated_bytes: int | float | None
-    lmcache_tlrc_retrieve_report_total_actual_scratch_allocation_count: int | float | None
-    lmcache_tlrc_retrieve_compressed_max_total_ms: int | float | None
-    lmcache_tlrc_retrieve_error_tensor_count_mismatch_count: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_error_shape_mismatch_count: int | float | None
-    lmcache_tlrc_retrieve_error_dtype_mismatch_count: int | float | None
-    lmcache_tlrc_retrieve_error_cuda_count: int | float | None
-    lmcache_tlrc_retrieve_error_nvcomp_count: int | float | None
-    lmcache_tlrc_retrieve_error_other_count: int | float | None
-    lmcache_tlrc_retrieve_last_error_type: str
-    lmcache_tlrc_retrieve_last_error_message: str
-    lmcache_tlrc_store_attempt_count_delta: int | float | None
-    lmcache_tlrc_store_success_count_delta: int | float | None
-    lmcache_tlrc_store_existing_key_count_delta: int | float | None
-    lmcache_tlrc_store_failure_count_delta: int | float | None
-    lmcache_tlrc_store_raw_bytes_total_delta: int | float | None
-    lmcache_tlrc_store_blob_bytes_total_delta: int | float | None
-    lmcache_tlrc_store_total_ms_sum_delta: int | float | None
-    lmcache_tlrc_store_split_compress_api_ms_sum_delta: int | float | None
-    lmcache_tlrc_store_compact_blob_allocate_ms_sum_delta: int | float | None
-    lmcache_tlrc_store_compact_blob_write_ms_sum_delta: int | float | None
-    lmcache_tlrc_store_gather_batch_count_delta: int | float | None
-    lmcache_tlrc_store_gather_chunk_count_delta: int | float | None
-    lmcache_tlrc_store_gather_ms_sum_delta: int | float | None
-    lmcache_tlrc_store_gather_enqueue_ms_sum_delta: int | float | None
-    lmcache_tlrc_store_report_count_delta: int | float | None
-    lmcache_tlrc_store_report_split_ms_sum_delta: int | float | None
-    lmcache_tlrc_store_report_codec_compress_ms_sum_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_plan_ms_sum_delta: int | float | None
-    lmcache_tlrc_store_report_package_assembly_ms_sum_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_codec_finalize_sync_ms_sum_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_total_ms_sum_delta: int | float | None
-    lmcache_tlrc_store_report_planned_batch_count_total_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_executed_batch_count_total_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_total_actual_scratch_allocated_bytes_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_store_report_total_actual_scratch_allocation_count_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_compressed_attempt_count_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_compressed_success_count_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_compressed_error_count_delta: int | float | None
-    lmcache_tlrc_retrieve_raw_fallback_count_delta: int | float | None
-    lmcache_tlrc_retrieve_raw_fallback_bytes_total_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_compressed_raw_bytes_total_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_compressed_blob_bytes_total_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_compressed_total_ms_sum_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_decompress_merge_api_ms_sum_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_report_count_delta: int | float | None
-    lmcache_tlrc_retrieve_report_codec_decompress_ms_sum_delta: int | float | None
-    lmcache_tlrc_retrieve_report_merge_ms_sum_delta: int | float | None
-    lmcache_tlrc_retrieve_report_plan_ms_sum_delta: int | float | None
-    lmcache_tlrc_retrieve_report_total_ms_sum_delta: int | float | None
-    lmcache_tlrc_retrieve_report_planned_batch_count_total_delta: int | float | None
-    lmcache_tlrc_retrieve_report_executed_batch_count_total_delta: int | float | None
-    lmcache_tlrc_retrieve_report_total_actual_scratch_allocated_bytes_delta: int | float | None
-    lmcache_tlrc_retrieve_report_total_actual_scratch_allocation_count_delta: int | float | None
-    lmcache_tlrc_retrieve_error_tensor_count_mismatch_count_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_error_shape_mismatch_count_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_error_dtype_mismatch_count_delta: (
-        int | float | None
-    )
-    lmcache_tlrc_retrieve_error_cuda_count_delta: int | float | None
-    lmcache_tlrc_retrieve_error_nvcomp_count_delta: int | float | None
-    lmcache_tlrc_retrieve_error_other_count_delta: int | float | None
+    lmcache_l1_used_bytes: int | float | None
+    lmcache_l1_total_bytes: int | float | None
+    lmcache_l1_object_count: int | float | None
+    lmcache_l1_write_locked_count: int | float | None
+    lmcache_l1_read_locked_count: int | float | None
+    lmcache_l1_temporary_count: int | float | None
+    lmcache_store_pending_keys_count: int | float | None
+    lmcache_store_inflight_tasks: int | float | None
+    lmcache_prefetch_submission_queue_size: int | float | None
+    lmcache_prefetch_pending_queue_size: int | float | None
+    lmcache_prefetch_inflight_requests: int | float | None
+    lmcache_tlrc_encode_attempts: int | float | None
+    lmcache_tlrc_encode_successes: int | float | None
+    lmcache_tlrc_encode_errors: int | float | None
+    lmcache_tlrc_store_submitted_objects: int | float | None
+    lmcache_tlrc_store_rejected_objects: int | float | None
+    lmcache_tlrc_store_copy_errors: int | float | None
+    lmcache_tlrc_store_raw_bytes: int | float | None
+    lmcache_tlrc_store_blob_bytes: int | float | None
+    lmcache_tlrc_encode_ms: int | float | None
+    lmcache_tlrc_decode_attempts: int | float | None
+    lmcache_tlrc_decode_successes: int | float | None
+    lmcache_tlrc_decode_errors: int | float | None
+    lmcache_tlrc_decode_raw_bytes: int | float | None
+    lmcache_tlrc_decode_blob_bytes: int | float | None
+    lmcache_tlrc_restore_ms: int | float | None
+    lmcache_tlrc_compression_ratio: int | float | None
+    lmcache_tlrc_encode_attempts_delta: int | float | None
+    lmcache_tlrc_encode_successes_delta: int | float | None
+    lmcache_tlrc_encode_errors_delta: int | float | None
+    lmcache_tlrc_store_submitted_objects_delta: int | float | None
+    lmcache_tlrc_store_rejected_objects_delta: int | float | None
+    lmcache_tlrc_store_copy_errors_delta: int | float | None
+    lmcache_tlrc_store_raw_bytes_delta: int | float | None
+    lmcache_tlrc_store_blob_bytes_delta: int | float | None
+    lmcache_tlrc_encode_ms_delta: int | float | None
+    lmcache_tlrc_decode_attempts_delta: int | float | None
+    lmcache_tlrc_decode_successes_delta: int | float | None
+    lmcache_tlrc_decode_errors_delta: int | float | None
+    lmcache_tlrc_decode_raw_bytes_delta: int | float | None
+    lmcache_tlrc_decode_blob_bytes_delta: int | float | None
+    lmcache_tlrc_restore_ms_delta: int | float | None
     l2_disk_bytes: int | None
     engine_rss_bytes: int | None
-    lmcache_rss_bytes: int | None
     notes: str
     lmcache_chunk_tokens: int | None = None
     gpu_prefix_queried_tokens_delta: float | None = None
@@ -900,6 +542,7 @@ def parse_token_pairs(specs: Sequence[str] | None) -> list[TokenPair]:
 
 
 def resolve_model_length_budget(args: argparse.Namespace, model_dir: Path) -> None:
+    context_flag = "--max-model-len" if args.engine == "vllm" else "--context-length"
     context_limit = infer_model_context_limit(model_dir)
     context_limit = min(context_limit, args.context_window_limit) if context_limit is not None else args.context_window_limit
     chat_margin = int(args.chat_template_margin_tokens)
@@ -911,16 +554,16 @@ def resolve_model_length_budget(args: argparse.Namespace, model_dir: Path) -> No
             requested = min(requested, context_limit)
         args.max_model_len = requested
         print(
-            "[config] auto --max-model-len="
+            f"[config] auto {context_flag}="
             f"{args.max_model_len} from token pair {args.token_pair_label} "
             f"({args.max_input_tokens},{args.max_tokens}); "
-            "pass --max-model-len explicitly to override."
+            f"pass {context_flag} explicitly to override."
         )
 
     max_input_allowed = int(args.max_model_len) - int(args.max_tokens) - chat_margin
     if max_input_allowed <= 0:
         raise ValueError(
-            "--max-model-len must leave room for output tokens and chat-template "
+            f"{context_flag} must leave room for output tokens and chat-template "
             f"margin: max_model_len={args.max_model_len}, "
             f"max_tokens={args.max_tokens}, margin={chat_margin}"
         )
@@ -928,9 +571,9 @@ def resolve_model_length_budget(args: argparse.Namespace, model_dir: Path) -> No
         raise ValueError(
             f"Token pair {args.token_pair_label} ({args.max_input_tokens},"
             f"{args.max_tokens}) leaves no chat-template margin under "
-            f"--max-model-len={args.max_model_len}. Use input <= {max_input_allowed}, "
+            f"{context_flag}={args.max_model_len}. Use input <= {max_input_allowed}, "
             "lower output tokens, lower --chat-template-margin-tokens, or pass a "
-            "larger --max-model-len if the model supports it."
+            f"larger {context_flag} if the model supports it."
         )
 
 
@@ -2114,7 +1757,7 @@ def lmcache_storage_idle(status: Any) -> bool:
     if not isinstance(sm, dict):
         sm = status
     required = (
-        ("l1_manager", "pending_unpublished_write_count"),
+        ("l1_manager", "write_locked_count"),
         ("store_controller", "in_flight_task_count"),
         ("store_controller", "pending_keys_count"),
         ("prefetch_controller", "submission_queue_size"),
@@ -2240,145 +1883,41 @@ def clear_lmcache_l1_after_engine_warmup(
             "LMCache L1 is not empty after engine warmup cleanup: "
             f"object_count={metrics['lmcache_l1_object_count']}"
         )
-    if metrics["lmcache_pending_compressed_writes"] not in (None, 0):
-        raise RuntimeError(
-            "LMCache still has unpublished compressed writes after warmup cleanup"
-        )
     return result
 
 
 def validate_cold_storage_baseline(status: dict[str, Any]) -> None:
-    """Reject engine warmup that exercised the measured storage pipeline."""
     metrics = extract_lmcache_status(status)
-    zero_expected = (
-        "lmcache_l1_object_count",
-        "lmcache_pending_compressed_writes",
-        "lmcache_store_pending_keys_high_watermark",
-        "lmcache_store_inflight_tasks_high_watermark",
-        "lmcache_prefetch_pending_queue_high_watermark",
-        "lmcache_prefetch_inflight_requests_high_watermark",
-        "lmcache_l1_eviction_trigger_count",
-        "lmcache_l1_eviction_evicted_keys_total",
-        "lmcache_l1_eviction_failed_keys_total",
-        "lmcache_l1_store_oom_rejection_event_count",
-        "lmcache_l1_store_oom_rejected_keys_total",
-    )
-    nonzero = {
-        key: metrics[key]
-        for key in zero_expected
-        if metrics.get(key) not in (None, 0)
-    }
-    if nonzero:
-        raise RuntimeError(
-            "Engine warmup contaminated the cold LMCache baseline: "
-            f"{nonzero}"
-        )
+    for name in ("lmcache_l1_object_count", "lmcache_l1_write_locked_count",
+                 "lmcache_l1_read_locked_count", "lmcache_tlrc_encode_attempts"):
+        if metrics.get(name) not in (None, 0):
+            raise RuntimeError(f"Warmup contaminated storage baseline: {name}={metrics[name]}")
 
 
-def _metric_has_value(value: Any) -> bool:
-    return value is not None and value != ""
 
 
-def _has_any_metric(metrics: dict[str, Any], keys: Sequence[str]) -> bool:
-    return any(_metric_has_value(metrics.get(key)) for key in keys)
 
 
-_OPTIONAL_METRIC_WARNINGS: set[str] = set()
 
 
-def warn_optional_metric_once(key: str, message: str) -> None:
-    if key in _OPTIONAL_METRIC_WARNINGS:
-        return
-    _OPTIONAL_METRIC_WARNINGS.add(key)
-    print(f"Warning: {message}", file=sys.stderr)
 
 
 def validate_lmcache_metrics_available(
-    *,
-    engine: Engine,
-    scenario: Scenario,
-    phase: str,
-    iteration: int,
+    *, engine: Engine, scenario: Scenario, phase: str, iteration: int,
     status: Any | None,
 ) -> None:
     metrics = extract_lmcache_status(status)
-    location = f"engine={engine} scenario={scenario} phase={phase} iteration={iteration}"
-    if not isinstance(status, dict):
-        raise RuntimeError(
-            f"LMCache status is unavailable for {location}. "
-            "The benchmark needs LMCache /status metrics for L1/prefetch analysis."
-        )
-    if not _has_any_metric(
-        metrics,
-        (
-            "lmcache_l1_used_bytes",
-            "lmcache_l1_total_bytes",
-            "lmcache_l1_object_count",
-        ),
-    ):
-        raise RuntimeError(
-            f"LMCache L1 metrics are missing from /status for {location}. "
-            "Check that the modified LMCache server is installed and exposing l1_manager."
-        )
-    missing_control_metrics = [
-        key
-        for key in (
-            "lmcache_l1_eviction_trigger_count",
-            "lmcache_l1_eviction_evicted_keys_total",
-            "lmcache_l1_eviction_failed_keys_total",
-            "lmcache_l1_store_oom_rejection_event_count",
-            "lmcache_l1_store_oom_rejected_keys_total",
-            "lmcache_store_pending_keys_high_watermark",
-            "lmcache_store_inflight_tasks_high_watermark",
-            "lmcache_prefetch_pending_queue_high_watermark",
-            "lmcache_prefetch_inflight_requests_high_watermark",
-        )
-        if not _metric_has_value(metrics.get(key))
-    ]
-    if missing_control_metrics:
-        raise RuntimeError(
-            f"LMCache control metrics are missing for {location}: "
-            f"{', '.join(missing_control_metrics)}. Install the workspace "
-            "LMCache build before running the benchmark."
-        )
-    if not _has_any_metric(
-        metrics,
-        (
-            "lmcache_prefetch_submitted_count",
-            "lmcache_prefetch_requested_keys_total",
-            "lmcache_prefetch_l1_hit_keys_total",
-            "lmcache_prefetch_overall_hit_rate",
-        ),
-    ):
-        warn_optional_metric_once(
-            f"{engine}:prefetch",
-            "LMCache prefetch metrics are missing from /status; "
-            "prefetch hit-rate columns will be empty for this run. "
-            f"First observed at {location}.",
-        )
-
+    location = f"{engine}/{scenario}/{phase}/{iteration}"
+    for name in ("lmcache_l1_used_bytes", "lmcache_l1_total_bytes", "lmcache_l1_object_count"):
+        if metrics[name] is None:
+            raise RuntimeError(f"Missing LMCache status field {name} at {location}")
     if scenario == "tlrc":
-        if (phase != "baseline"
-                and (metrics.get("lmcache_tlrc_store_attempt_count") or 0) > 0
-                and metrics.get("lmcache_tlrc_store_success_count") == 0
-                and (metrics.get("lmcache_tlrc_store_failure_count") or 0) > 0):
-            raise RuntimeError(
-                f"TLRC has no successful compressed stores for {location}; "
-                "inspect the LMCache store errors before accepting performance results"
-            )
-        if not _has_any_metric(
-            metrics,
-            (
-                "lmcache_tlrc_store_attempt_count",
-                "lmcache_tlrc_store_success_count",
-                "lmcache_tlrc_store_raw_bytes_total",
-                "lmcache_tlrc_retrieve_compressed_attempt_count",
-            ),
-        ):
-            raise RuntimeError(
-                f"TLRC metrics are missing for {location}. "
-                "The compressed scenario cannot be analyzed without store/retrieve counters."
-            )
+        for field in TLRC_METRIC_KEYS:
+            name = f"lmcache_tlrc_{field}"
+            if metrics[name] is None:
+                raise RuntimeError(f"Missing codec metric {field} at {location}")
+            if field in ("encode_errors", "store_copy_errors", "decode_errors") and metrics[name]:
+                raise RuntimeError(f"TLRC {field}={metrics[name]} at {location}; inspect server log")
 
 
 def wait_for_url(
@@ -2681,222 +2220,21 @@ def process_rss_bytes(pid: int | None) -> int | None:
 
 
 def extract_lmcache_status(status: Any | None) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "lmcache_l1_used_bytes": None,
-        "lmcache_l1_total_bytes": None,
-        "lmcache_l1_object_count": None,
-        "lmcache_l1_write_locked_count": None,
-        "lmcache_l1_read_locked_count": None,
-        "lmcache_l1_temporary_count": None,
-        "lmcache_pending_compressed_writes": None,
-        "lmcache_store_pending_keys": None,
-        "lmcache_store_inflight_tasks": None,
-        "lmcache_store_pending_keys_high_watermark": None,
-        "lmcache_store_inflight_tasks_high_watermark": None,
-        "lmcache_prefetch_pending_queue": None,
-        "lmcache_prefetch_inflight_requests": None,
-        "lmcache_prefetch_pending_queue_high_watermark": None,
-        "lmcache_prefetch_inflight_requests_high_watermark": None,
-        "lmcache_prefetch_lookup_phase": None,
-        "lmcache_prefetch_load_phase": None,
-        "lmcache_prefetch_completed_results": None,
-        "lmcache_l1_eviction_policy": "",
-        "lmcache_l1_eviction_trigger_watermark": None,
-        "lmcache_l1_eviction_ratio": None,
-        "lmcache_l1_eviction_trigger_count": None,
-        "lmcache_l1_eviction_evicted_keys_total": None,
-        "lmcache_l1_eviction_failed_keys_total": None,
-        "lmcache_l1_store_oom_rejection_event_count": None,
-        "lmcache_l1_store_oom_rejected_keys_total": None,
-        "lmcache_l2_eviction_policy": "",
-        "lmcache_l2_eviction_current_usage": None,
-        "lmcache_l2_eviction_total_bytes_used": None,
-        "lmcache_l2_eviction_total_capacity_bytes": None,
-    }
-    for key in PREFETCH_NUMERIC_METRIC_KEYS:
-        result[f"lmcache_prefetch_{key}"] = None
-    for key in L2_FS_NUMERIC_METRIC_KEYS:
-        result[f"lmcache_l2_fs_{key}"] = None
-    for key in TLRC_NUMERIC_METRIC_KEYS:
-        result[f"lmcache_tlrc_{key}"] = None
-    for key in TLRC_TEXT_METRIC_KEYS:
-        result[f"lmcache_tlrc_{key}"] = ""
+    result = {name: None for name in LMCACHE_STATUS_FIELDS}
+    result.update({f"lmcache_tlrc_{name}": None for name in TLRC_METRIC_KEYS})
     if not isinstance(status, dict):
         return result
-    sm = status.get("storage_manager") if "storage_manager" in status else status
+    sm = status.get("storage_manager", status)
     if not isinstance(sm, dict):
         return result
-
-    l1 = sm.get("l1_manager")
-    if isinstance(l1, dict):
-        result.update(
-            {
-                "lmcache_l1_used_bytes": _int_or_none(l1.get("memory_used_bytes")),
-                "lmcache_l1_total_bytes": _int_or_none(l1.get("memory_total_bytes")),
-                "lmcache_l1_object_count": _int_or_none(l1.get("total_object_count")),
-                "lmcache_l1_write_locked_count": _int_or_none(
-                    l1.get("write_locked_count")
-                ),
-                "lmcache_l1_read_locked_count": _int_or_none(
-                    l1.get("read_locked_count")
-                ),
-                "lmcache_l1_temporary_count": _int_or_none(l1.get("temporary_count")),
-                "lmcache_pending_compressed_writes": _int_or_none(
-                    l1.get("pending_unpublished_write_count")
-                ),
-            }
-        )
-
-    store = sm.get("store_controller")
-    if isinstance(store, dict):
-        result["lmcache_store_pending_keys"] = _int_or_none(
-            store.get("pending_keys_count")
-        )
-        result["lmcache_store_inflight_tasks"] = _int_or_none(
-            store.get("in_flight_task_count")
-        )
-        result["lmcache_store_pending_keys_high_watermark"] = _int_or_none(
-            store.get("pending_keys_high_watermark")
-        )
-        result["lmcache_store_inflight_tasks_high_watermark"] = _int_or_none(
-            store.get("in_flight_task_high_watermark")
-        )
-
-    prefetch = sm.get("prefetch_controller")
-    if isinstance(prefetch, dict):
-        result["lmcache_prefetch_pending_queue"] = _int_or_none(
-            prefetch.get("pending_queue_size")
-        )
-        result["lmcache_prefetch_inflight_requests"] = _int_or_none(
-            prefetch.get("in_flight_request_count")
-        )
-        result["lmcache_prefetch_pending_queue_high_watermark"] = _int_or_none(
-            prefetch.get("pending_queue_high_watermark")
-        )
-        result["lmcache_prefetch_inflight_requests_high_watermark"] = _int_or_none(
-            prefetch.get("in_flight_request_high_watermark")
-        )
-        result["lmcache_prefetch_lookup_phase"] = _int_or_none(
-            prefetch.get("lookup_phase_count")
-        )
-        result["lmcache_prefetch_load_phase"] = _int_or_none(
-            prefetch.get("load_phase_count")
-        )
-        result["lmcache_prefetch_completed_results"] = _int_or_none(
-            prefetch.get("completed_results_count")
-        )
-
-    prefetch_metrics = sm.get("prefetch_metrics")
-    if isinstance(prefetch_metrics, dict):
-        for key in PREFETCH_NUMERIC_METRIC_KEYS:
-            result[f"lmcache_prefetch_{key}"] = _number_or_none(
-                prefetch_metrics.get(key)
-            )
-
-    l1_eviction = sm.get("l1_eviction_controller")
-    if isinstance(l1_eviction, dict):
-        result["lmcache_l1_eviction_policy"] = str(
-            l1_eviction.get("eviction_policy") or ""
-        )
-        result["lmcache_l1_eviction_trigger_watermark"] = _float_or_none(
-            l1_eviction.get("trigger_watermark")
-        )
-        result["lmcache_l1_eviction_ratio"] = _float_or_none(
-            l1_eviction.get("eviction_ratio")
-        )
-        result["lmcache_l1_eviction_trigger_count"] = _number_or_none(
-            l1_eviction.get("trigger_count")
-        )
-        result["lmcache_l1_eviction_evicted_keys_total"] = _number_or_none(
-            l1_eviction.get("evicted_keys_total")
-        )
-        result["lmcache_l1_eviction_failed_keys_total"] = _number_or_none(
-            l1_eviction.get("failed_keys_total")
-        )
-
-    l1_admission = sm.get("l1_admission_metrics")
-    if isinstance(l1_admission, dict):
-        result["lmcache_l1_store_oom_rejection_event_count"] = _number_or_none(
-            l1_admission.get("store_oom_rejection_event_count")
-        )
-        result["lmcache_l1_store_oom_rejected_keys_total"] = _number_or_none(
-            l1_admission.get("store_oom_rejected_keys_total")
-        )
-
-    l2_eviction = sm.get("l2_eviction_controller")
-    if isinstance(l2_eviction, dict):
-        adapters = l2_eviction.get("adapters")
-        if isinstance(adapters, list) and adapters:
-            policies: list[str] = []
-            usages: list[float] = []
-            total_used = 0
-            total_capacity = 0
-            saw_used = False
-            saw_capacity = False
-            for item in adapters:
-                if not isinstance(item, dict):
-                    continue
-                policy = item.get("eviction_policy")
-                if policy is not None and str(policy) not in policies:
-                    policies.append(str(policy))
-                usage = _float_or_none(item.get("current_usage"))
-                if usage is not None:
-                    usages.append(usage)
-                used = _int_or_none(item.get("total_bytes_used"))
-                if used is not None:
-                    total_used += used
-                    saw_used = True
-                capacity = _int_or_none(item.get("total_capacity_bytes"))
-                if capacity is not None:
-                    total_capacity += capacity
-                    saw_capacity = True
-            result["lmcache_l2_eviction_policy"] = ",".join(policies)
-            result["lmcache_l2_eviction_current_usage"] = (
-                max(usages) if usages else None
-            )
-            result["lmcache_l2_eviction_total_bytes_used"] = (
-                total_used if saw_used else None
-            )
-            result["lmcache_l2_eviction_total_capacity_bytes"] = (
-                total_capacity if saw_capacity else None
-            )
-
-    l2_adapters = sm.get("l2_adapters")
-    if isinstance(l2_adapters, list):
-        sums: dict[str, int | float] = {
-            key: 0 for key in L2_FS_NUMERIC_METRIC_KEYS
-        }
-        saw: dict[str, bool] = {key: False for key in L2_FS_NUMERIC_METRIC_KEYS}
-        for adapter in l2_adapters:
-            if not isinstance(adapter, dict):
-                continue
-            if adapter.get("type") != "FSL2Adapter":
-                continue
-            for key in L2_FS_NUMERIC_METRIC_KEYS:
-                value = _number_or_none(adapter.get(key))
-                if value is None:
-                    continue
-                if key.endswith("_max_elapsed_ms"):
-                    sums[key] = max(float(sums[key]), float(value))
-                else:
-                    sums[key] += value
-                saw[key] = True
-        for key in L2_FS_NUMERIC_METRIC_KEYS:
-            if saw[key]:
-                result[f"lmcache_l2_fs_{key}"] = sums[key]
-
-    tlrc = sm.get("tlrc_controller")
-    if isinstance(tlrc, dict):
-        metrics = tlrc.get("metrics")
-        if isinstance(metrics, dict):
-            for key in TLRC_NUMERIC_METRIC_KEYS:
-                value = metrics.get(key)
-                result[f"lmcache_tlrc_{key}"] = _number_or_none(value)
-            for key in TLRC_TEXT_METRIC_KEYS:
-                value = metrics.get(key)
-                result[f"lmcache_tlrc_{key}"] = (
-                    "" if value is None else str(value)
-                )
+    for name, (section, field) in LMCACHE_STATUS_FIELDS.items():
+        part = sm.get(section)
+        if isinstance(part, dict):
+            result[name] = _number_or_none(part.get(field))
+    codec = sm.get("tlrc")
+    if isinstance(codec, dict):
+        for name in TLRC_METRIC_KEYS:
+            result[f"lmcache_tlrc_{name}"] = _number_or_none(codec.get(name))
     return result
 
 
@@ -2967,76 +2305,12 @@ def _safe_throughput_gbs(
     return float(byte_count) / float(elapsed_ms) / 1e6
 
 
-def make_prefetch_delta_metrics(
-    lmcache: dict[str, Any],
-    previous_lmcache: dict[str, Any] | None,
-) -> dict[str, int | float | None]:
-    delta: dict[str, int | float | None] = {}
-    for key in PREFETCH_COUNTER_DELTA_KEYS:
-        delta[key] = _metric_delta(
-            lmcache,
-            previous_lmcache,
-            f"lmcache_prefetch_{key}",
-        )
-    delta["l1_hit_rate"] = _safe_rate(
-        delta["l1_hit_keys_total"],
-        delta["requested_keys_total"],
-    )
-    delta["overall_hit_rate"] = _safe_rate(
-        delta["hit_keys_total"],
-        delta["completed_requested_keys_total"],
-    )
-    return delta
 
 
-def make_l2_fs_delta_metrics(
-    lmcache: dict[str, Any],
-    previous_lmcache: dict[str, Any] | None,
-) -> dict[str, int | float | None]:
-    delta: dict[str, int | float | None] = {}
-    for key in L2_FS_COUNTER_DELTA_KEYS:
-        delta[key] = _metric_delta(
-            lmcache,
-            previous_lmcache,
-            f"lmcache_l2_fs_{key}",
-        )
-    delta["store_throughput_gbs"] = _safe_throughput_gbs(
-        delta["store_written_bytes_total"],
-        delta["store_elapsed_ms_total"],
-    )
-    delta["load_throughput_gbs"] = _safe_throughput_gbs(
-        delta["load_read_bytes_total"],
-        delta["load_elapsed_ms_total"],
-    )
-    return delta
 
 
-def make_l1_control_delta_metrics(
-    lmcache: dict[str, Any],
-    previous_lmcache: dict[str, Any] | None,
-) -> dict[str, int | float | None]:
-    return {
-        key: _metric_delta(
-            lmcache,
-            previous_lmcache,
-            f"lmcache_l1_{key}",
-        )
-        for key in L1_CONTROL_COUNTER_DELTA_KEYS
-    }
 
 
-def make_tlrc_delta_metrics(
-    lmcache: dict[str, Any],
-    previous_lmcache: dict[str, Any] | None,
-) -> dict[str, int | float | None]:
-    delta: dict[str, int | float | None] = {}
-    for key in TLRC_COUNTER_DELTA_KEYS:
-        delta[key] = _metric_delta(
-            lmcache,
-            previous_lmcache,
-            f"lmcache_tlrc_{key}",
-        )
-    return delta
 
 
 
@@ -3379,12 +2653,6 @@ def aggregate_iteration(
         if previous_lmcache_status is None
         else extract_lmcache_status(previous_lmcache_status)
     )
-    prefetch_delta = make_prefetch_delta_metrics(lmcache, previous_lmcache)
-    l1_control_delta = make_l1_control_delta_metrics(lmcache, previous_lmcache)
-    l2_fs_delta = make_l2_fs_delta_metrics(lmcache, previous_lmcache)
-    tlrc_delta = make_tlrc_delta_metrics(
-        lmcache, previous_lmcache
-    )
     elapsed_s = wall_ms / 1000.0 if wall_ms > 0 else 0.0
     committed_elapsed_s = (
         committed_wall_ms / 1000.0
@@ -3441,547 +2709,50 @@ def aggregate_iteration(
         output_throughput_tokens_s=(
             None if elapsed_s <= 0 or total_output is None else total_output / elapsed_s
         ),
-        lmcache_l1_used_bytes=lmcache["lmcache_l1_used_bytes"],
-        lmcache_l1_total_bytes=lmcache["lmcache_l1_total_bytes"],
-        lmcache_l1_object_count=lmcache["lmcache_l1_object_count"],
-        lmcache_l1_write_locked_count=lmcache["lmcache_l1_write_locked_count"],
-        lmcache_l1_read_locked_count=lmcache["lmcache_l1_read_locked_count"],
-        lmcache_l1_temporary_count=lmcache["lmcache_l1_temporary_count"],
-        lmcache_pending_compressed_writes=lmcache[
-            "lmcache_pending_compressed_writes"
-        ],
-        lmcache_store_pending_keys=lmcache["lmcache_store_pending_keys"],
-        lmcache_store_inflight_tasks=lmcache["lmcache_store_inflight_tasks"],
-        lmcache_store_pending_keys_high_watermark=lmcache[
-            "lmcache_store_pending_keys_high_watermark"
-        ],
-        lmcache_store_inflight_tasks_high_watermark=lmcache[
-            "lmcache_store_inflight_tasks_high_watermark"
-        ],
-        lmcache_prefetch_pending_queue=lmcache["lmcache_prefetch_pending_queue"],
-        lmcache_prefetch_inflight_requests=lmcache[
-            "lmcache_prefetch_inflight_requests"
-        ],
-        lmcache_prefetch_pending_queue_high_watermark=lmcache[
-            "lmcache_prefetch_pending_queue_high_watermark"
-        ],
-        lmcache_prefetch_inflight_requests_high_watermark=lmcache[
-            "lmcache_prefetch_inflight_requests_high_watermark"
-        ],
-        lmcache_prefetch_lookup_phase=lmcache["lmcache_prefetch_lookup_phase"],
-        lmcache_prefetch_load_phase=lmcache["lmcache_prefetch_load_phase"],
-        lmcache_prefetch_completed_results=lmcache[
-            "lmcache_prefetch_completed_results"
-        ],
-        lmcache_prefetch_submitted_count=lmcache[
-            "lmcache_prefetch_submitted_count"
-        ],
-        lmcache_prefetch_completed_count=lmcache[
-            "lmcache_prefetch_completed_count"
-        ],
-        lmcache_prefetch_requested_keys_total=lmcache[
-            "lmcache_prefetch_requested_keys_total"
-        ],
-        lmcache_prefetch_completed_requested_keys_total=lmcache[
-            "lmcache_prefetch_completed_requested_keys_total"
-        ],
-        lmcache_prefetch_l1_hit_keys_total=lmcache[
-            "lmcache_prefetch_l1_hit_keys_total"
-        ],
-        lmcache_prefetch_l1_miss_keys_total=lmcache[
-            "lmcache_prefetch_l1_miss_keys_total"
-        ],
-        lmcache_prefetch_l2_hit_keys_total=lmcache[
-            "lmcache_prefetch_l2_hit_keys_total"
-        ],
-        lmcache_prefetch_hit_keys_total=lmcache[
-            "lmcache_prefetch_hit_keys_total"
-        ],
-        lmcache_prefetch_miss_keys_total=lmcache[
-            "lmcache_prefetch_miss_keys_total"
-        ],
-        lmcache_prefetch_l1_hit_rate=lmcache["lmcache_prefetch_l1_hit_rate"],
-        lmcache_prefetch_overall_hit_rate=lmcache[
-            "lmcache_prefetch_overall_hit_rate"
-        ],
-        lmcache_prefetch_completion_elapsed_ms_total=lmcache[
-            "lmcache_prefetch_completion_elapsed_ms_total"
-        ],
-        lmcache_prefetch_completion_max_elapsed_ms=lmcache[
-            "lmcache_prefetch_completion_max_elapsed_ms"
-        ],
-        lmcache_prefetch_submitted_count_delta=prefetch_delta["submitted_count"],
-        lmcache_prefetch_completed_count_delta=prefetch_delta["completed_count"],
-        lmcache_prefetch_requested_keys_delta=prefetch_delta[
-            "requested_keys_total"
-        ],
-        lmcache_prefetch_completed_requested_keys_delta=prefetch_delta[
-            "completed_requested_keys_total"
-        ],
-        lmcache_prefetch_l1_hit_keys_delta=prefetch_delta[
-            "l1_hit_keys_total"
-        ],
-        lmcache_prefetch_l1_miss_keys_delta=prefetch_delta[
-            "l1_miss_keys_total"
-        ],
-        lmcache_prefetch_l2_hit_keys_delta=prefetch_delta[
-            "l2_hit_keys_total"
-        ],
-        lmcache_prefetch_hit_keys_delta=prefetch_delta["hit_keys_total"],
-        lmcache_prefetch_miss_keys_delta=prefetch_delta["miss_keys_total"],
-        lmcache_prefetch_l1_hit_rate_delta=prefetch_delta["l1_hit_rate"],
-        lmcache_prefetch_overall_hit_rate_delta=prefetch_delta["overall_hit_rate"],
-        lmcache_prefetch_completion_elapsed_ms_delta=prefetch_delta[
-            "completion_elapsed_ms_total"
-        ],
-        lmcache_l1_eviction_policy=lmcache["lmcache_l1_eviction_policy"],
-        lmcache_l1_eviction_trigger_watermark=lmcache[
-            "lmcache_l1_eviction_trigger_watermark"
-        ],
-        lmcache_l1_eviction_ratio=lmcache["lmcache_l1_eviction_ratio"],
-        lmcache_l1_eviction_trigger_count=lmcache[
-            "lmcache_l1_eviction_trigger_count"
-        ],
-        lmcache_l1_eviction_evicted_keys_total=lmcache[
-            "lmcache_l1_eviction_evicted_keys_total"
-        ],
-        lmcache_l1_eviction_failed_keys_total=lmcache[
-            "lmcache_l1_eviction_failed_keys_total"
-        ],
-        lmcache_l1_store_oom_rejection_event_count=lmcache[
-            "lmcache_l1_store_oom_rejection_event_count"
-        ],
-        lmcache_l1_store_oom_rejected_keys_total=lmcache[
-            "lmcache_l1_store_oom_rejected_keys_total"
-        ],
-        lmcache_l1_eviction_trigger_count_delta=l1_control_delta[
-            "eviction_trigger_count"
-        ],
-        lmcache_l1_eviction_evicted_keys_delta=l1_control_delta[
-            "eviction_evicted_keys_total"
-        ],
-        lmcache_l1_eviction_failed_keys_delta=l1_control_delta[
-            "eviction_failed_keys_total"
-        ],
-        lmcache_l1_store_oom_rejection_event_count_delta=l1_control_delta[
-            "store_oom_rejection_event_count"
-        ],
-        lmcache_l1_store_oom_rejected_keys_delta=l1_control_delta[
-            "store_oom_rejected_keys_total"
-        ],
-        lmcache_l2_eviction_policy=lmcache["lmcache_l2_eviction_policy"],
-        lmcache_l2_eviction_current_usage=lmcache[
-            "lmcache_l2_eviction_current_usage"
-        ],
-        lmcache_l2_eviction_total_bytes_used=lmcache[
-            "lmcache_l2_eviction_total_bytes_used"
-        ],
-        lmcache_l2_eviction_total_capacity_bytes=lmcache[
-            "lmcache_l2_eviction_total_capacity_bytes"
-        ],
-        lmcache_l2_fs_store_task_count=lmcache[
-            "lmcache_l2_fs_store_task_count"
-        ],
-        lmcache_l2_fs_store_success_task_count=lmcache[
-            "lmcache_l2_fs_store_success_task_count"
-        ],
-        lmcache_l2_fs_store_failure_task_count=lmcache[
-            "lmcache_l2_fs_store_failure_task_count"
-        ],
-        lmcache_l2_fs_store_requested_keys_total=lmcache[
-            "lmcache_l2_fs_store_requested_keys_total"
-        ],
-        lmcache_l2_fs_store_written_bytes_total=lmcache[
-            "lmcache_l2_fs_store_written_bytes_total"
-        ],
-        lmcache_l2_fs_store_elapsed_ms_total=lmcache[
-            "lmcache_l2_fs_store_elapsed_ms_total"
-        ],
-        lmcache_l2_fs_store_max_elapsed_ms=lmcache[
-            "lmcache_l2_fs_store_max_elapsed_ms"
-        ],
-        lmcache_l2_fs_load_task_count=lmcache[
-            "lmcache_l2_fs_load_task_count"
-        ],
-        lmcache_l2_fs_load_requested_keys_total=lmcache[
-            "lmcache_l2_fs_load_requested_keys_total"
-        ],
-        lmcache_l2_fs_load_hit_keys_total=lmcache[
-            "lmcache_l2_fs_load_hit_keys_total"
-        ],
-        lmcache_l2_fs_load_miss_keys_total=lmcache[
-            "lmcache_l2_fs_load_miss_keys_total"
-        ],
-        lmcache_l2_fs_load_read_bytes_total=lmcache[
-            "lmcache_l2_fs_load_read_bytes_total"
-        ],
-        lmcache_l2_fs_load_elapsed_ms_total=lmcache[
-            "lmcache_l2_fs_load_elapsed_ms_total"
-        ],
-        lmcache_l2_fs_load_max_elapsed_ms=lmcache[
-            "lmcache_l2_fs_load_max_elapsed_ms"
-        ],
-        lmcache_l2_fs_store_task_count_delta=l2_fs_delta["store_task_count"],
-        lmcache_l2_fs_store_success_task_count_delta=l2_fs_delta[
-            "store_success_task_count"
-        ],
-        lmcache_l2_fs_store_failure_task_count_delta=l2_fs_delta[
-            "store_failure_task_count"
-        ],
-        lmcache_l2_fs_store_requested_keys_delta=l2_fs_delta[
-            "store_requested_keys_total"
-        ],
-        lmcache_l2_fs_store_written_bytes_delta=l2_fs_delta[
-            "store_written_bytes_total"
-        ],
-        lmcache_l2_fs_store_elapsed_ms_delta=l2_fs_delta[
-            "store_elapsed_ms_total"
-        ],
-        lmcache_l2_fs_store_throughput_gbs_delta=l2_fs_delta[
-            "store_throughput_gbs"
-        ],
-        lmcache_l2_fs_load_task_count_delta=l2_fs_delta["load_task_count"],
-        lmcache_l2_fs_load_requested_keys_delta=l2_fs_delta[
-            "load_requested_keys_total"
-        ],
-        lmcache_l2_fs_load_hit_keys_delta=l2_fs_delta["load_hit_keys_total"],
-        lmcache_l2_fs_load_miss_keys_delta=l2_fs_delta["load_miss_keys_total"],
-        lmcache_l2_fs_load_read_bytes_delta=l2_fs_delta[
-            "load_read_bytes_total"
-        ],
-        lmcache_l2_fs_load_elapsed_ms_delta=l2_fs_delta[
-            "load_elapsed_ms_total"
-        ],
-        lmcache_l2_fs_load_throughput_gbs_delta=l2_fs_delta[
-            "load_throughput_gbs"
-        ],
-        lmcache_tlrc_store_attempt_count=lmcache[
-            "lmcache_tlrc_store_attempt_count"
-        ],
-        lmcache_tlrc_store_success_count=lmcache[
-            "lmcache_tlrc_store_success_count"
-        ],
-        lmcache_tlrc_store_existing_key_count=lmcache[
-            "lmcache_tlrc_store_existing_key_count"
-        ],
-        lmcache_tlrc_store_failure_count=lmcache[
-            "lmcache_tlrc_store_failure_count"
-        ],
-        lmcache_tlrc_store_raw_bytes_total=lmcache[
-            "lmcache_tlrc_store_raw_bytes_total"
-        ],
-        lmcache_tlrc_store_blob_bytes_total=lmcache[
-            "lmcache_tlrc_store_blob_bytes_total"
-        ],
-        lmcache_tlrc_store_compression_ratio=lmcache[
-            "lmcache_tlrc_store_compression_ratio"
-        ],
-        lmcache_tlrc_store_total_ms_sum=lmcache[
-            "lmcache_tlrc_store_total_ms_sum"
-        ],
-        lmcache_tlrc_store_split_compress_api_ms_sum=lmcache[
-            "lmcache_tlrc_store_split_compress_api_ms_sum"
-        ],
-        lmcache_tlrc_store_compact_blob_allocate_ms_sum=lmcache[
-            "lmcache_tlrc_store_compact_blob_allocate_ms_sum"
-        ],
-        lmcache_tlrc_store_compact_blob_write_ms_sum=lmcache[
-            "lmcache_tlrc_store_compact_blob_write_ms_sum"
-        ],
-        lmcache_tlrc_store_max_total_ms=lmcache[
-            "lmcache_tlrc_store_max_total_ms"
-        ],
-        lmcache_tlrc_store_gather_batch_count=lmcache[
-            "lmcache_tlrc_store_gather_batch_count"
-        ],
-        lmcache_tlrc_store_gather_chunk_count=lmcache[
-            "lmcache_tlrc_store_gather_chunk_count"
-        ],
-        lmcache_tlrc_store_gather_ms_sum=lmcache[
-            "lmcache_tlrc_store_gather_ms_sum"
-        ],
-        lmcache_tlrc_store_gather_enqueue_ms_sum=lmcache[
-            "lmcache_tlrc_store_gather_enqueue_ms_sum"
-        ],
-        lmcache_tlrc_store_report_count=lmcache[
-            "lmcache_tlrc_store_report_count"
-        ],
-        lmcache_tlrc_store_report_split_ms_sum=lmcache[
-            "lmcache_tlrc_store_report_split_ms_sum"
-        ],
-        lmcache_tlrc_store_report_codec_compress_ms_sum=lmcache[
-            "lmcache_tlrc_store_report_codec_compress_ms_sum"
-        ],
-        lmcache_tlrc_store_report_plan_ms_sum=lmcache[
-            "lmcache_tlrc_store_report_plan_ms_sum"
-        ],
-        lmcache_tlrc_store_report_package_assembly_ms_sum=lmcache[
-            "lmcache_tlrc_store_report_package_assembly_ms_sum"
-        ],
-        lmcache_tlrc_store_report_codec_finalize_sync_ms_sum=lmcache[
-            "lmcache_tlrc_store_report_codec_finalize_sync_ms_sum"
-        ],
-        lmcache_tlrc_store_report_total_ms_sum=lmcache[
-            "lmcache_tlrc_store_report_total_ms_sum"
-        ],
-        lmcache_tlrc_store_report_planned_batch_count_total=lmcache[
-            "lmcache_tlrc_store_report_planned_batch_count_total"
-        ],
-        lmcache_tlrc_store_report_executed_batch_count_total=lmcache[
-            "lmcache_tlrc_store_report_executed_batch_count_total"
-        ],
-        lmcache_tlrc_store_report_max_estimated_batch_bytes=lmcache[
-            "lmcache_tlrc_store_report_max_estimated_batch_bytes"
-        ],
-        lmcache_tlrc_store_report_max_actual_scratch_peak_bytes=lmcache[
-            "lmcache_tlrc_store_report_max_actual_scratch_peak_bytes"
-        ],
-        lmcache_tlrc_store_report_total_actual_scratch_allocated_bytes=lmcache[
-            "lmcache_tlrc_store_report_total_actual_scratch_allocated_bytes"
-        ],
-        lmcache_tlrc_store_report_total_actual_scratch_allocation_count=lmcache[
-            "lmcache_tlrc_store_report_total_actual_scratch_allocation_count"
-        ],
-        lmcache_tlrc_retrieve_compressed_attempt_count=lmcache[
-            "lmcache_tlrc_retrieve_compressed_attempt_count"
-        ],
-        lmcache_tlrc_retrieve_compressed_success_count=lmcache[
-            "lmcache_tlrc_retrieve_compressed_success_count"
-        ],
-        lmcache_tlrc_retrieve_compressed_error_count=lmcache[
-            "lmcache_tlrc_retrieve_compressed_error_count"
-        ],
-        lmcache_tlrc_retrieve_raw_fallback_count=lmcache[
-            "lmcache_tlrc_retrieve_raw_fallback_count"
-        ],
-        lmcache_tlrc_retrieve_raw_fallback_bytes_total=lmcache[
-            "lmcache_tlrc_retrieve_raw_fallback_bytes_total"
-        ],
-        lmcache_tlrc_retrieve_compressed_raw_bytes_total=lmcache[
-            "lmcache_tlrc_retrieve_compressed_raw_bytes_total"
-        ],
-        lmcache_tlrc_retrieve_compressed_blob_bytes_total=lmcache[
-            "lmcache_tlrc_retrieve_compressed_blob_bytes_total"
-        ],
-        lmcache_tlrc_retrieve_compressed_compression_ratio=lmcache[
-            "lmcache_tlrc_retrieve_compressed_compression_ratio"
-        ],
-        lmcache_tlrc_retrieve_compressed_total_ms_sum=lmcache[
-            "lmcache_tlrc_retrieve_compressed_total_ms_sum"
-        ],
-        lmcache_tlrc_retrieve_decompress_merge_api_ms_sum=lmcache[
-            "lmcache_tlrc_retrieve_decompress_merge_api_ms_sum"
-        ],
-        lmcache_tlrc_retrieve_report_count=lmcache[
-            "lmcache_tlrc_retrieve_report_count"
-        ],
-        lmcache_tlrc_retrieve_report_codec_decompress_ms_sum=lmcache[
-            "lmcache_tlrc_retrieve_report_codec_decompress_ms_sum"
-        ],
-        lmcache_tlrc_retrieve_report_merge_ms_sum=lmcache[
-            "lmcache_tlrc_retrieve_report_merge_ms_sum"
-        ],
-        lmcache_tlrc_retrieve_report_plan_ms_sum=lmcache[
-            "lmcache_tlrc_retrieve_report_plan_ms_sum"
-        ],
-        lmcache_tlrc_retrieve_report_total_ms_sum=lmcache[
-            "lmcache_tlrc_retrieve_report_total_ms_sum"
-        ],
-        lmcache_tlrc_retrieve_report_planned_batch_count_total=lmcache[
-            "lmcache_tlrc_retrieve_report_planned_batch_count_total"
-        ],
-        lmcache_tlrc_retrieve_report_executed_batch_count_total=lmcache[
-            "lmcache_tlrc_retrieve_report_executed_batch_count_total"
-        ],
-        lmcache_tlrc_retrieve_report_max_estimated_batch_bytes=lmcache[
-            "lmcache_tlrc_retrieve_report_max_estimated_batch_bytes"
-        ],
-        lmcache_tlrc_retrieve_report_max_actual_scratch_peak_bytes=lmcache[
-            "lmcache_tlrc_retrieve_report_max_actual_scratch_peak_bytes"
-        ],
-        lmcache_tlrc_retrieve_report_total_actual_scratch_allocated_bytes=lmcache[
-            "lmcache_tlrc_retrieve_report_total_actual_scratch_allocated_bytes"
-        ],
-        lmcache_tlrc_retrieve_report_total_actual_scratch_allocation_count=lmcache[
-            "lmcache_tlrc_retrieve_report_total_actual_scratch_allocation_count"
-        ],
-        lmcache_tlrc_retrieve_compressed_max_total_ms=lmcache[
-            "lmcache_tlrc_retrieve_compressed_max_total_ms"
-        ],
-        lmcache_tlrc_retrieve_error_tensor_count_mismatch_count=lmcache[
-            "lmcache_tlrc_retrieve_error_tensor_count_mismatch_count"
-        ],
-        lmcache_tlrc_retrieve_error_shape_mismatch_count=lmcache[
-            "lmcache_tlrc_retrieve_error_shape_mismatch_count"
-        ],
-        lmcache_tlrc_retrieve_error_dtype_mismatch_count=lmcache[
-            "lmcache_tlrc_retrieve_error_dtype_mismatch_count"
-        ],
-        lmcache_tlrc_retrieve_error_cuda_count=lmcache[
-            "lmcache_tlrc_retrieve_error_cuda_count"
-        ],
-        lmcache_tlrc_retrieve_error_nvcomp_count=lmcache[
-            "lmcache_tlrc_retrieve_error_nvcomp_count"
-        ],
-        lmcache_tlrc_retrieve_error_other_count=lmcache[
-            "lmcache_tlrc_retrieve_error_other_count"
-        ],
-        lmcache_tlrc_retrieve_last_error_type=lmcache[
-            "lmcache_tlrc_retrieve_last_error_type"
-        ],
-        lmcache_tlrc_retrieve_last_error_message=lmcache[
-            "lmcache_tlrc_retrieve_last_error_message"
-        ],
-        lmcache_tlrc_store_attempt_count_delta=tlrc_delta[
-            "store_attempt_count"
-        ],
-        lmcache_tlrc_store_success_count_delta=tlrc_delta[
-            "store_success_count"
-        ],
-        lmcache_tlrc_store_existing_key_count_delta=tlrc_delta[
-            "store_existing_key_count"
-        ],
-        lmcache_tlrc_store_failure_count_delta=tlrc_delta[
-            "store_failure_count"
-        ],
-        lmcache_tlrc_store_raw_bytes_total_delta=tlrc_delta[
-            "store_raw_bytes_total"
-        ],
-        lmcache_tlrc_store_blob_bytes_total_delta=tlrc_delta[
-            "store_blob_bytes_total"
-        ],
-        lmcache_tlrc_store_total_ms_sum_delta=tlrc_delta[
-            "store_total_ms_sum"
-        ],
-        lmcache_tlrc_store_split_compress_api_ms_sum_delta=tlrc_delta[
-            "store_split_compress_api_ms_sum"
-        ],
-        lmcache_tlrc_store_compact_blob_allocate_ms_sum_delta=tlrc_delta[
-            "store_compact_blob_allocate_ms_sum"
-        ],
-        lmcache_tlrc_store_compact_blob_write_ms_sum_delta=tlrc_delta[
-            "store_compact_blob_write_ms_sum"
-        ],
-        lmcache_tlrc_store_gather_batch_count_delta=tlrc_delta[
-            "store_gather_batch_count"
-        ],
-        lmcache_tlrc_store_gather_chunk_count_delta=tlrc_delta[
-            "store_gather_chunk_count"
-        ],
-        lmcache_tlrc_store_gather_ms_sum_delta=tlrc_delta[
-            "store_gather_ms_sum"
-        ],
-        lmcache_tlrc_store_gather_enqueue_ms_sum_delta=tlrc_delta[
-            "store_gather_enqueue_ms_sum"
-        ],
-        lmcache_tlrc_store_report_count_delta=tlrc_delta[
-            "store_report_count"
-        ],
-        lmcache_tlrc_store_report_split_ms_sum_delta=tlrc_delta[
-            "store_report_split_ms_sum"
-        ],
-        lmcache_tlrc_store_report_codec_compress_ms_sum_delta=tlrc_delta[
-            "store_report_codec_compress_ms_sum"
-        ],
-        lmcache_tlrc_store_report_plan_ms_sum_delta=tlrc_delta[
-            "store_report_plan_ms_sum"
-        ],
-        lmcache_tlrc_store_report_package_assembly_ms_sum_delta=tlrc_delta[
-            "store_report_package_assembly_ms_sum"
-        ],
-        lmcache_tlrc_store_report_codec_finalize_sync_ms_sum_delta=tlrc_delta[
-            "store_report_codec_finalize_sync_ms_sum"
-        ],
-        lmcache_tlrc_store_report_total_ms_sum_delta=tlrc_delta[
-            "store_report_total_ms_sum"
-        ],
-        lmcache_tlrc_store_report_planned_batch_count_total_delta=tlrc_delta[
-            "store_report_planned_batch_count_total"
-        ],
-        lmcache_tlrc_store_report_executed_batch_count_total_delta=tlrc_delta[
-            "store_report_executed_batch_count_total"
-        ],
-        lmcache_tlrc_store_report_total_actual_scratch_allocated_bytes_delta=tlrc_delta[
-            "store_report_total_actual_scratch_allocated_bytes"
-        ],
-        lmcache_tlrc_store_report_total_actual_scratch_allocation_count_delta=tlrc_delta[
-            "store_report_total_actual_scratch_allocation_count"
-        ],
-        lmcache_tlrc_retrieve_compressed_attempt_count_delta=(
-            tlrc_delta["retrieve_compressed_attempt_count"]
-        ),
-        lmcache_tlrc_retrieve_compressed_success_count_delta=(
-            tlrc_delta["retrieve_compressed_success_count"]
-        ),
-        lmcache_tlrc_retrieve_compressed_error_count_delta=(
-            tlrc_delta["retrieve_compressed_error_count"]
-        ),
-        lmcache_tlrc_retrieve_raw_fallback_count_delta=(
-            tlrc_delta["retrieve_raw_fallback_count"]
-        ),
-        lmcache_tlrc_retrieve_raw_fallback_bytes_total_delta=(
-            tlrc_delta["retrieve_raw_fallback_bytes_total"]
-        ),
-        lmcache_tlrc_retrieve_compressed_raw_bytes_total_delta=(
-            tlrc_delta["retrieve_compressed_raw_bytes_total"]
-        ),
-        lmcache_tlrc_retrieve_compressed_blob_bytes_total_delta=(
-            tlrc_delta["retrieve_compressed_blob_bytes_total"]
-        ),
-        lmcache_tlrc_retrieve_compressed_total_ms_sum_delta=(
-            tlrc_delta["retrieve_compressed_total_ms_sum"]
-        ),
-        lmcache_tlrc_retrieve_decompress_merge_api_ms_sum_delta=(
-            tlrc_delta["retrieve_decompress_merge_api_ms_sum"]
-        ),
-        lmcache_tlrc_retrieve_report_count_delta=(
-            tlrc_delta["retrieve_report_count"]
-        ),
-        lmcache_tlrc_retrieve_report_codec_decompress_ms_sum_delta=(
-            tlrc_delta["retrieve_report_codec_decompress_ms_sum"]
-        ),
-        lmcache_tlrc_retrieve_report_merge_ms_sum_delta=(
-            tlrc_delta["retrieve_report_merge_ms_sum"]
-        ),
-        lmcache_tlrc_retrieve_report_plan_ms_sum_delta=(
-            tlrc_delta["retrieve_report_plan_ms_sum"]
-        ),
-        lmcache_tlrc_retrieve_report_total_ms_sum_delta=(
-            tlrc_delta["retrieve_report_total_ms_sum"]
-        ),
-        lmcache_tlrc_retrieve_report_planned_batch_count_total_delta=(
-            tlrc_delta["retrieve_report_planned_batch_count_total"]
-        ),
-        lmcache_tlrc_retrieve_report_executed_batch_count_total_delta=(
-            tlrc_delta["retrieve_report_executed_batch_count_total"]
-        ),
-        lmcache_tlrc_retrieve_report_total_actual_scratch_allocated_bytes_delta=(
-            tlrc_delta["retrieve_report_total_actual_scratch_allocated_bytes"]
-        ),
-        lmcache_tlrc_retrieve_report_total_actual_scratch_allocation_count_delta=(
-            tlrc_delta["retrieve_report_total_actual_scratch_allocation_count"]
-        ),
-        lmcache_tlrc_retrieve_error_tensor_count_mismatch_count_delta=(
-            tlrc_delta["retrieve_error_tensor_count_mismatch_count"]
-        ),
-        lmcache_tlrc_retrieve_error_shape_mismatch_count_delta=(
-            tlrc_delta["retrieve_error_shape_mismatch_count"]
-        ),
-        lmcache_tlrc_retrieve_error_dtype_mismatch_count_delta=(
-            tlrc_delta["retrieve_error_dtype_mismatch_count"]
-        ),
-        lmcache_tlrc_retrieve_error_cuda_count_delta=(
-            tlrc_delta["retrieve_error_cuda_count"]
-        ),
-        lmcache_tlrc_retrieve_error_nvcomp_count_delta=(
-            tlrc_delta["retrieve_error_nvcomp_count"]
-        ),
-        lmcache_tlrc_retrieve_error_other_count_delta=(
-            tlrc_delta["retrieve_error_other_count"]
-        ),
+        lmcache_l1_used_bytes=lmcache['lmcache_l1_used_bytes'],
+        lmcache_l1_total_bytes=lmcache['lmcache_l1_total_bytes'],
+        lmcache_l1_object_count=lmcache['lmcache_l1_object_count'],
+        lmcache_l1_write_locked_count=lmcache['lmcache_l1_write_locked_count'],
+        lmcache_l1_read_locked_count=lmcache['lmcache_l1_read_locked_count'],
+        lmcache_l1_temporary_count=lmcache['lmcache_l1_temporary_count'],
+        lmcache_store_pending_keys_count=lmcache['lmcache_store_pending_keys_count'],
+        lmcache_store_inflight_tasks=lmcache['lmcache_store_inflight_tasks'],
+        lmcache_prefetch_submission_queue_size=lmcache['lmcache_prefetch_submission_queue_size'],
+        lmcache_prefetch_pending_queue_size=lmcache['lmcache_prefetch_pending_queue_size'],
+        lmcache_prefetch_inflight_requests=lmcache['lmcache_prefetch_inflight_requests'],
+        lmcache_tlrc_encode_attempts=lmcache['lmcache_tlrc_encode_attempts'],
+        lmcache_tlrc_encode_successes=lmcache['lmcache_tlrc_encode_successes'],
+        lmcache_tlrc_encode_errors=lmcache['lmcache_tlrc_encode_errors'],
+        lmcache_tlrc_store_submitted_objects=lmcache['lmcache_tlrc_store_submitted_objects'],
+        lmcache_tlrc_store_rejected_objects=lmcache['lmcache_tlrc_store_rejected_objects'],
+        lmcache_tlrc_store_copy_errors=lmcache['lmcache_tlrc_store_copy_errors'],
+        lmcache_tlrc_store_raw_bytes=lmcache['lmcache_tlrc_store_raw_bytes'],
+        lmcache_tlrc_store_blob_bytes=lmcache['lmcache_tlrc_store_blob_bytes'],
+        lmcache_tlrc_encode_ms=lmcache['lmcache_tlrc_encode_ms'],
+        lmcache_tlrc_decode_attempts=lmcache['lmcache_tlrc_decode_attempts'],
+        lmcache_tlrc_decode_successes=lmcache['lmcache_tlrc_decode_successes'],
+        lmcache_tlrc_decode_errors=lmcache['lmcache_tlrc_decode_errors'],
+        lmcache_tlrc_decode_raw_bytes=lmcache['lmcache_tlrc_decode_raw_bytes'],
+        lmcache_tlrc_decode_blob_bytes=lmcache['lmcache_tlrc_decode_blob_bytes'],
+        lmcache_tlrc_restore_ms=lmcache['lmcache_tlrc_restore_ms'],
+        lmcache_tlrc_compression_ratio=lmcache['lmcache_tlrc_compression_ratio'],
+        lmcache_tlrc_encode_attempts_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_encode_attempts'),
+        lmcache_tlrc_encode_successes_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_encode_successes'),
+        lmcache_tlrc_encode_errors_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_encode_errors'),
+        lmcache_tlrc_store_submitted_objects_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_store_submitted_objects'),
+        lmcache_tlrc_store_rejected_objects_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_store_rejected_objects'),
+        lmcache_tlrc_store_copy_errors_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_store_copy_errors'),
+        lmcache_tlrc_store_raw_bytes_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_store_raw_bytes'),
+        lmcache_tlrc_store_blob_bytes_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_store_blob_bytes'),
+        lmcache_tlrc_encode_ms_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_encode_ms'),
+        lmcache_tlrc_decode_attempts_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_decode_attempts'),
+        lmcache_tlrc_decode_successes_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_decode_successes'),
+        lmcache_tlrc_decode_errors_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_decode_errors'),
+        lmcache_tlrc_decode_raw_bytes_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_decode_raw_bytes'),
+        lmcache_tlrc_decode_blob_bytes_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_decode_blob_bytes'),
+        lmcache_tlrc_restore_ms_delta= _metric_delta(lmcache, previous_lmcache, 'lmcache_tlrc_restore_ms'),
         l2_disk_bytes=bytes_in_dir(l2_path),
         engine_rss_bytes=process_rss_bytes(engine_pid),
-        lmcache_rss_bytes=process_rss_bytes(lmcache_pid),
         notes=notes,
         lmcache_chunk_tokens=args.lmcache_chunk_size,
         gpu_prefix_queried_tokens_delta=None if engine_delta is None else engine_delta["gpu_queried_tokens"],
@@ -4061,18 +2832,7 @@ def make_lmcache_env(args: argparse.Namespace, tmp_dir: Path) -> dict[str, str]:
 
 
 def tlrc_mode_json(args: argparse.Namespace) -> str:
-    payload: dict[str, Any] = {
-        "type": "tlrc",
-        "algorithm": args.algorithm,
-        "execution_mode": args.execution_mode,
-        "batched_codec_backend": args.batched_codec_backend,
-        "workspace_reuse": args.workspace_reuse,
-        "generate_report": bool(args.tlrc_generate_report),
-        "store_batch_chunks": args.tlrc_store_batch_chunks,
-        "retain_prefetched": args.prefetch_policy == "retain",
-    }
-    if args.batch_memory_fraction is not None:
-        payload["batch_memory_fraction"] = args.batch_memory_fraction
+    payload: dict[str, Any] = {"algorithm": args.algorithm}
     if args.codec_chunk_size is not None:
         payload["codec_chunk_size"] = args.codec_chunk_size
     return json.dumps(payload, separators=(",", ":"))
@@ -4110,6 +2870,10 @@ def build_lmcache_mp_command(
         format_gb_arg(args.lmcache_l1_size_gb),
         "--l1-init-size-gb",
         format_gb_arg(args.lmcache_l1_size_gb),
+        "--l1-read-ttl-seconds",
+        str(args.lmcache_l1_read_ttl_seconds),
+        "--l1-write-ttl-seconds",
+        str(args.lmcache_l1_write_ttl_seconds),
         "--eviction-policy",
         args.lmcache_eviction_policy,
         "--eviction-trigger-watermark",
@@ -4438,7 +3202,14 @@ def run_engine_scenario(
         validate_cold_storage_baseline(warmup_cleanup.status)
         previous_lmcache_status = warmup_cleanup.status
         previous_lmcache_status["benchmark_lookup_counters"] = read_lookup_counters(args, fresh_server=True)
-        previous_engine_cache = read_cache_counters(args, engine, len(engine_warmup_prompts))
+        engine_metrics_path = scenario_dir / "engine_metrics.jsonl"
+        previous_engine_cache = read_cache_counters(
+            args, engine, len(engine_warmup_prompts), process=engine_proc,
+            diagnostics_path=engine_metrics_path,
+            context={"scenario": scenario, "phase": "warmup", "iteration": 0})
+        expected_engine_requests = (
+            len(engine_warmup_prompts) if previous_engine_cache is None
+            else previous_engine_cache["completed_requests"])
         continuous_started_at: float | None = None
         continuous_ok_request_count = 0
         mrc_batches = prepared_mrc_batches
@@ -4455,6 +3226,7 @@ def run_engine_scenario(
             notes: str,
         ) -> None:
             nonlocal previous_lmcache_status, previous_engine_cache, continuous_ok_request_count
+            nonlocal expected_engine_requests
             progress.update(stage="requests", phase=phase, iteration=iteration,
                             pass_requests_persisted=False, pass_request_count=None,
                             foreground_wall_ms=None)
@@ -4483,6 +3255,7 @@ def run_engine_scenario(
                             persisted_request_count=len(all_req),
                             pass_request_count=len(req_metrics), foreground_wall_ms=wall_ms)
             ok_request_count = sum(item.ok for item in req_metrics)
+            expected_engine_requests += ok_request_count
             progress["stage"] = "storage_settle"
             settle_result = settle_lmcache_storage(args, **settle_options) if settle_after else None
             status = (
@@ -4525,10 +3298,13 @@ def run_engine_scenario(
             # Continuous chat must not gain a metrics-polling barrier between
             # passes. Its final counter delta spans the complete window, just
             # like the LMCache storage counters.
-            window_requests = continuous_ok_request_count if storage_mode == "continuous" else ok_request_count
-            expected_requests = (None if previous_engine_cache is None else
-                                 previous_engine_cache["completed_requests"] + window_requests)
-            engine_cache = read_cache_counters(args, engine, expected_requests) if status is not None else None
+            engine_cache = read_cache_counters(
+                args, engine, expected_engine_requests, process=engine_proc,
+                diagnostics_path=engine_metrics_path,
+                context={"scenario": scenario, "phase": phase, "iteration": iteration,
+                         "scope": storage_metric_scope},
+                minimum_counters=previous_engine_cache,
+            ) if status is not None else None
             progress["stage"] = "record_iteration"
             all_iter.append(
                 aggregate_iteration(
@@ -4567,6 +3343,7 @@ def run_engine_scenario(
             with (output_dir / "engine_cache_counters.jsonl").open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps({"scenario": scenario, "phase": phase, "iteration": iteration,
                                          "scope": storage_metric_scope,
+                                         "expected_completed_requests": expected_engine_requests,
                                          "current": engine_cache, "previous": previous_engine_cache}) + "\n")
             if status is not None:
                 previous_engine_cache = engine_cache
@@ -4683,7 +3460,13 @@ def run_engine_scenario(
                 print(f"Warning: failed to clean LMCache L2 FS at {l2_path}: {exc}", file=sys.stderr)
 
 
-def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+def add_common_args(
+    parser: argparse.ArgumentParser, *, engine: Engine = "vllm",
+) -> argparse.ArgumentParser:
+    parser.allow_abbrev = False
+    parser.set_defaults(engine=engine)
+    context_flag = "--max-model-len" if engine == "vllm" else "--context-length"
+    tp_flag = "--tensor-parallel-size" if engine == "vllm" else "--tp-size"
     hidden = {"help": argparse.SUPPRESS}
     parser.add_argument("--model-name", type=str, default=DEFAULT_MODEL_NAME)
     parser.add_argument("--model-dir", type=str, default="model", **hidden)
@@ -4696,7 +3479,7 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--dataset-split", type=str, default=DEFAULT_DATASET_SPLIT, **hidden)
     parser.add_argument(
         "--workload",
-        choices=["long-doc-qa", "multi-round-chat"],
+        choices=list(DEFAULT_REQUEST_CONCURRENCY),
         default="long-doc-qa",
         help=(
             "Request structure. long-doc-qa asks multiple questions over each "
@@ -4744,8 +3527,9 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "fixed, unmeasured, and cleared before pass 1."
         ),
     )
-    parser.add_argument("--request-concurrency", type=positive_int, default=1)
-    parser.add_argument("--prefetch-policy", choices=("default", "retain"), default="default",
+    parser.add_argument("--request-concurrency", type=positive_int, default=None,
+                        help="Request limit; defaults to 1 for long-doc-qa and 4 for multi-round-chat")
+    parser.add_argument("--l2-prefetch-policy", dest="prefetch_policy", choices=("default", "retain"), default="default",
                         help="Native LMCache L2 policy, identical for raw and TLRC scenarios")
     parser.add_argument("--request-timeout-s", type=positive_float, default=900.0, **hidden)
     parser.add_argument("--no-stream", dest="stream", action="store_false", default=True, **hidden)
@@ -4756,7 +3540,7 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8000, **hidden)
     parser.add_argument("--served-model-name", type=str, default=None, **hidden)
     parser.add_argument("--cuda-visible-devices", type=str, default=None, **hidden)
-    parser.add_argument("--max-model-len", type=positive_int, default=None)
+    parser.add_argument(context_flag, dest="max_model_len", metavar="TOKENS", type=positive_int, default=None)
     parser.add_argument("--context-window-limit", type=positive_int, default=131072,
                         help="Maximum total prompt+output window; actual server window is sized from prepared inputs")
     parser.add_argument("--longbench-target-tokens", type=positive_int, default=102400,
@@ -4767,11 +3551,17 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         default=DEFAULT_CHAT_TEMPLATE_MARGIN_TOKENS,
         **hidden,
     )
-    parser.add_argument("--tensor-parallel-size", type=positive_int, default=None)
-    parser.add_argument("--gpu-memory-utilization", type=float, default=None)
-    parser.add_argument("--kv-cache-memory-bytes", type=positive_int, default=None,
-                        help="Explicit vLLM GPU KV budget in bytes; default uses native automatic sizing")
-    parser.add_argument("--mem-fraction-static", type=float, default=None)
+    parser.add_argument(tp_flag, dest="tensor_parallel_size", metavar="SIZE", type=positive_int, default=None)
+    parser.set_defaults(gpu_memory_utilization=None, kv_cache_memory_bytes=None,
+                        mem_fraction_static=None, sglang_page_size=32, enforce_eager=False)
+    if engine == "vllm":
+        parser.add_argument("--gpu-memory-utilization", type=float, default=None)
+        parser.add_argument("--kv-cache-memory-bytes", type=positive_int, default=None,
+                            help="Explicit vLLM GPU KV budget in bytes; default uses native automatic sizing")
+        parser.add_argument("--enforce-eager", action="store_true", **hidden)
+    else:
+        parser.add_argument("--mem-fraction-static", type=float, default=None)
+        parser.add_argument("--page-size", dest="sglang_page_size", metavar="SIZE", type=positive_int, default=32)
     parser.add_argument("--engine-startup-timeout-s", type=positive_float, default=900.0, **hidden)
     parser.add_argument("--server-extra-args", nargs=argparse.REMAINDER, default=[], **hidden)
 
@@ -4839,27 +3629,32 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--mrc-user-input-length", type=positive_int, default=50)
     parser.add_argument("--sharegpt-min-turns", type=nonnegative_int, default=2, **hidden)
 
-    parser.add_argument("--lmcache-host", type=str, default="127.0.0.1", **hidden)
+    parser.add_argument("--lmcache-endpoint-args", type=lmcache_endpoint_arguments,
+                        default={"host": "127.0.0.1", "port": 6555},
+                        help='JSON argv for LMCache RPC --host/--port; engine endpoints use top-level --host/--port')
     parser.add_argument("--lmcache-connect-host", type=str, default="127.0.0.1", **hidden)
-    parser.add_argument("--lmcache-mp-port", type=int, default=6555, **hidden)
-    parser.add_argument("--lmcache-http-host", type=str, default="127.0.0.1", **hidden)
-    parser.add_argument("--lmcache-http-port", type=int, default=8080, **hidden)
+    parser.add_argument("--http-host", dest="lmcache_http_host", type=str, default="127.0.0.1", **hidden)
+    parser.add_argument("--http-port", dest="lmcache_http_port", type=int, default=8080, **hidden)
     parser.add_argument("--lmcache-startup-timeout-s", type=positive_float, default=180.0, **hidden)
-    parser.add_argument("--lmcache-l1-size-gb", type=positive_float, default=20.0)
-    parser.add_argument("--lmcache-chunk-size", type=chunk_size_argument, default="auto",
+    parser.add_argument("--l1-size-gb", dest="lmcache_l1_size_gb", metavar="GIB", type=positive_float, default=20.0)
+    parser.add_argument("--l1-read-ttl-seconds", dest="lmcache_l1_read_ttl_seconds", metavar="SECONDS", type=positive_int,
+                        default=DEFAULT_LMCACHE_LOCK_TTL_SECONDS)
+    parser.add_argument("--l1-write-ttl-seconds", dest="lmcache_l1_write_ttl_seconds", metavar="SECONDS", type=positive_int,
+                        default=DEFAULT_LMCACHE_LOCK_TTL_SECONDS)
+    parser.add_argument("--chunk-size", dest="lmcache_chunk_size", metavar="TOKENS_OR_AUTO", type=chunk_size_argument, default="auto",
                         help="Token chunk size, or auto: start at 256 and accept an engine-reported alignment with one pre-measurement restart")
-    parser.add_argument("--lmcache-eviction-policy", choices=["LRU", "IsolatedLRU", "noop"], default="LRU", **hidden)
-    parser.add_argument("--lmcache-eviction-trigger-watermark", type=float, default=0.8, **hidden)
-    parser.add_argument("--lmcache-eviction-ratio", type=float, default=0.2, **hidden)
-    parser.add_argument("--lmcache-max-workers", type=positive_int, default=1, **hidden)
-    parser.add_argument("--lmcache-max-gpu-workers", type=positive_int, default=1, **hidden)
-    parser.add_argument("--lmcache-max-cpu-workers", type=positive_int, default=1, **hidden)
+    parser.add_argument("--eviction-policy", dest="lmcache_eviction_policy", choices=["LRU", "IsolatedLRU", "noop"], default="LRU", **hidden)
+    parser.add_argument("--eviction-trigger-watermark", dest="lmcache_eviction_trigger_watermark", type=float, default=0.8, **hidden)
+    parser.add_argument("--eviction-ratio", dest="lmcache_eviction_ratio", type=float, default=0.2, **hidden)
+    parser.add_argument("--max-workers", dest="lmcache_max_workers", type=positive_int, default=1, **hidden)
+    parser.add_argument("--max-gpu-workers", dest="lmcache_max_gpu_workers", type=positive_int, default=1, **hidden)
+    parser.add_argument("--max-cpu-workers", dest="lmcache_max_cpu_workers", type=positive_int, default=1, **hidden)
     parser.add_argument("--lmcache-mq-timeout-s", type=positive_float, default=300.0, **hidden)
     parser.add_argument("--lmcache-log-level", type=str, default="INFO", **hidden)
     parser.add_argument(
-        "--disable-lmcache-prometheus-observability",
+        "--disable-observability",
         dest="disable_lmcache_prometheus_observability",
-        action=argparse.BooleanOptionalAction,
+        action="store_true",
         default=False,
         **hidden,
     )
@@ -4867,46 +3662,15 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
     parser.add_argument("--algorithm", choices=["ans", "bitcomp", "zstd"], default="ans")
     parser.add_argument("--codec-chunk-size", type=positive_int, default=None)
-    parser.add_argument("--execution-mode", choices=["sequential", "multi_stream"], default="multi_stream")
-    parser.add_argument(
-        "--batched-codec-backend",
-        choices=["low_level"],
-        default="low_level",
-        help=(
-            "TLRC batched codec backend for tlrc mode. "
-            "low_level "
-            "uses nvCOMP low-level batched APIs with tensor-internal subchunks."
-        ),
-    )
-    parser.add_argument("--workspace-reuse", type=int, choices=[0, 1], default=1, **hidden)
-    parser.add_argument("--batch-memory-fraction", type=float, default=None, **hidden)
-    parser.add_argument(
-        "--tlrc-store-batch-chunks",
-        type=positive_int,
-        default=16,
-        help=(
-            "How many chunks the MP store path gathers before one batched "
-            "tlrc compression call. GPU staging cost is "
-            "store_batch_chunks * one_raw_chunk_bytes."
-        ),
-    )
-    parser.add_argument(
-        "--tlrc-generate-report",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help=(
-            "Enable TLRC report collection inside LMCache "
-            "tlrc mode. Diagnostic only; it adds synchronization "
-            "overhead and should not be used for final latency numbers."
-        ),
-    )
 
-    parser.add_argument("--sglang-page-size", type=positive_int, default=32, **hidden)
-    parser.add_argument("--enforce-eager", action="store_true", **hidden)
     return parser
 
 
 def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
+    if args.request_concurrency is None:
+        args.request_concurrency = workload_request_concurrency(args.workload)
+    args.lmcache_host = args.lmcache_endpoint_args["host"]
+    args.lmcache_mp_port = args.lmcache_endpoint_args["port"]
     args.requested_lmcache_chunk_size = args.lmcache_chunk_size
     args.lmcache_chunk_size = 256 if args.lmcache_chunk_size == "auto" else args.lmcache_chunk_size
     if not float(args.lmcache_l1_size_gb).is_integer():

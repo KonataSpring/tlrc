@@ -8,8 +8,6 @@ import time
 
 # Third Party
 import pytest
-
-pytestmark = pytest.mark.cuda
 import torch
 
 # First Party
@@ -34,7 +32,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
-from .utils import should_use_lazy_alloc
+from tests.v1.distributed.utils import should_use_lazy_alloc
 
 if not torch_dev.is_available():
     pytest.skip(

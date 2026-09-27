@@ -67,7 +67,7 @@ wheelhouse/
 *.log
 debuglog*.txt
 core
-core.*
+core.[0-9]*
 *.dmp
 *.stackdump
 *.swp

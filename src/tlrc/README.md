@@ -780,8 +780,9 @@ still benefit from the async transfer path naturally.
 `pinned_host_outputs` is independent of `workspace_reuse`: it selects the memory
 type of final library-owned HOST payloads, not temporary input staging or caching.
 For segmented output through `destination_allocator`, the caller's allocator
-determines whether the supplied memory is pinned. LMCache owns that allocation;
-this option does not register or replace its blob storage.
+determines whether the supplied memory is pinned. This option does not register
+or replace caller-owned storage. The LMCache codec uses DEVICE output; its host
+performs cache payload D2H/H2D using LMCache transfer helpers.
 
 ## Requirements
 

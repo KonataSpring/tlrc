@@ -15,7 +15,6 @@ import threading
 
 # Third Party
 import pytest
-from lmcache.v1.multiprocess import client_lifecycle
 import torch
 
 # First Party
@@ -263,8 +262,8 @@ def test_mp_connector_registration_marks_kv_list_layout(monkeypatch) -> None:
         "RequestClientFactory",
         request_client_factory,
     )
-    monkeypatch.setattr(client_lifecycle, "get_lmcache_chunk_size", lambda _client: 4)
-    monkeypatch.setattr(client_lifecycle, "HeartbeatThread", FakeHeartbeatThread)
+    monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda _client: 4)
+    monkeypatch.setattr(adapter_mod, "HeartbeatThread", FakeHeartbeatThread)
     monkeypatch.setattr(
         adapter_mod,
         "get_device_spec",

@@ -426,7 +426,6 @@ def init_observability(
             LookupMetricsSubscriber,
             MPTransferCountersSubscriber,
             SMLifecycleSubscriber,
-            TlrcMetricsSubscriber,
             TimeoutMetricsSubscriber,
             TransferPhaseMetricsSubscriber,
         )
@@ -446,7 +445,6 @@ def init_observability(
         bus.register_subscriber(SMLifecycleSubscriber(sample_rate=sample_rate))
         bus.register_subscriber(BlendMetricsSubscriber())
         bus.register_subscriber(EngineMetricsSubscriber())
-        bus.register_subscriber(TlrcMetricsSubscriber())
         bus.register_subscriber(EventBusSelfMetricsSubscriber(bus))
         bus.register_subscriber(TimeoutMetricsSubscriber())
         bus.register_subscriber(TransferPhaseMetricsSubscriber())

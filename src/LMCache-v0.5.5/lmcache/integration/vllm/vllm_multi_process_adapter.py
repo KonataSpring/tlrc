@@ -3,7 +3,7 @@
 # Standard
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NoReturn, Protocol
+from typing import TYPE_CHECKING, Any, Callable, NoReturn, Protocol
 import enum
 import math
 import os
@@ -38,7 +38,7 @@ from lmcache.v1.multiprocess.transfer_context import (
 )
 from lmcache.v1.multiprocess.transport.base import RequestClient
 from lmcache.v1.multiprocess.transport.factory import RequestClientFactory
-from lmcache.v1.multiprocess import client_lifecycle as _client_lifecycle
+from lmcache.v1.periodic_thread import PeriodicThread, ThreadLevel, ThreadRunSummary
 from lmcache.v1.platform.cuda.vmm_ipc import set_use_vmm_api
 from lmcache.v1.platform.isolated_ipc import set_isolated_ipc
 
@@ -72,10 +72,10 @@ class ExtraConfigDefault(enum.Enum):
     # Timeout (seconds) for blocking MQ requests: initial
     # chunk-size query, KV cache registration/unregistration,
     # and other synchronous operations.
-    mq_timeout = _client_lifecycle.DEFAULT_MQ_TIMEOUT
+    mq_timeout = 300.0
     # Interval (seconds) between periodic heartbeat pings
     # to the server.
-    heartbeat_interval = _client_lifecycle.DEFAULT_HEARTBEAT_INTERVAL
+    heartbeat_interval = 10.0
     # Poll status replies without blocking the scheduler by default.
     nonblocking_lookup_status = True
     # Routing mode for ``create_transfer_context``: ``auto`` keeps the
@@ -97,6 +97,11 @@ class ExtraConfigDefault(enum.Enum):
     # lmcache/v1/platform/cuda/vmm_ipc.py.
     use_vmm_api = False
 
+
+# Backward-compatible aliases for the legacy `lmcache_mp_connector_0180`
+# entry point, which still passes these as positional/keyword args.
+DEFAULT_MQ_TIMEOUT: float = ExtraConfigDefault.mq_timeout.default
+DEFAULT_HEARTBEAT_INTERVAL: float = ExtraConfigDefault.heartbeat_interval.default
 
 _EXTRA_CONFIG_KEY_PREFIX = "lmcache.mp."
 
@@ -200,9 +205,28 @@ class _LookupAck:
     """``time.monotonic()`` timestamp taken when the LOOKUPs were sent."""
 
 
+def get_lmcache_chunk_size(
+    req_client: RequestClient,
+    timeout: float = DEFAULT_MQ_TIMEOUT,
+) -> int:
+    """
+    Helper function to get the LMCache chunk size from the server
+
+    Args:
+        req_client: The LMCache multiprocess request client.
+        timeout: Timeout in seconds for the blocking request.
+
+    Returns:
+        An integer representing the LMCache chunk size
+    """
+    future = req_client.get_chunk_size()
+    lmcache_tokens_per_chunk = future.result(timeout=timeout)
+    return lmcache_tokens_per_chunk
+
+
 def get_experimental(
     req_client: RequestClient,
-    timeout: float = _client_lifecycle.DEFAULT_MQ_TIMEOUT,
+    timeout: float = DEFAULT_MQ_TIMEOUT,
 ) -> set[str]:
     """Query the experimental capabilities a server advertises.
 
@@ -253,6 +277,32 @@ def _raise_server_unreachable(server_url: str, timeout: float) -> NoReturn:
     )
     logger.warning(hint)
     raise ConnectionError(hint) from None
+
+
+def send_ping(
+    req_client: RequestClient,
+    timeout: float,
+    instance_id: int | None = None,
+) -> bool:
+    """Send a PING request and return the result.
+
+    Args:
+        req_client: The request client.
+        timeout: Seconds to wait for the server's response.
+        instance_id: The worker's instance ID so the server can refresh its
+            liveness, or None for an untracked prober (scheduler adapter).
+
+    Returns:
+        True if server is healthy, False on timeout or error.
+    """
+    try:
+        future = req_client.ping(instance_id)
+        return future.result(timeout=timeout)
+    except TimeoutError:
+        return False
+    except Exception:
+        logger.debug("Ping failed with exception", exc_info=True)
+        return False
 
 
 @dataclass
@@ -391,6 +441,119 @@ def _normalize_adapter_init_args(
     return int(legacy_block_size), strategy, mq_timeout
 
 
+class HeartbeatThread(PeriodicThread):
+    """Periodically checks server health via PING.
+
+    Manages a threading.Event that adapters use to gate operations.
+    When unhealthy, the adapter enters degraded mode; if the server
+    recovers, the adapter automatically resumes normal operation.
+    """
+
+    def __init__(
+        self,
+        req_client: RequestClient,
+        health_event: threading.Event,
+        interval: float = DEFAULT_HEARTBEAT_INTERVAL,
+        instance_id: int | None = None,
+    ):
+        """
+        Args:
+            req_client: The request client used to send PING requests.
+            health_event: A threading.Event shared with the adapter.
+                Set when the server is healthy, cleared when unhealthy.
+                Adapters check this event to decide whether to proceed
+                with operations or enter degraded mode.
+            interval: Seconds between heartbeat pings and ping timeout.
+            instance_id: The worker's instance ID sent with each PING so the
+                server can refresh its liveness, or None for an untracked
+                prober (the scheduler adapter).
+        """
+        super().__init__(
+            name="lmcache-heartbeat",
+            interval=interval,
+            level=ThreadLevel.CRITICAL,
+        )
+        self._req_client = req_client
+        self._health_event = health_event
+        self._interval = interval
+        self._instance_id = instance_id
+
+        # Optional callback invoked on the unhealthy->healthy edge,
+        # before the health event is set. See register_recover_callback.
+        def noop() -> bool:
+            return True
+
+        self._recover_callback: Callable[[], bool] = noop
+
+    def register_recover_callback(self, callback: Callable[[], bool]) -> None:
+        """Register a callback fired on the unhealthy->healthy transition.
+
+        The callback runs **before** the health event is set. It must
+        return ``True`` on success (event will be set) or ``False`` on
+        failure (event will stay cleared, and the next heartbeat will
+        invoke the callback again on the next successful PING).
+
+        The callback function should NEVER raise exceptions.
+
+        Intended for setup work that must complete before downstream
+        callers observe the recovery — for example, re-registering KV
+        caches with a server that just restarted.
+
+        Should be called before :meth:`start`. Only one callback is
+        supported; a second call replaces the first.
+
+        Args:
+            callback: Zero-arg callable returning a success bool.
+        """
+        self._recover_callback = callback
+
+    def _execute(self) -> ThreadRunSummary:
+        """Run one heartbeat cycle: ping, recover callback, event update.
+
+        A cycle that observes a stop request returns without firing the
+        callback or touching the event — a straggler success after
+        UNREGISTER must not re-register a ghost context.
+        """
+        was_healthy = self._health_event.is_set()
+        healthy = send_ping(
+            self._req_client, timeout=self._interval, instance_id=self._instance_id
+        )
+
+        if self.stop_requested:
+            return ThreadRunSummary(
+                success=True,
+                message="stop requested; skipping health update",
+            )
+
+        need_trigger_recover = (
+            healthy and not was_healthy and self._recover_callback is not None
+        )
+
+        # Try to call recover callback
+        if need_trigger_recover:
+            logger.warning(
+                "LMCache server is healthy again, triggering recovery callback"
+            )
+            # If the callback fails, it should not become healthy
+            healthy = self._recover_callback()
+
+        if healthy:
+            self._health_event.set()
+            if not was_healthy:
+                logger.warning(
+                    "LMCache server is healthy again — resuming normal operation"
+                )
+        else:
+            self._health_event.clear()
+            if was_healthy:
+                logger.warning("LMCache server is unhealthy — entering degraded mode")
+
+        return ThreadRunSummary(
+            success=True,
+            message="healthy" if healthy else "unhealthy",
+        )
+
+
 @dataclass
 class LoadStoreOp:
     token_ids: list[int]
@@ -449,8 +612,8 @@ class LMCacheMPSchedulerAdapter:
         parallel_strategy: ParallelStrategy | int,
         legacy_block_size: int | None = None,
         *,
-        mq_timeout: float = _client_lifecycle.DEFAULT_MQ_TIMEOUT,
-        heartbeat_interval: float = _client_lifecycle.DEFAULT_HEARTBEAT_INTERVAL,
+        mq_timeout: float = DEFAULT_MQ_TIMEOUT,
+        heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
         extra_config: dict[str, Any] | None = None,
     ):
         """
@@ -526,7 +689,7 @@ class LMCacheMPSchedulerAdapter:
         chunk_sizes: dict[str, int] = {}
         for url, client in self.req_clients.items():
             try:
-                chunk_sizes[url] = _client_lifecycle.get_lmcache_chunk_size(
+                chunk_sizes[url] = get_lmcache_chunk_size(
                     client, timeout=self._mq_timeout
                 )
             except TimeoutError:
@@ -565,7 +728,7 @@ class LMCacheMPSchedulerAdapter:
         # It will be lazily started on the first lookup
         # request, by which time vLLM is fully ready.
         self._heartbeat_interval = heartbeat_interval
-        self._heartbeats: dict[str, _client_lifecycle.HeartbeatThread] = {}
+        self._heartbeats: dict[str, HeartbeatThread] = {}
         self._heartbeat_lock = threading.Lock()
 
         # For TP/PP: track partial store completions across steps.
@@ -596,7 +759,7 @@ class LMCacheMPSchedulerAdapter:
             if self._heartbeats is not None:
                 return
             for url, client in self.req_clients.items():
-                hb = _client_lifecycle.HeartbeatThread(
+                hb = HeartbeatThread(
                     req_client=client,
                     health_event=self._health_events[url],
                     interval=self._heartbeat_interval,
@@ -1040,8 +1203,8 @@ class LMCacheMPWorkerAdapter:
         parallel_strategy: ParallelStrategy | int,
         legacy_block_size: int | None = None,
         *,
-        mq_timeout: float = _client_lifecycle.DEFAULT_MQ_TIMEOUT,
-        heartbeat_interval: float = _client_lifecycle.DEFAULT_HEARTBEAT_INTERVAL,
+        mq_timeout: float = DEFAULT_MQ_TIMEOUT,
+        heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
         extra_config: dict[str, Any] | None = None,
     ):
         """Initialize the worker adapter for current or legacy vLLM callers.
@@ -1144,7 +1307,7 @@ class LMCacheMPWorkerAdapter:
 
         # Read chunk size from lmcache
         try:
-            lmcache_tokens_per_chunk = _client_lifecycle.get_lmcache_chunk_size(
+            lmcache_tokens_per_chunk = get_lmcache_chunk_size(
                 self.req_client, timeout=self._mq_timeout
             )
         except TimeoutError:
@@ -1175,7 +1338,7 @@ class LMCacheMPWorkerAdapter:
         # request, by which time vLLM is fully ready (model loaded,
         # KV caches allocated, warmup & CUDA graph capture done).
         self._heartbeat_interval = heartbeat_interval
-        self._heartbeat: _client_lifecycle.HeartbeatThread | None = None
+        self._heartbeat: HeartbeatThread | None = None
         self._heartbeat_lock = threading.Lock()
         if 3 * heartbeat_interval > _SERVER_REAP_TIMEOUT_FLOOR_SECONDS:
             logger.warning(
@@ -1341,7 +1504,7 @@ class LMCacheMPWorkerAdapter:
         with self._heartbeat_lock:
             if self._heartbeat is not None:
                 return
-            heartbeat = _client_lifecycle.HeartbeatThread(
+            heartbeat = HeartbeatThread(
                 req_client=self.req_client,
                 health_event=self._health_event,
                 interval=self._heartbeat_interval,

@@ -27,8 +27,8 @@
   "e2e": {
     "engine": "vllm",
     "engine_options": {
-      "vllm": {"lmcache_chunk_size": "auto"},
-      "sglang": {"lmcache_chunk_size": 256}
+      "vllm": {"chunk_size": "auto"},
+      "sglang": {"chunk_size": 256}
     },
     "run_repeats": 3,
     "passes": 3,
@@ -50,7 +50,7 @@
     "max_queries_per_document": 4,
     "mrc_rounds": 3,
     "output_tokens": 256,
-    "concurrency": 4,
+    "concurrency": {"long-doc-qa": 1, "multi-round-chat": 4},
     "capacity_gib": [16, 32, 48, 64, 80],
     "schedules": ["round_robin", "session_burst", "zipf"]
   },

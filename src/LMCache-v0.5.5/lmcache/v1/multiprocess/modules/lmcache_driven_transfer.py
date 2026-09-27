@@ -481,10 +481,9 @@ def transfer_kv_per_object_group(
     direction: "lmcache_native.TransferDirection",
     *,
     transfer_key: str,
-    restore_batch_callback: Callable[
-        [Sequence[MemoryObj], Sequence[Sequence[torch.Tensor]]], list[bool]
-    ]
-    | None = None,
+    store_codec: Callable[[int, list[torch.Tensor]], None] | None = None,
+    restore_codec: Callable[[MemoryObj, list[torch.Tensor]], None] | None = None,
+    store_skip: Sequence[bool] | None = None,
 ) -> None:
     """Helper function to transfer memory objects of a single object group
     to/from GPU, with batching support.
@@ -500,7 +499,7 @@ def transfer_kv_per_object_group(
             ignore the None entry and continue copying the rest. For retrieve
             (H2D), it should raise the error and stop copying.
         object_group_id: Index of the object group being copied.
-        batch_size: Staging/codec batch capacity, independent of paged kernel width.
+        batch_size: The number of memory objects to perform batched copy
         skip_first_n_tokens: Number of tokens to skip writing at the start of
             the retrieve range. This avoids overwriting APC-shared GPU blocks that
             may be read concurrently by other requests.
@@ -514,10 +513,8 @@ def transfer_kv_per_object_group(
         This function expects the caller to stage the block ids (list[list[int]])
         into GPU tensors and pass them in as `block_ids_gpu`.
     """
-    if (
-        restore_batch_callback is None
-        and _HAS_NATIVE_OBJECT_GROUP_TRANSFER
-        and not any(isinstance(mo, GDSMemoryObject) for mo in memory_objs)
+    if store_codec is None and restore_codec is None and _HAS_NATIVE_OBJECT_GROUP_TRANSFER and not any(
+        isinstance(mo, GDSMemoryObject) for mo in memory_objs
     ):
         _run_object_group_transfer_plan(
             cache_context,
@@ -537,17 +534,6 @@ def transfer_kv_per_object_group(
     kernel_group_ids = object_group.kernel_group_indices
     is_h2d = direction == lmcache_native.TransferDirection.H2D
 
-    codec_restore = is_h2d and restore_batch_callback is not None
-    if codec_restore:
-        if batch_size > cache_context.tlrc_staging_capacity:
-            raise ValueError("restore batch exceeds configured TLRC staging capacity")
-        kernel_buffer = cache_context.get_tlrc_kernel_group_buffer
-        object_buffer = cache_context.get_tlrc_object_group_buffer
-    else:
-        kernel_buffer = cache_context.get_temp_kernel_group_buffer
-        object_buffer = cache_context.get_temp_object_group_buffer
-    paged_batch_size = cache_context.max_batch_size
-
     attn_desc = kv_groups_manager.get_attn_desc()
     num_objects_to_skip = 0
     if not attn_desc.is_full_attention(object_group_id) and is_h2d:
@@ -560,17 +546,15 @@ def transfer_kv_per_object_group(
             num_objects_to_skip,
         )
 
-    if codec_restore:
-        # Do not decode whole APC-owned keys merely because the codec batch is
-        # larger than the scatter kernel. Partial-key skipping remains below.
-        num_objects_to_skip = max(
-            num_objects_to_skip, skip_first_n_tokens // lmcache_chunk_size
-        )
-
     for start_object_idx, memory_object_batch in batched_iteration_with_skip(
         memory_objs, batch_size, skip_count=num_objects_to_skip
     ):
-        if any(mo is None for mo in memory_object_batch):
+        if store_codec is not None:
+            if batch_size != 1 or is_h2d or store_skip is None:
+                raise ValueError("Encoded store follows the upstream one-object store batch")
+            if store_skip[start_object_idx]:
+                continue
+        elif any(mo is None for mo in memory_object_batch):
             if is_h2d:
                 raise ValueError(
                     "MemoryObj is None for some objects in the batch, cannot "
@@ -590,27 +574,19 @@ def transfer_kv_per_object_group(
 
         skip_tokens_in_chunk = effective_start - batch_start_token
 
-        restored_mask = [False] * batch_len
-        if codec_restore:
-            tensor_groups = [
-                [
-                    kernel_buffer(i, kg)
-                    for kg in kernel_group_ids
-                ]
-                for i in range(batch_len)
-            ]
-            restored_mask = restore_batch_callback(memory_object_batch, tensor_groups)
-            if len(restored_mask) != batch_len:
-                raise ValueError("restore callback must return one flag per object")
-
-        # Compressed objects have already populated the same GPU staging views.
+        # For H2D, copy from CPU to GPU tmp buffers before the kernel launch
         if is_h2d:
             for chunk_idx, memory_obj in enumerate(memory_object_batch):
-                if restored_mask[chunk_idx]:
+                if restore_codec is not None:
+                    restore_codec(memory_obj, [
+                        cache_context.get_temp_kernel_group_buffer(chunk_idx, kg)
+                        for kg in kernel_group_ids])
                     continue
                 lmcache_memcpy_async_h2d(
                     memory_obj,
-                    object_buffer(chunk_idx, object_group_id),
+                    cache_context.get_temp_object_group_buffer(
+                        chunk_idx, object_group_id
+                    ),
                 )
 
         # Do paged KV copy
@@ -626,47 +602,61 @@ def transfer_kv_per_object_group(
                 tokens_per_window, kernel_group_id
             )
 
-            # The codec can fill more than four slots; the existing paged
-            # kernel still receives at most its normal transfer capacity.
-            for first in range(0, batch_len, paged_batch_size):
-                stop = min(first + paged_batch_size, batch_len)
-                local_skip = max(
-                    0, skip_tokens_in_chunk - first * lmcache_chunk_size
-                )
-                if local_skip >= (stop - first) * lmcache_chunk_size:
-                    continue
-                block_start = (start_object_idx + first) * blocks_per_window
-                block_stop = (start_object_idx + stop) * blocks_per_window
-                block_ids_curr_batch = block_ids_gpu[kernel_group_id][
-                    block_start:block_stop
-                ]
-                orig_skip_blocks = cache_context.calculate_num_blocks(
-                    local_skip, kernel_group_id
-                )
-                recalculated_skip_blocks = _recalculate_blocks_to_skip(
-                    blocks_per_chunk, blocks_per_window, orig_skip_blocks
-                )
-                tmp_gpu_buffers_batched = [
-                    kernel_buffer(i, kernel_group_id).data_ptr()
-                    for i in range(first, stop)
-                ]
-                device_ops.multi_layer_block_kv_transfer(
-                    cache_context.get_kernel_group_kv_pointers(kernel_group_id),
-                    tmp_gpu_buffers_batched,
-                    block_ids_curr_batch,
-                    cache_context.device,
-                    direction,
-                    cache_context.get_shape_desc(kernel_group_id),
-                    cache_context.get_slots_per_chunk_in_sw(kernel_group_id),
-                    cache_context.get_engine_kv_format(kernel_group_id),
-                    recalculated_skip_blocks,
-                )
+            # Get the block ids for this chunk
+            start_block_pos = start_object_idx * blocks_per_window
+            end_block_pos = (start_object_idx + batch_len) * blocks_per_window
+
+            block_ids_curr_batch = block_ids_gpu[kernel_group_id][
+                start_block_pos:end_block_pos
+            ]
+
+            # Re-calculate the skip blocks for this kernel group
+            orig_skip_blocks = cache_context.calculate_num_blocks(
+                skip_tokens_in_chunk, kernel_group_id
+            )
+            recalculated_skip_blocks = _recalculate_blocks_to_skip(
+                blocks_per_chunk,
+                blocks_per_window,
+                orig_skip_blocks,
+            )
+
+            # Launch kernel
+            group_kv_pointers = cache_context.get_kernel_group_kv_pointers(
+                kernel_group_id
+            )
+            group_lmcache_chunk_size = cache_context.get_slots_per_chunk_in_sw(
+                kernel_group_id
+            )
+            tmp_gpu_buffers_batched = [
+                cache_context.get_temp_kernel_group_buffer(
+                    i, kernel_group_id
+                ).data_ptr()
+                for i in range(batch_len)
+            ]
+            device_ops.multi_layer_block_kv_transfer(
+                group_kv_pointers,
+                tmp_gpu_buffers_batched,
+                block_ids_curr_batch,
+                cache_context.device,
+                direction,
+                cache_context.get_shape_desc(kernel_group_id),
+                group_lmcache_chunk_size,
+                cache_context.get_engine_kv_format(kernel_group_id),
+                recalculated_skip_blocks,
+            )
 
         # For D2H, copy from GPU tmp buffers to CPU after the kernel launch
         if not is_h2d:
             for chunk_idx, memory_obj in enumerate(memory_object_batch):
+                if store_codec is not None:
+                    store_codec(start_object_idx + chunk_idx, [
+                        cache_context.get_temp_kernel_group_buffer(chunk_idx, kg)
+                        for kg in kernel_group_ids])
+                    continue
                 lmcache_memcpy_async_d2h(
-                    object_buffer(chunk_idx, object_group_id),
+                    cache_context.get_temp_object_group_buffer(
+                        chunk_idx, object_group_id
+                    ),
                     memory_obj,
                 )
 
@@ -1225,88 +1215,78 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
             all_dict: dict[ObjectKey, MemoryObj] = {}
             total_bytes: int = 0
             store_succeeded = False
-            tlrc_enabled = self._ctx.storage_manager.tlrc_mode_enabled
-            direct_successful_keys: list[ObjectKey] = []
-            direct_stored_count = 0
             try:
-                if tlrc_enabled:
-                    direct_stored_count, total_bytes = self._store_tlrc_gpu_staging(
+                for obj_group_id in range(num_object_groups):
+                    obj_keys = obj_keys_per_obj_group[obj_group_id]
+                    skip_mask = skipped_chunks[obj_group_id]
+                    manager = self._ctx.storage_manager
+                    if manager.tlrc is not None:
+                        def store_object(index: int, tensors: list[torch.Tensor]) -> None:
+                            obj = manager.tlrc.store(
+                                tensors, obj_keys[index], manager, cache_context.stream)
+                            if obj is not None:
+                                all_dict[obj_keys[index]] = obj
+                        transfer_kv_per_object_group(
+                            cache_context, block_ids_per_group_gpu,
+                            [None] * len(obj_keys), object_group_id=obj_group_id,
+                            batch_size=1, skip_first_n_tokens=0,
+                            direction=lmcache_native.TransferDirection.D2H,
+                            transfer_key=transfer_key, store_codec=store_object,
+                            store_skip=skip_mask)
+                        continue
+                    keys_to_reserve = [
+                        k for i, k in enumerate(obj_keys) if not skip_mask[i]
+                    ]
+                    layout_desc = get_layout_desc(
+                        cache_context,
+                        self._ctx.chunk_size,
+                        object_group_id=obj_group_id,
+                    )
+                    reserved_dict = self._ctx.storage_manager.reserve_write(
+                        keys_to_reserve, layout_desc, "new"
+                    )
+                    all_dict.update(reserved_dict)
+                    if reserved_dict:
+                        total_bytes += next(
+                            iter(reserved_dict.values())
+                        ).get_size() * len(reserved_dict)
+
+                    # Keys not in reserved_dict (all-null chunks skipped above, or
+                    # skipped by the storage manager) become None entries; the
+                    # helper skips them for D2H.
+                    memory_objs: list[MemoryObj | None] = [
+                        reserved_dict.get(obj_key) for obj_key in obj_keys
+                    ]
+
+                    # NOTE: batch_size must stay 1 for store.
+                    transfer_kv_per_object_group(
                         cache_context,
                         block_ids_per_group_gpu,
-                        obj_keys_per_obj_group,
-                        num_object_groups,
-                        direct_successful_keys,
-                        skipped_chunks,
+                        memory_objs,
+                        object_group_id=obj_group_id,
+                        batch_size=1,
+                        skip_first_n_tokens=0,
+                        direction=lmcache_native.TransferDirection.D2H,
+                        transfer_key=transfer_key,
                     )
-                    published = self._ctx.storage_manager.publish_unpublished_writes(
-                        direct_successful_keys,
-                        include_reserved=True,
-                    )
-                    if len(published) != len(set(direct_successful_keys)):
-                        raise RuntimeError(
-                            "TLRC could not atomically publish the prefix"
-                        )
-                else:
-                    for obj_group_id in range(num_object_groups):
-                        obj_keys = obj_keys_per_obj_group[obj_group_id]
-                        skip_mask = skipped_chunks[obj_group_id]
-                        keys_to_reserve = [
-                            k for i, k in enumerate(obj_keys) if not skip_mask[i]
-                        ]
-                        layout_desc = get_layout_desc(
-                            cache_context,
-                            self._ctx.chunk_size,
-                            object_group_id=obj_group_id,
-                        )
-                        reserved_dict = self._ctx.storage_manager.reserve_write(
-                            keys_to_reserve, layout_desc, "new"
-                        )
-                        all_dict.update(reserved_dict)
-                        if reserved_dict:
-                            total_bytes += next(
-                                iter(reserved_dict.values())
-                            ).get_size() * len(reserved_dict)
 
-                        # Keys not in reserved_dict (all-null chunks skipped above, or
-                        # skipped by the storage manager) become None entries; the
-                        # helper skips them for D2H.
-                        memory_objs: list[MemoryObj | None] = [
-                            reserved_dict.get(obj_key) for obj_key in obj_keys
-                        ]
-
-                        # NOTE: batch_size must stay 1 for store.
-                        transfer_kv_per_object_group(
-                            cache_context,
-                            block_ids_per_group_gpu,
-                            memory_objs,
-                            object_group_id=obj_group_id,
-                            batch_size=1,
-                            skip_first_n_tokens=0,
-                            direction=lmcache_native.TransferDirection.D2H,
-                            transfer_key=transfer_key,
-                        )
-
+                if self._ctx.storage_manager.tlrc is not None:
+                    total_bytes = sum(obj.get_size() for obj in all_dict.values())
                 store_succeeded = True
             except Exception:
-                if tlrc_enabled and direct_successful_keys:
-                    self._ctx.storage_manager.discard_unpublished_writes(
-                        direct_successful_keys
-                    )
                 logger.exception("Cannot store keys due to exception")
             finally:
                 event_backend.record_event(event, cache_context.stream)
-                stored_count = (
-                    (direct_stored_count if tlrc_enabled else len(all_dict))
-                    if store_succeeded
-                    else 0
-                )
-                if all_dict and store_succeeded:
+                # Fail closed: commit the reserved objects only when every chunk
+                # copied successfully; otherwise the whole store is skipped.
+                stored_count = len(all_dict) if store_succeeded else 0
+                if stored_count:
                     submit_callback_to_stream(
                         cache_context.cupy_stream,
                         "finish_write",
                         list(all_dict.keys()),
                     )
-                if not stored_count:
+                else:
                     total_bytes = 0
                 num_tokens = num_chunks * self._ctx.chunk_size if stored_count else 0
                 self._ctx.event_bus.publish_on_stream(
@@ -1337,146 +1317,6 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
             event_backend.export_event(event, cache_context.device),
             store_succeeded,
         )
-
-    def _store_tlrc_gpu_staging(
-        self,
-        cache_context: BaseCacheContext,
-        block_ids_per_group_gpu: list,
-        obj_keys_per_obj_group: list[list[ObjectKey]],
-        num_object_groups: int,
-        direct_successful_keys: list[ObjectKey],
-        skipped_chunks: list[list[bool]],
-    ) -> tuple[int, int]:
-        """Gather GPU chunks and store them as tlrc compressed blobs."""
-        if cache_context.device.type != "cuda":
-            raise RuntimeError("tlrc_mode requires CUDA GPU staging in MP store")
-        if not hasattr(cache_context, "configure_tlrc_staging"):
-            raise RuntimeError(
-                "tlrc_mode requires store-compress GPU staging "
-                "support in the registered cache context"
-            )
-        compress_batch_capacity = cache_context.configure_tlrc_staging(
-            self._ctx.storage_manager.store_compress_batch_chunks,
-            self._ctx.storage_manager.tlrc_batch_bytes,
-        )
-        if compress_batch_capacity <= 0:
-            raise RuntimeError("invalid tlrc store batch capacity")
-
-        direct_stored_count = 0
-        total_bytes = 0
-
-        for obj_group_id in range(num_object_groups):
-            obj_keys = obj_keys_per_obj_group[obj_group_id]
-            layout_desc = get_layout_desc(
-                cache_context,
-                self._ctx.chunk_size,
-                object_group_id=obj_group_id,
-            )
-            groups_manager = cache_context.kv_layer_groups_manager
-            object_group = groups_manager.object_groups[obj_group_id]
-            kernel_group_ids = object_group.kernel_group_indices
-            pending_compress_batch: list[tuple[ObjectKey, list[torch.Tensor]]] = []
-            pending_gather_enqueue_ms = 0.0
-            pending_gather: list[tuple[int, list[torch.Tensor]]] = []
-            blocks_per_window = {
-                kg: cache_context.calculate_num_blocks(
-                    min(
-                        self._ctx.chunk_size,
-                        groups_manager.get_subchunk_sw_size_tokens(kg),
-                    ),
-                    kg,
-                )
-                for kg in kernel_group_ids
-            }
-
-            def _flush_gather() -> None:
-                nonlocal pending_gather_enqueue_ms
-                if not pending_gather:
-                    return
-                start_chunk = pending_gather[0][0]
-                stop_chunk = start_chunk + len(pending_gather)
-                gather_start = time.perf_counter()
-                for group_index, kg in enumerate(kernel_group_ids):
-                    blocks = blocks_per_window[kg]
-                    device_ops.multi_layer_block_kv_transfer(
-                        cache_context.get_kernel_group_kv_pointers(kg),
-                        [
-                            tensors[group_index].data_ptr()
-                            for _, tensors in pending_gather
-                        ],
-                        block_ids_per_group_gpu[kg][
-                            start_chunk * blocks : stop_chunk * blocks
-                        ],
-                        cache_context.device,
-                        lmcache_native.TransferDirection.D2H,
-                        cache_context.get_shape_desc(kg),
-                        cache_context.get_slots_per_chunk_in_sw(kg),
-                        cache_context.get_engine_kv_format(kg),
-                        0,
-                    )
-                pending_gather_enqueue_ms += (
-                    time.perf_counter() - gather_start
-                ) * 1000.0
-                pending_gather.clear()
-
-            def _flush_compress_batch() -> None:
-                nonlocal direct_stored_count, total_bytes, pending_gather_enqueue_ms
-                if not pending_compress_batch:
-                    return
-                _flush_gather()
-                batch_size = len(pending_compress_batch)
-                try:
-                    results = (
-                        self._ctx.storage_manager.store_compressed_gpu_staging_batch(
-                            pending_compress_batch,
-                            layout_desc,
-                            external_stream=int(cache_context.stream.cuda_stream),
-                        )
-                    )
-                    try:
-                        self._ctx.storage_manager.record_tlrc_store_gather(
-                            batch_size=batch_size,
-                            gather_ms=0.0,
-                            gather_enqueue_ms=pending_gather_enqueue_ms,
-                        )
-                    except Exception:
-                        logger.debug(
-                            "Failed to record tlrc gather metrics",
-                            exc_info=True,
-                        )
-                finally:
-                    pending_compress_batch.clear()
-                    pending_gather_enqueue_ms = 0.0
-                for stored_key, physical_size in results:
-                    if physical_size is not None:
-                        direct_stored_count += 1
-                        total_bytes += physical_size
-                        direct_successful_keys.append(stored_key)
-
-            for chunk_idx, obj_key in enumerate(obj_keys):
-                if skipped_chunks[obj_group_id][chunk_idx]:
-                    continue
-                if not self._ctx.storage_manager.should_store_gpu_staging(obj_key):
-                    continue
-                # Only consecutive logical chunks share an existing GPU
-                # block-ID slice. Gaps never create a new cat/index H2D copy.
-                if pending_gather and chunk_idx != pending_gather[-1][0] + 1:
-                    _flush_gather()
-                tmp_buffers = [
-                    cache_context.get_tlrc_kernel_group_buffer(
-                        len(pending_compress_batch), kg
-                    )
-                    for kg in kernel_group_ids
-                ]
-                pending_compress_batch.append((obj_key, tmp_buffers))
-                pending_gather.append((chunk_idx, tmp_buffers))
-                if len(pending_gather) >= cache_context.max_batch_size:
-                    _flush_gather()
-                if len(pending_compress_batch) >= compress_batch_capacity:
-                    _flush_compress_batch()
-            _flush_compress_batch()
-
-        return direct_stored_count, total_bytes
 
     @_lmcache_nvtx_annotate
     def retrieve(
@@ -1662,35 +1502,19 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                             window_objs
                         )
 
-                        manager = self._ctx.storage_manager
-                        transfer_batch_size = cache_context.max_batch_size
-                        if manager.tlrc_mode_enabled:
-                            transfer_batch_size = cache_context.configure_tlrc_staging(
-                                manager.store_compress_batch_chunks,
-                                manager.tlrc_batch_bytes,
-                            )
                         transfer_kv_per_object_group(
                             cache_context,
                             block_ids_per_group_gpu,
                             memory_objs,
                             object_group_id=obj_group_id,
-                            batch_size=transfer_batch_size,
+                            batch_size=cache_context.max_batch_size,
                             skip_first_n_tokens=skip_first_n_tokens,
                             direction=lmcache_native.TransferDirection.H2D,
                             transfer_key=transfer_key,
-                            restore_batch_callback=(
-                                lambda objs, groups: (
-                                    manager.restore_compressed_gpu_staging_batch(
-                                        objs,
-                                        groups,
-                                        external_stream=int(
-                                            cache_context.stream.cuda_stream
-                                        ),
-                                    )
-                                )
-                            )
-                            if manager.tlrc_mode_enabled
-                            else None,
+                            restore_codec=(
+                                lambda obj, tensors: self._ctx.storage_manager.tlrc.restore(
+                                    obj, tensors, cache_context.stream)
+                            ) if self._ctx.storage_manager.tlrc is not None else None,
                         )
                         # Extend only after the copy is enqueued: on exception,
                         # read_prefetched_results releases this group's locks

@@ -15,8 +15,6 @@ import time
 
 # Third Party
 import pytest
-
-pytestmark = pytest.mark.cuda
 import torch
 
 # First Party
@@ -52,7 +50,7 @@ from lmcache.v1.distributed.storage_controllers.store_policy import (
     AdapterDescriptor,
 )
 from lmcache.v1.memory_management import MemoryObjMetadata, TensorMemoryObj
-from .utils import should_use_lazy_alloc
+from tests.v1.distributed.utils import should_use_lazy_alloc
 
 if not torch_dev.is_available():
     pytest.skip(

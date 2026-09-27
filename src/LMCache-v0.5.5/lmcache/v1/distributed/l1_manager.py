@@ -188,8 +188,6 @@ class L1Manager:
         self._lock = threading.Lock()
 
         self._objects: dict[ObjectKey, L1ObjectState] = {}
-        self._unpublished_writes: set[ObjectKey] = set()
-        """Objects inserted but not yet batch-published."""
 
         # GDS, Device-DAX, and CPU L1 are mutually exclusive tiers. Each tier
         # owns its backing allocator instead of branching inside the CPU path.
@@ -273,9 +271,6 @@ class L1Manager:
         ret: dict[ObjectKey, L1OperationResult] = {}
         successful_keys: list[ObjectKey] = []
         for key in keys:
-            if key in self._unpublished_writes:
-                ret[key] = (L1Error.KEY_NOT_READABLE, None)
-                continue
             entry = self._objects.get(key, None)
             if entry is None:
                 ret[key] = (L1Error.KEY_NOT_EXIST, None)
@@ -328,9 +323,6 @@ class L1Manager:
         ret: dict[ObjectKey, L1OperationResult] = {}
 
         for key in keys:
-            if key in self._unpublished_writes:
-                ret[key] = (L1Error.KEY_NOT_READABLE, None)
-                continue
             entry = self._objects.get(key, None)
             if entry is None:
                 ret[key] = (L1Error.KEY_NOT_EXIST, None)
@@ -381,9 +373,6 @@ class L1Manager:
         successful_keys: list[ObjectKey] = []
 
         for key in keys:
-            if key in self._unpublished_writes:
-                ret[key] = L1Error.KEY_IS_LOCKED
-                continue
             entry = self._objects.get(key, None)
             if entry is None:
                 logger.warning(
@@ -544,81 +533,6 @@ class L1Manager:
         )
         return ret
 
-    # ------------------for lmcache+tlrc------------------
-    @l1_mgr_synchronized
-    def reserve_write_new_with_layouts(
-        self,
-        keys: list[ObjectKey],
-        is_temporary: list[bool],
-        layout_descs: list[MemoryLayoutDesc],
-    ) -> dict[ObjectKey, L1OperationResult]:
-        """Atomically reserve new objects with one layout per key.
-
-        Existing keys are reported as ``KEY_NOT_WRITABLE``. All absent keys
-        are inserted only after every per-key allocation succeeds; otherwise
-        every allocation from this call is released and every absent key is
-        reported as ``OUT_OF_MEMORY``. This preserves request-level atomicity
-        while allowing exact-size compressed objects.
-        """
-        if not (len(keys) == len(is_temporary) == len(layout_descs)):
-            raise ValueError(
-                "keys, is_temporary, and layout_descs must have equal lengths"
-            )
-        if len(set(keys)) != len(keys):
-            raise ValueError("reserve_write_new_with_layouts requires unique keys")
-
-        ret: dict[ObjectKey, L1OperationResult] = {}
-        pending: list[tuple[ObjectKey, bool, MemoryLayoutDesc]] = []
-        for key, is_temp, layout_desc in zip(
-            keys, is_temporary, layout_descs, strict=True
-        ):
-            if key in self._objects:
-                ret[key] = (L1Error.KEY_NOT_WRITABLE, None)
-            else:
-                pending.append((key, is_temp, layout_desc))
-
-        allocated: list[MemoryObj] = []
-        allocation_failed = False
-        try:
-            for _, _, layout_desc in pending:
-                err, objects = self._memory_manager.allocate(layout_desc, 1)
-                allocated.extend(objects)
-                if err != L1Error.SUCCESS or len(objects) != 1:
-                    allocation_failed = True
-                    break
-        except BaseException:
-            if allocated:
-                try:
-                    self._memory_manager.free(allocated)
-                except Exception:
-                    logger.exception("Failed to roll back exact-size L1 allocations")
-            raise
-
-        if allocation_failed:
-            if allocated:
-                self._memory_manager.free(allocated)
-            for key, _, _ in pending:
-                ret[key] = (L1Error.OUT_OF_MEMORY, None)
-            return ret
-
-        successful_keys: list[ObjectKey] = []
-        for (key, is_temp, _), mem_obj in zip(pending, allocated, strict=True):
-            state = L1ObjectState(
-                memory_obj=mem_obj,
-                write_lock=TTLLock(self._write_ttl_seconds),
-                read_lock=TTLLock(self._read_ttl_seconds),
-                is_temporary=is_temp,
-            )
-            state.write_lock.lock()
-            self._objects[key] = state
-            ret[key] = (L1Error.SUCCESS, mem_obj)
-            successful_keys.append(key)
-
-        self._notify_l1_keys_reserved_write(successful_keys)
-        return ret
-
-    # ------------------for lmcache+tlrc------------------
-
     @l1_mgr_synchronized
     def finish_write(
         self,
@@ -646,9 +560,6 @@ class L1Manager:
         notification_keys_meta: list[L1ObjectMeta] = []
 
         for key in keys:
-            if key in self._unpublished_writes:
-                ret[key] = L1Error.KEY_IS_LOCKED
-                continue
             entry = self._objects.get(key, None)
             if entry is None:
                 ret[key] = L1Error.KEY_NOT_EXIST
@@ -804,7 +715,6 @@ class L1Manager:
 
             need_to_free.append(entry.memory_obj)
             del self._objects[key]
-            self._unpublished_writes.discard(key)
             ret[key] = L1Error.SUCCESS
             successful_keys.append(key)
 
@@ -859,7 +769,6 @@ class L1Manager:
             all_meta = [self._object_meta(obj) for obj in all_memory_objs]
             self._memory_manager.free(all_memory_objs)
             self._objects.clear()
-            self._unpublished_writes.clear()
             for listener in self._registered_listeners:
                 listener.on_l1_keys_deleted_by_manager(all_keys)
             self._event_bus.publish(
@@ -887,7 +796,6 @@ class L1Manager:
 
         for key in keys_to_clear:
             del self._objects[key]
-            self._unpublished_writes.discard(key)
 
         cleared_meta = [self._object_meta(obj) for obj in objs_to_free]
         self._memory_manager.free(objs_to_free)
@@ -925,188 +833,7 @@ class L1Manager:
         entry = self._objects.get(key, None)
         if entry is None:
             return False
-        if key in self._unpublished_writes:
-            return False
         return not entry.read_lock.is_locked() and not entry.write_lock.is_locked()
-
-    def _notify_l1_keys_reserved_write(self, keys: list[ObjectKey]) -> None:
-        if not keys:
-            return
-        for listener in self._registered_listeners:
-            listener.on_l1_keys_reserved_write(keys)
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_WRITE_RESERVED,
-                metadata={"keys": keys},
-            )
-        )
-
-    def _notify_l1_keys_write_finished(self, keys: list[ObjectKey]) -> None:
-        if not keys:
-            return
-        for listener in self._registered_listeners:
-            listener.on_l1_keys_write_finished(keys)
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_WRITE_FINISHED,
-                metadata={
-                    "keys": keys,
-                    "meta": [
-                        self._object_meta(self._objects[k].memory_obj) for k in keys
-                    ],
-                },
-            )
-        )
-
-    @l1_mgr_synchronized
-    def allocate_untracked(
-        self,
-        layout_desc: MemoryLayoutDesc,
-        count: int,
-    ) -> tuple[L1Error, list[MemoryObj]]:
-        """Allocate temporary buffers without inserting cache keys."""
-        return self._memory_manager.allocate(layout_desc, count)
-
-    @l1_mgr_synchronized
-    def free_untracked(self, memory_objs: list[MemoryObj]) -> L1Error:
-        """Release temporary buffers allocated by allocate_untracked."""
-        return self._memory_manager.free(memory_objs)
-
-    @l1_mgr_synchronized
-    def contains_key(self, key: ObjectKey) -> bool:
-        """Return whether a ready or unpublished object exists for the key."""
-        return key in self._objects
-
-    @l1_mgr_synchronized
-    def insert_unpublished_if_absent(
-        self,
-        key: ObjectKey,
-        replacement_obj: MemoryObj,
-    ) -> bool:
-        """Atomically insert a ready unpublished object without raw staging."""
-        if key in self._objects:
-            return False
-
-        write_lock = TTLLock(self._write_ttl_seconds)
-        write_lock.lock()
-        self._objects[key] = L1ObjectState(
-            memory_obj=replacement_obj,
-            write_lock=write_lock,
-            read_lock=TTLLock(self._read_ttl_seconds),
-            is_temporary=False,
-        )
-        self._unpublished_writes.add(key)
-        return True
-
-    @l1_mgr_synchronized
-    def publish_unpublished_writes(
-        self,
-        keys: list[ObjectKey],
-        *,
-        include_reserved: bool,
-    ) -> list[ObjectKey]:
-        """Batch-publish ready unpublished objects in original prefix order.
-
-        The eviction policy interprets a key list as one prefix-ordered
-        request. Publishing unpublished writes one-by-one can make LRU evict
-        early prefix chunks first and collapse prefix hits to zero.
-        """
-        ready_keys = list(dict.fromkeys(keys))
-        if not ready_keys:
-            return []
-
-        # Validate the complete prefix before changing any object state. A
-        # partial publication would make the caller report success for a
-        # prefix whose tail is still invisible and would also distort the LRU
-        # insertion order.
-        ready_entries: list[L1ObjectState] = []
-        for key in ready_keys:
-            entry = self._objects.get(key)
-            if (
-                key not in self._unpublished_writes
-                or entry is None
-                or not entry.write_lock.is_locked()
-                or entry.read_lock.is_locked()
-            ):
-                return []
-            ready_entries.append(entry)
-
-        for key, entry in zip(ready_keys, ready_entries, strict=True):
-            entry.write_lock.unlock()
-            self._unpublished_writes.remove(key)
-        if include_reserved:
-            self._notify_l1_keys_reserved_write(ready_keys)
-        self._notify_l1_keys_write_finished(ready_keys)
-        return ready_keys
-
-    @l1_mgr_synchronized
-    def discard_unpublished_writes(self, keys: list[ObjectKey]) -> list[ObjectKey]:
-        """Discard unpublished write objects that failed before publication."""
-        discarded_keys: list[ObjectKey] = []
-        need_to_free: list[MemoryObj] = []
-        seen: set[ObjectKey] = set()
-        for key in keys:
-            if key in seen:
-                continue
-            seen.add(key)
-            if key not in self._unpublished_writes:
-                continue
-            self._unpublished_writes.remove(key)
-            entry = self._objects.pop(key, None)
-            if entry is not None:
-                need_to_free.append(entry.memory_obj)
-                discarded_keys.append(key)
-        if need_to_free:
-            self._memory_manager.free(need_to_free)
-        return discarded_keys
-
-    @l1_mgr_synchronized
-    def discard_new_write_reservations(self, keys: list[ObjectKey]) -> list[ObjectKey]:
-        """Discard failed ``mode='new'`` writes without publishing them.
-
-        Unlike ``finish_write`` followed by ``delete``, this operation emits
-        no write-finished notification. It is therefore safe for L2 prefetch
-        targets that were never filled or validated.
-        """
-        discarded_keys: list[ObjectKey] = []
-        need_to_free: list[MemoryObj] = []
-        for key in dict.fromkeys(keys):
-            entry = self._objects.get(key)
-            if (
-                entry is None
-                or not entry.write_lock.is_locked()
-                or entry.read_lock.is_locked()
-                or key in self._unpublished_writes
-            ):
-                continue
-            del self._objects[key]
-            need_to_free.append(entry.memory_obj)
-            discarded_keys.append(key)
-        if need_to_free:
-            self._memory_manager.free(need_to_free)
-        return discarded_keys
-
-    # ------------------for lmcache+tlrc------------------
-    @l1_mgr_synchronized
-    def replace_write_locked_object(
-        self,
-        key: ObjectKey,
-        expected_storage_obj: MemoryObj,
-        replacement_obj: MemoryObj,
-    ) -> bool:
-        """Replace a write-locked object's logical wrapper in place."""
-        entry = self._objects.get(key)
-        if (
-            entry is None
-            or entry.memory_obj is not expected_storage_obj
-            or not entry.write_lock.is_locked()
-            or entry.read_lock.is_locked()
-        ):
-            return False
-        entry.memory_obj = replacement_obj
-        return True
-
-    # ------------------for lmcache+tlrc------------------
 
     def get_memory_usage(self) -> tuple[int, int]:
         """Get the current memory usage of L1 cache.
@@ -1130,7 +857,6 @@ class L1Manager:
             all_memory_objs = [entry.memory_obj for entry in self._objects.values()]
             self._memory_manager.free(all_memory_objs)
             self._objects.clear()
-            self._unpublished_writes.clear()
 
         self._memory_manager.close()
 
@@ -1158,7 +884,6 @@ class L1Manager:
             "write_locked_count": write_locked,
             "read_locked_count": read_locked,
             "temporary_count": temporary,
-            "pending_unpublished_write_count": len(self._unpublished_writes),
             "memory_used_bytes": used,
             "memory_total_bytes": total,
             "memory_configured_bytes": self._configured_capacity_bytes,

@@ -479,8 +479,12 @@ Run the five categories separately in this order:
 There is one shell entrypoint per category; there is no top-level launcher.
 Individual matrices still automate their own cases, logging and resume.
 Settings live in [configs/matrix_config.json](configs/matrix_config.json). The measured TLRC
-system path remains EXP, ANS 64 KiB, LOW_LEVEL + MULTI_STREAM, workspace reuse,
-byte verification and no core report collection.
+library profile uses EXP, ANS 64 KiB, LOW_LEVEL + MULTI_STREAM, workspace reuse
+and byte verification. E2E inserts the GPU codec into native LMCache batching and
+transport; it has no independent transfer/batching options or core report collection.
+E2E service options use native LMCache, vLLM and SGLang flag names, including
+`--l2-prefetch-policy`, `--chunk-size` and `--l1-size-gb`. Engine-specific flags
+and endpoint namespaces are documented in [the E2E guide](LMCache_e2e/README.md).
 
 ### Inputs and Counts
 
@@ -624,7 +628,10 @@ four models. The two chat workloads each use all three schedules. Synthetic QA
 fills the complete document before its reuse requests; there is no configured
 pre-store fraction, and eligible prefix reuse is not a guaranteed hit rate.
 E2E has a 128K total context ceiling (131,072 tokens), up to
-256 output tokens and fixed concurrency 4; there is no E2E context/concurrency sweep.
+256 output tokens. Synthetic long-doc QA, SCBench QA and LongBench QA use
+concurrency 1; synthetic and ShareGPT multi-round chat use up to 4 concurrent
+sessions. These workload-specific defaults also apply to the helper diagnostic,
+with identical limits for raw and TLRC. There is no E2E context/concurrency sweep.
 CPU L1 capacities are **16/32/48/64/80 GiB**, shared by all E2E groups. The
 retention comparison uses two representative models and is included in the
 default command below.

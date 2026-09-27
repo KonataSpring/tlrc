@@ -13,7 +13,7 @@ def parse_args() -> argparse.Namespace:
             "TLRC compressed-at-rest mode."
         )
     )
-    common.add_common_args(parser)
+    common.add_common_args(parser, engine="sglang")
     parser.add_argument(
         "--scenarios",
         choices=["baseline", "tlrc"],

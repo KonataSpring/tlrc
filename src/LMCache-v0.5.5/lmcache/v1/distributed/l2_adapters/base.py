@@ -315,6 +315,12 @@ class L2AdapterInterface(ABC):
             return None
         return L2LookupResult(bitmap=bitmap)
 
+    def submit_lookup_and_lock_task_info(
+        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+    ) -> L2TaskId:
+        """Request exact object lengths; used only for variable-size objects."""
+        raise NotImplementedError("This adapter does not expose stored object lengths")
+
     # ------------------for lmcache+tlrc------------------
 
     @abstractmethod

@@ -14,14 +14,13 @@ import weakref
 
 # Third Party
 import pytest
-from lmcache.v1.multiprocess import client_lifecycle
-from lmcache.v1.multiprocess.client_lifecycle import HeartbeatThread
 import torch
 
 # First Party
 from lmcache.integration.vllm import vllm_multi_process_adapter as adapter_mod
 from lmcache.integration.vllm.experimental.dispatcher import Dispatcher
 from lmcache.integration.vllm.vllm_multi_process_adapter import (
+    HeartbeatThread,
     LMCacheMPWorkerAdapter,
     LoadStoreOp,
     ParallelStrategy,
@@ -173,7 +172,7 @@ def fake_adapter(monkeypatch):
     ``HeartbeatThread`` is replaced by ``FakeHeartbeatThread``."""
     req_client = MagicMock(name="req_client", spec=RequestClient)
     _patch_request_client_factory(monkeypatch, req_client)
-    monkeypatch.setattr(client_lifecycle, "get_lmcache_chunk_size", lambda *a, **kw: 256)
+    monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
 
     future = MagicMock(name="future")
@@ -182,7 +181,7 @@ def fake_adapter(monkeypatch):
 
     FakeHeartbeatThread.instances.clear()
     FakeHeartbeatThread.start_hook = None
-    monkeypatch.setattr(client_lifecycle, "HeartbeatThread", FakeHeartbeatThread)
+    monkeypatch.setattr(adapter_mod, "HeartbeatThread", FakeHeartbeatThread)
 
     # KV-cache wrapping pulls in CUDA IPC; bypass for unit tests.
     # First Party
@@ -751,7 +750,7 @@ def test_heartbeat_first_ping_runs_callback_before_setting_event(
     first successful ping invokes the recover callback while the event
     is still cleared, then sets the event."""
     monkeypatch.setattr(
-        client_lifecycle, "send_ping", lambda req_client, timeout, instance_id=None: True
+        adapter_mod, "send_ping", lambda req_client, timeout, instance_id=None: True
     )
     health_event = threading.Event()  # cleared: pessimistic start state
     heartbeat = HeartbeatThread(
@@ -876,7 +875,7 @@ def test_straggler_cycle_after_stop_skips_callback_and_event(monkeypatch) -> Non
         release_ping.wait(timeout=10.0)
         return True
 
-    monkeypatch.setattr(client_lifecycle, "send_ping", slow_ping)
+    monkeypatch.setattr(adapter_mod, "send_ping", slow_ping)
     health_event = threading.Event()  # cleared: a success would take the edge
     heartbeat = HeartbeatThread(
         req_client=MagicMock(name="req_client"),
@@ -949,12 +948,12 @@ def test_register_uses_local_context_when_self_transfer_ctx_nulled(
 
     req_client = MagicMock(name="req_client", spec=RequestClient)
     _patch_request_client_factory(monkeypatch, req_client)
-    monkeypatch.setattr(client_lifecycle, "get_lmcache_chunk_size", lambda *a, **kw: 256)
+    monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 256)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
     future = MagicMock(name="future")
     future.result.return_value = None
     _return_future_from_request_methods(req_client, future)
-    monkeypatch.setattr(client_lifecycle, "HeartbeatThread", FakeHeartbeatThread)
+    monkeypatch.setattr(adapter_mod, "HeartbeatThread", FakeHeartbeatThread)
     # First Party
     from lmcache.v1.multiprocess.transfer_context import worker_transfer
 

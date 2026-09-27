@@ -26,88 +26,22 @@ from lmcache.v1.platform import current_device_spec
 logger = init_logger(__name__)
 
 
-@dataclass(frozen=True)
-class TlrcModeConfig:
-    """Optional tlrc compressed-at-rest mode for LMCache objects."""
-
-    type: str
-    kwargs: dict[str, object] = field(default_factory=dict)
-    store_batch_chunks: int = 16
-    retain_prefetched: bool = False
-
-    @staticmethod
-    def from_dict(raw: dict[str, object]) -> "TlrcModeConfig":
-        mode = str(raw.get("compression_mode", "exp")).strip().lower()
-        if mode == "none":
-            raise ValueError(
-                "compression_mode=none uses the native LMCache raw path; "
-                "disable tlrc_mode instead of wrapping raw objects in containers"
-            )
-        if mode not in {"exp", "sm", "both", "direct"}:
-            raise ValueError("compression_mode must be exp/sm/both/direct")
-        mode_type = raw.get("type", "tlrc")
-        if mode_type != "tlrc":
-            raise ValueError(f"tlrc mode type must be 'tlrc', got {mode_type!r}")
-        store_batch_chunks = raw.get("store_batch_chunks", 16)
-        if isinstance(store_batch_chunks, bool) or not isinstance(
-            store_batch_chunks, int
-        ):
-            raise ValueError("tlrc mode store_batch_chunks must be an integer")
-        if store_batch_chunks <= 0:
-            raise ValueError("tlrc mode store_batch_chunks must be positive")
-        retain_prefetched = raw.get("retain_prefetched", False)
-        if not isinstance(retain_prefetched, bool):
-            raise ValueError("tlrc mode retain_prefetched must be a boolean")
-        kwargs = {
-            str(key): value
-            for key, value in raw.items()
-            if key not in {"type", "store_batch_chunks", "retain_prefetched"}
-        }
-        return TlrcModeConfig(
-            type="tlrc",
-            kwargs=kwargs,
-            store_batch_chunks=store_batch_chunks,
-            retain_prefetched=retain_prefetched,
-        )
-
-
-def _parse_tlrc_mode(raw: str | None) -> TlrcModeConfig | None:
-    if raw is None or raw == "":
-        return None
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON for --tlrc-mode: {exc}") from exc
-    if not isinstance(payload, dict):
+def _parse_tlrc_options(value: str) -> dict[str, object]:
+    options = json.loads(value)
+    if not isinstance(options, dict):
         raise ValueError("--tlrc-mode must be a JSON object")
-    return TlrcModeConfig.from_dict(payload)
+    return options
+
+
+def validate_tlrc_l2_adapter(config: L2AdapterConfigBase) -> None:
+    if get_type_name_for_config(config) != "fs" or config.serde_config is not None:
+        raise ValueError("TLRC requires FS L2 with object lengths and no L2 serde")
 
 
 _HYBRID_L1_SINGLE_REGION_L2_ADAPTERS = {
     "nixl_store",
     "nixl_store_dynamic",
 }
-
-# ------------------for lmcache+tlrc------------------
-_TLRC_EXACT_SIZE_L2_ADAPTERS = {"fs"}
-
-
-def validate_tlrc_l2_adapter_config(
-    adapter_config: L2AdapterConfigBase,
-) -> None:
-    """Validate one L2 adapter for exact-size compressed-object lookup."""
-    type_name = get_type_name_for_config(adapter_config)
-    if adapter_config.serde_config is not None:
-        raise ValueError("tlrc_mode cannot be combined with per-adapter L2 serde")
-    if type_name not in _TLRC_EXACT_SIZE_L2_ADAPTERS:
-        supported = ", ".join(sorted(_TLRC_EXACT_SIZE_L2_ADAPTERS))
-        raise ValueError(
-            "tlrc_mode requires an L2 adapter with exact-size lookup "
-            f"support; got {type_name!r}, supported adapters: {supported}"
-        )
-
-
-# ------------------for lmcache+tlrc------------------
 
 
 def _requires_single_l1_memory_region(
@@ -382,6 +316,8 @@ class StorageManagerConfig:
 
     store_policy: str = "default"
     """ The L2 store policy name. """
+    tlrc_mode: dict[str, object] | None = None
+    """Optional GPU codec parameters; no storage or scheduling policy."""
 
     prefetch_policy: str = "default"
     """ The L2 prefetch policy name. """
@@ -391,9 +327,6 @@ class StorageManagerConfig:
 
     periodic_notifier_interval_ms: int = 5
     """ Interval (ms) for the periodic event notifier heartbeat. """
-
-    tlrc_mode: TlrcModeConfig | None = None
-    """ Optional tlrc compressed-at-rest policy for KV objects. """
 
     def __post_init__(self) -> None:
         normalize_storage_manager_config(self)
@@ -417,12 +350,6 @@ def normalize_storage_manager_config(config: StorageManagerConfig) -> None:
     """
     memory_config = config.l1_manager_config.memory_config
     _infer_l1_devdax_overflow_from_dax_adapter(memory_config, config.l2_adapter_config)
-    if (
-        config.tlrc_mode is not None
-        and config.tlrc_mode.retain_prefetched
-        and config.prefetch_policy == "default"
-    ):
-        config.prefetch_policy = "retain"
 
 
 def validate_storage_manager_config(config: StorageManagerConfig) -> None:
@@ -441,22 +368,16 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
         ValueError: If mutually exclusive L1 tiers are both configured, or
             hybrid L1 is paired with incompatible L2 adapters.
     """
+    if config.tlrc_mode is not None:
+        if config.l1_manager_config.gds_l1_config is not None:
+            raise ValueError("TLRC requires tensor-backed L1 storage")
+        for adapter in config.l2_adapter_config.adapters:
+            validate_tlrc_l2_adapter(adapter)
     if (
         config.l1_manager_config.gds_l1_config is not None
         and config.l1_manager_config.memory_config.devdax_path
     ):
         raise ValueError("gds-l1-path cannot be used with l1-devdax-path")
-
-    # ------------------for lmcache+tlrc------------------
-    if config.tlrc_mode is not None:
-        if config.l1_manager_config.gds_l1_config is not None:
-            raise ValueError(
-                "tlrc_mode requires tensor-backed CPU L1 memory; "
-                "GDS L1 is not supported for compressed-at-rest objects"
-            )
-        for adapter_config in config.l2_adapter_config.adapters:
-            validate_tlrc_l2_adapter_config(adapter_config)
-    # ------------------for lmcache+tlrc------------------
 
     memory_config = config.l1_manager_config.memory_config
     if not (memory_config.devdax_path and memory_config.devdax_size_in_bytes):
@@ -652,6 +573,8 @@ def add_storage_manager_args(
     )
     import lmcache.v1.distributed.storage_controllers  # noqa: F401
 
+    parser.add_argument("--tlrc-mode", type=_parse_tlrc_options, default=None,
+                        help="GPU TLRC codec JSON; storage/transfer policies are unchanged")
     policy_group = parser.add_argument_group(
         "L2 Policies", "Store and prefetch policy selection for L2 adapters"
     )
@@ -684,21 +607,6 @@ def add_storage_manager_args(
         type=int,
         default=5,
         help="Interval in ms for the periodic event notifier heartbeat. Default is 5.",
-    )
-
-    tlrc_group = parser.add_argument_group(
-        "tlrc Mode", "Optional tlrc compressed-at-rest KV policy"
-    )
-    tlrc_group.add_argument(
-        "--tlrc-mode",
-        dest="tlrc_mode",
-        type=str,
-        default=None,
-        help=(
-            "JSON object for optional tlrc compressed-at-rest mode, for "
-            'example \'{"type":"tlrc","store_batch_chunks":16,'
-            '"algorithm":"ans"}\'. Disabled by default.'
-        ),
     )
 
     # Adapter config
@@ -787,10 +695,10 @@ def parse_args_to_config(
         eviction_config=eviction_config,
         l2_adapter_config=l2_adapter_config,
         store_policy=args.l2_store_policy,
+        tlrc_mode=getattr(args, "tlrc_mode", None),
         prefetch_policy=args.l2_prefetch_policy,
         prefetch_max_in_flight=args.l2_prefetch_max_in_flight,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
-        tlrc_mode=_parse_tlrc_mode(getattr(args, "tlrc_mode", None)),
     )
     return config
 

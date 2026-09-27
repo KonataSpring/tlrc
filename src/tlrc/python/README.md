@@ -69,22 +69,23 @@ global monkeypatches, edits to installed packages or benchmark-only behavior.
 Adapters call the public API and canonical format helpers, not `_C` or private
 native headers. An adapter must not add another container parser or encoding.
 
-The LMCache adapter is a package with separate `options`, `package`, `io`,
-`reports` and `codec` modules. Its factory is
-`tlrc.integrations.lmcache.codec.create_tlrc_blob_codec`; parts are defined in
-`tlrc.integrations.lmcache.package`. Import factories and types from these owning modules.
-Tensor/package helpers do not import LMCache objects; `MemoryObj` is unwrapped
-at the codec boundary.
+The LMCache adapter has three owners: `options` parses codec-only parameters,
+`package` assembles/inspects canonical containers, and `codec` exposes one-object
+GPU encode/decode. Its factory is
+`tlrc.integrations.lmcache.codec.create_tlrc_blob_codec`.
+LMCache unwraps ordinary byte MemoryObjs, performs payload H2D/D2H using its native
+helpers, and owns batching, staging and storage. The codec does not import host
+objects, perform cache payload DMA, or maintain an independent key/geometry cache.
 
 Adapter regressions live under `tests/integrations/`. CPU tests cover options,
 container metadata and ownership; CUDA tests exercise real group round-trips,
-stream completion and report-off behavior. Host lifecycle tests live in the
+stream completion. Host lifecycle tests live in the
 LMCache fork. Test commands require a working installed native extension;
 GPU acceptance uses `--require-cuda` and cannot pass by deselecting every GPU test.
 
 Mode-aware adapters must preserve the package mode, both fields' backend and
 subchunk descriptors, and DIRECT datatype/fallback metadata across per-key
-partitioning and batched restore. LMCache NONE uses its disabled/native raw
+storage and restore. LMCache NONE uses its disabled/native raw
 path. Field sizes come from the descriptors; do not assume one exponent byte
 per FP16/FP8 element or reinterpret opaque engine byte pools as typed FP8.
 
@@ -430,11 +431,14 @@ packed.
 
 ## Supported Tensor Types
 
-The first Python release supports only:
+Supported storage dtypes are:
 
 - `torch.float32`
 - `torch.float16`
 - `torch.bfloat16`
+- `torch.float8_e5m2`
+- `torch.float8_e4m3fn`
+- `torch.int8` with NONE/DIRECT
 
 `encode(...)` accepts CPU tensors, CUDA tensors, and mixed CPU/CUDA inputs as long as all CUDA tensors belong to the same device.
 

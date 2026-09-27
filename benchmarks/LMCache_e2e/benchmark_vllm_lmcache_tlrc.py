@@ -13,7 +13,7 @@ def parse_args() -> argparse.Namespace:
             "vLLM + LMCacheMPConnector + TLRC compressed-at-rest mode."
         )
     )
-    common.add_common_args(parser)
+    common.add_common_args(parser, engine="vllm")
     parser.add_argument(
         "--scenarios",
         choices=["baseline", "tlrc"],

@@ -9,13 +9,33 @@ import re
 from typing import Any
 
 
+DEFAULT_LMCACHE_LOCK_TTL_SECONDS = 1200
+DEFAULT_REQUEST_CONCURRENCY = {"long-doc-qa": 1, "multi-round-chat": 4}
+
+
+def workload_request_concurrency(
+    workload: str, configured: dict[str, int] | None = None,
+) -> int:
+    """Resolve a fixed request limit for each workload, not a concurrency sweep."""
+    values = DEFAULT_REQUEST_CONCURRENCY if configured is None else configured
+    if not isinstance(values, dict) or values.keys() != DEFAULT_REQUEST_CONCURRENCY.keys():
+        raise ValueError("E2E concurrency must map long-doc-qa and multi-round-chat to limits")
+    if any(type(value) is not int or value <= 0 for value in values.values()):
+        raise ValueError("E2E workload concurrency limits must be positive integers")
+    if workload not in values:
+        raise ValueError(f"Unsupported E2E workload: {workload}")
+    return values[workload]
+
 _FLAGS = {
     "tensor_parallel_size": "--tensor-parallel-size",
+    "tp_size": "--tp-size",
     "gpu_memory_utilization": "--gpu-memory-utilization",
     "kv_cache_memory_bytes": "--kv-cache-memory-bytes",
-    "lmcache_chunk_size": "--lmcache-chunk-size",
+    "chunk_size": "--chunk-size",
+    "l1_read_ttl_seconds": "--l1-read-ttl-seconds",
+    "l1_write_ttl_seconds": "--l1-write-ttl-seconds",
     "mem_fraction_static": "--mem-fraction-static",
-    "sglang_page_size": "--sglang-page-size",
+    "page_size": "--page-size",
 }
 _CHUNK_CONSTRAINT = re.compile(
     r"LMCache chunk size (\d+) must be a multiple of (\d+) "
@@ -25,6 +45,39 @@ _GEOMETRY = re.compile(
     r"Resolved LMCache MP geometry: group_tokens_per_block=(\[[0-9, ]+\]), "
     r"scheduler_block_size=(\d+)"
 )
+
+
+def lmcache_endpoint_arguments(value: str) -> dict[str, Any]:
+    """Keep colliding RPC flags in a separate native argv namespace."""
+    try:
+        argv = json.loads(value)
+    except json.JSONDecodeError as error:
+        raise argparse.ArgumentTypeError("LMCache endpoint arguments must be a JSON argv list") from error
+    if not isinstance(argv, list) or any(not isinstance(arg, str) for arg in argv):
+        raise argparse.ArgumentTypeError("LMCache endpoint arguments must be a JSON string list")
+    result: dict[str, Any] = {"host": "127.0.0.1", "port": 6555}
+    seen = set()
+    tokens = iter(argv)
+    for token in tokens:
+        flag, separator, argument = token.partition("=")
+        if flag not in {"--host", "--port"} or flag in seen:
+            raise argparse.ArgumentTypeError("LMCache endpoint arguments accept --host and --port once each")
+        seen.add(flag)
+        if not separator:
+            argument = next(tokens, "")
+        if not argument or argument.startswith("--"):
+            raise argparse.ArgumentTypeError(f"{flag} requires a value")
+        if flag == "--port":
+            try:
+                port = int(argument)
+            except ValueError as error:
+                raise argparse.ArgumentTypeError("--port must be an integer in [1, 65535]") from error
+            if not 1 <= port <= 65535:
+                raise argparse.ArgumentTypeError("--port must be in [1, 65535]")
+            result["port"] = port
+        else:
+            result["host"] = argument
+    return result
 
 
 def chunk_size_argument(value: str) -> int | str:
@@ -86,7 +139,11 @@ def recorded_geometry(log: str) -> dict[str, Any]:
 
 
 def matrix_engine_options(config: dict, model: dict, engine: str) -> dict[str, Any]:
-    options = {"lmcache_chunk_size": "auto"}
+    options = {
+        "chunk_size": "auto",
+        "l1_read_ttl_seconds": DEFAULT_LMCACHE_LOCK_TTL_SECONDS,
+        "l1_write_ttl_seconds": DEFAULT_LMCACHE_LOCK_TTL_SECONDS,
+    }
     for profiles in (config.get("engine_options", {}), model.get("e2e", {})):
         if not isinstance(profiles, dict) or set(profiles) - {"vllm", "sglang"}:
             raise ValueError("Engine profiles must be mappings keyed by vllm or sglang")
@@ -125,8 +182,8 @@ def select_engine_devices(gpu: int, count: int, visible: str | None) -> list[str
 def engine_option_arguments(options: dict[str, Any], engine: str) -> list[str]:
     if set(options) - (_FLAGS.keys() | {"server_extra_args"}):
         raise ValueError(f"Unsupported engine options: {sorted(set(options) - (_FLAGS.keys() | {'server_extra_args'}))}")
-    unsupported = ({"mem_fraction_static", "sglang_page_size"} if engine == "vllm"
-                   else {"gpu_memory_utilization", "kv_cache_memory_bytes"})
+    unsupported = ({"mem_fraction_static", "page_size", "tp_size"} if engine == "vllm"
+                   else {"gpu_memory_utilization", "kv_cache_memory_bytes", "tensor_parallel_size"})
     if set(options) & unsupported:
         raise ValueError(f"Unsupported {engine} options: {sorted(set(options) & unsupported)}")
     result = []
@@ -134,9 +191,9 @@ def engine_option_arguments(options: dict[str, Any], engine: str) -> list[str]:
         if key not in options or options[key] is None:
             continue
         value = options[key]
-        if key == "lmcache_chunk_size":
+        if key == "chunk_size":
             if isinstance(value, bool):
-                raise ValueError("lmcache_chunk_size must be auto or a positive integer")
+                raise ValueError("chunk_size must be auto or a positive integer")
             value = chunk_size_argument(str(value))
         elif key in {"gpu_memory_utilization", "mem_fraction_static"}:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 1:

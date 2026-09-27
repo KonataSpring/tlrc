@@ -1,6 +1,6 @@
 # Benchmark Helper Scripts
 
-This folder contains preparation helpers used by the PythonAPI and E2E benchmark suites. Run commands from this directory:
+This folder contains preparation and diagnostic helpers used by the PythonAPI and E2E benchmark suites. Run commands from this directory:
 
 ```bash
 cd <workspace>/benchmarks/helper
@@ -12,6 +12,92 @@ Relative path arguments are resolved from `<workspace>/`.
 
 - `prepare_e2e_datasets.sh`: download local datasets used by the LMCache E2E benchmarks.
 - `prepare_e2e_samples.py`: CPU-only, tokenizer-aware selection of fixed E2E documents/conversations.
+- `diagnose_e2e.py`: run the two L1 capacity endpoints before the full E2E sweep.
+
+## Diagnose E2E Before the Full Sweep
+
+This helper selects existing cases from the E2E main matrix and delegates their
+execution to `common/run_matrix.py`. It uses the same workloads, service launch,
+warmup, cache handling, metrics, error checks, GPU monitoring and result format.
+It does not implement another inference or cache path.
+
+The default selection is **4 models x 5 workloads x 2 pressure levels = 40
+conditions**. Each condition runs both raw baseline and TLRC, so there are
+**80 E2E cases**, each retaining the configured three passes. Only independent
+repeat 1 is selected. The five workloads are synthetic long-document QA,
+synthetic multi-round chat, SCBench QA, LongBench QA and ShareGPT chat.
+All four models come from `benchmarks/configs/matrix_config.json`.
+
+Pressure means **CPU L1 capacity pressure**: the smallest configured capacity
+(16 GiB by default) is the high-pressure endpoint, and the largest (80 GiB) is
+the low-pressure endpoint. This is not a guarantee of measured cache misses or
+maximum GPU pressure. Both chat workloads use `round_robin` at both capacities.
+Concurrency follows the main matrix's `e2e.concurrency` mapping:
+
+| Workload | Default request concurrency |
+| --- | ---: |
+| Synthetic long-document QA | 1 |
+| SCBench QA | 1 |
+| LongBench QA | 1 |
+| Synthetic multi-round chat | Up to 4 distinct sessions |
+| ShareGPT multi-round chat | Up to 4 distinct sessions |
+
+QA fill and reuse are both serial. Turns within one chat session stay ordered.
+Raw and TLRC use the same concurrency at both capacity endpoints. The helper's
+preview reports the selected limits; it does not maintain separate defaults.
+Input/output lengths, selected documents, codec options, native cache cooperation
+and the `default` L2 prefetch policy also follow the main E2E matrix. Retention
+sensitivity and the other chat schedules are outside this diagnostic subset.
+Changing concurrency changes case identities; use a new run ID rather than
+resuming a run with different settings. The selection remains 40 conditions /
+80 paired cases.
+
+Prepare all four local models, datasets and fixed sample manifests as described
+below. Select the installed serving environment; the default engine is vLLM.
+From the workspace root:
+
+```bash
+cd <workspace>
+export PYTHON_BIN=/opt/venvs/vllm/bin/python
+
+# Preview the 40 conditions / 80 cases; no GPU or service is started.
+"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py --dry-run
+
+# Run the diagnostic. This starts the same services as the normal E2E runner.
+"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py --run-id e2e_diagnostic
+
+# After resolving a failure, resume with the same settings and input files.
+"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py --run-id e2e_diagnostic --resume
+```
+
+For native installation, replace `PYTHON_BIN` with the Python executable from
+the prepared vLLM environment. Docker uses the path shown above inside the
+container with the same GPU access, mounts and IPC settings as the full E2E
+run. SGLang is optional: select its environment and pass `--engine sglang`;
+one invocation runs one engine. `VLLM_PYTHON` / `SGLANG_PYTHON`, when set, select
+the worker interpreter as in the main runner.
+
+Use `--config` for per-model engine settings, including native TP and GPU memory
+options, and `--gpu` to select the first logical GPU. The helper requires four
+distinct models and two distinct capacity endpoints. It does not reduce prompt
+length or concurrency after a failure. `--continue-on-error` continues ordinary
+case failures; fatal GPU errors still stop through the main runner's checks.
+
+The selected configuration is saved as
+`BM_results/<run_id>.diagnostic.json`; cases, service logs, request records,
+telemetry and summaries are under `BM_results/<run_id>/`. The default stops at
+the first failed case and returns the main runner's exit status. All 80 cases
+must complete before treating this subset as passed; completed requests alone
+do not establish that compressed restores occurred. Inspect the TLRC decode
+counters and GPU/LMCache hit counters to identify the exercised paths. Passing
+this subset does not establish acceptance of the remaining full-sweep cases.
+
+Run the full sweep with a separate run ID after inspecting the diagnostic:
+
+```bash
+"$PYTHON_BIN" benchmarks/common/run_matrix.py --groups e2e e2e-retention \
+  --run-id paper_run_e2e
+```
 
 ## Prepare E2E Datasets
 
