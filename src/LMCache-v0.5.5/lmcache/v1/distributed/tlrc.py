@@ -87,8 +87,7 @@ class TlrcBridge:
         try:
             source = obj.raw_tensor.view(torch.uint8)[:obj.get_size()]
             info = self._codec.inspect(source)
-            blob = torch.empty(obj.get_size(), dtype=torch.uint8,
-                               device=tensors[0].device)
+            blob = self._codec.allocate_decode_buffer(info, tensors[0].device)
             lmcache_memcpy_async_h2d(obj, blob)
             self._codec.decode(blob, info, tensors,
                                external_stream=stream.cuda_stream)

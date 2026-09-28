@@ -418,6 +418,9 @@ struct BatchPlannerReport {
   bool host_cgroup_limited = false;
   std::size_t input_h2d_calls = 0;
   std::size_t input_h2d_bytes = 0;
+  // Device-local staging of misaligned compressed fields; excludes borrowed RAW fields.
+  std::size_t input_d2d_calls = 0;
+  std::size_t input_d2d_bytes = 0;
   std::size_t input_staging_padding_bytes = 0;
   std::size_t pageable_staging_copy_bytes = 0;
   std::size_t pinned_staging_allocation_count = 0;

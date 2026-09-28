@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include "tlrc/split_merge.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -98,6 +99,113 @@ __device__ __forceinline__ bool can_vectorize_fp32_merge(
   return is_aligned_for(exp_input, alignof(std::uint32_t)) &&
          is_aligned_for(sm_input, alignof(std::uint32_t)) &&
          is_aligned_for(effective_output, alignof(uint4));
+}
+
+// Every complete field group advances by Bytes. The access width must divide
+// that stride, so all lanes in a regular warp use the same width. Odd fields
+// use byte I/O without a per-lane alignment ladder.
+template <int Bytes, int WordBytes>
+__device__ __forceinline__ void read_word_blocks(const std::uint8_t* src, std::uint32_t* words) {
+  static_assert(Bytes % WordBytes == 0);
+#pragma unroll
+  for (int offset = 0; offset < Bytes; offset += WordBytes) {
+    if constexpr (WordBytes == 16) {
+      const auto v = load_u128_aligned(src + offset);
+      words[offset / 4] = v.x; words[offset / 4 + 1] = v.y;
+      words[offset / 4 + 2] = v.z; words[offset / 4 + 3] = v.w;
+    } else if constexpr (WordBytes == 8) {
+      const auto v = load_u64_aligned(src + offset);
+      words[offset / 4] = v.x; words[offset / 4 + 1] = v.y;
+    } else if constexpr (WordBytes == 4) {
+      words[offset / 4] = *reinterpret_cast<const std::uint32_t*>(src + offset);
+    } else if constexpr (WordBytes == 2) {
+      words[offset / 4] |= std::uint32_t(*reinterpret_cast<const std::uint16_t*>(src + offset)) << (offset % 4 * 8);
+    } else {
+      words[offset / 4] |= std::uint32_t(src[offset]) << (offset % 4 * 8);
+    }
+  }
+}
+
+template <int Bytes, int WordBytes>
+__device__ __forceinline__ void write_word_blocks(std::uint8_t* dst, const std::uint32_t* words) {
+  static_assert(Bytes % WordBytes == 0);
+#pragma unroll
+  for (int offset = 0; offset < Bytes; offset += WordBytes) {
+    if constexpr (WordBytes == 16) {
+      store_u128_aligned(dst + offset, make_uint4(words[offset / 4], words[offset / 4 + 1],
+                                                words[offset / 4 + 2], words[offset / 4 + 3]));
+    } else if constexpr (WordBytes == 8) {
+      store_u64_aligned(dst + offset, make_uint2(words[offset / 4], words[offset / 4 + 1]));
+    } else if constexpr (WordBytes == 4) {
+      *reinterpret_cast<std::uint32_t*>(dst + offset) = words[offset / 4];
+    } else if constexpr (WordBytes == 2) {
+      *reinterpret_cast<std::uint16_t*>(dst + offset) = words[offset / 4] >> (offset % 4 * 8);
+    } else {
+      dst[offset] = words[offset / 4] >> (offset % 4 * 8);
+    }
+  }
+}
+
+template <int Bytes>
+__device__ __forceinline__ void read_exact_words(
+    const std::uint8_t* src, std::uint32_t* words, std::uintptr_t stride_mask = 0) {
+  const auto mask = reinterpret_cast<std::uintptr_t>(src) | stride_mask;
+  if constexpr (Bytes % 16 == 0) {
+    if ((mask & 15) == 0) { read_word_blocks<Bytes, 16>(src, words); return; }
+  }
+  if constexpr (Bytes % 8 == 0) {
+    if ((mask & 7) == 0) { read_word_blocks<Bytes, 8>(src, words); return; }
+  }
+  if constexpr (Bytes % 4 == 0) {
+    if ((mask & 3) == 0) { read_word_blocks<Bytes, 4>(src, words); return; }
+  }
+  if constexpr (Bytes % 2 == 0) {
+    if ((mask & 1) == 0) { read_word_blocks<Bytes, 2>(src, words); return; }
+  }
+  read_word_blocks<Bytes, 1>(src, words);
+}
+
+template <int Bytes>
+__device__ __forceinline__ void write_exact_words(
+    std::uint8_t* dst, const std::uint32_t* words, std::uintptr_t stride_mask = 0) {
+  const auto mask = reinterpret_cast<std::uintptr_t>(dst) | stride_mask;
+  if constexpr (Bytes % 16 == 0) {
+    if ((mask & 15) == 0) { write_word_blocks<Bytes, 16>(dst, words); return; }
+  }
+  if constexpr (Bytes % 8 == 0) {
+    if ((mask & 7) == 0) { write_word_blocks<Bytes, 8>(dst, words); return; }
+  }
+  if constexpr (Bytes % 4 == 0) {
+    if ((mask & 3) == 0) { write_word_blocks<Bytes, 4>(dst, words); return; }
+  }
+  if constexpr (Bytes % 2 == 0) {
+    if ((mask & 1) == 0) { write_word_blocks<Bytes, 2>(dst, words); return; }
+  }
+  write_word_blocks<Bytes, 1>(dst, words);
+}
+
+struct LayoutAccess {
+  std::int64_t inner_run = 1;
+  std::uint32_t alignment_elements = 0;
+};
+
+inline LayoutAccess describe_layout_access(const TensorLayout& layout) {
+  LayoutAccess access;
+  if (layout.is_contiguous) return access;
+  int axis = layout.rank - 1;
+  for (; axis >= 0; --axis) {
+    if (layout.sizes[axis] == 1) continue;
+    if (layout.strides[axis] != access.inner_run || layout.sizes[axis] == 0) break;
+    access.inner_run *= layout.sizes[axis]; // Validated logical extent bounds this product.
+  }
+  // Only low bits matter for accesses no wider than 16 bytes. Including the
+  // inner-run length handles groups whose logical start shifts between rows.
+  access.alignment_elements = static_cast<std::uint32_t>(access.inner_run & 15);
+  for (; axis >= 0; --axis) {
+    if (layout.sizes[axis] > 1)
+      access.alignment_elements |= static_cast<std::uint32_t>(layout.strides[axis] & 15);
+  }
+  return access;
 }
 
 struct Bf16SplitPack8 {

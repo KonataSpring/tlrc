@@ -103,6 +103,7 @@ struct Batch {
   std::vector<bool> staged_parts;
   std::unique_ptr<StagedInputs> staged;
   std::optional<common::ScopedEventPair> input_events;
+  std::optional<common::ScopedEventPair> device_input_events;
   std::optional<common::ScopedEventPair> output_events;
 
   explicit Batch(cudaStream_t s, bool metrics) : stream(s) {
@@ -141,6 +142,8 @@ bool prepare_round(const pl::ExecutionPlan& execution, const std::vector<pl::Bat
       b.staged->consume(compute);
       b.input_events = std::move(b.staged->timing);
       b.staged->timing.reset();
+      b.device_input_events = std::move(b.staged->device_timing);
+      b.staged->device_timing.reset();
       if (output_targets) {
         b.output_staging.allocate(*output_targets, item.groups, *memory, gpu, compute,
                                   scheduler.workspace_reuse != 0);
@@ -175,6 +178,10 @@ bool prepare_round(const pl::ExecutionPlan& execution, const std::vector<pl::Bat
           if (batch->input_events) {
             batch->staged->timing = std::move(batch->input_events);
             batch->input_events.reset();
+          }
+          if (batch->device_input_events) {
+            batch->staged->device_timing = std::move(batch->device_input_events);
+            batch->device_input_events.reset();
           }
           if (*resident) (*resident)->restore(std::move(batch->staged));
           else *resident = std::move(batch->staged);
@@ -255,13 +262,15 @@ struct PendingReport {
   std::optional<common::ScopedEventPair> codec;
   std::optional<common::ScopedEventPair> input;
   std::optional<common::ScopedEventPair> output;
+  std::optional<common::ScopedEventPair> device_input;
 };
 void defer_report(std::vector<PendingReport>& pending, const pl::BatchPlan& item, Batch& batch,
                   std::size_t round) {
   pending.push_back({item, round, batch.result.scratch, batch.retries, batch.transform_retries,
                      batch.result.compressed.compressed_bytes, batch.result.finalize_sync_ms,
                      std::move(batch.transform_events), std::move(batch.codec_events),
-                     std::move(batch.input_events), std::move(batch.output_events)});
+                     std::move(batch.input_events), std::move(batch.output_events),
+                     std::move(batch.device_input_events)});
 }
 void collect_reports(LibraryRunReport& report, const pl::ExecutionPlan& plan,
                      const std::vector<PendingReport>& pending, pl::BatchMemoryOperation operation) {
@@ -272,8 +281,10 @@ void collect_reports(LibraryRunReport& report, const pl::ExecutionPlan& plan,
     planner.split_merge_oom_retry_max_depth = std::max(
         planner.split_merge_oom_retry_max_depth, row.transform_retries.oom_retry_max_depth);
     const auto input_ms = event_ms(row.input);
+    const auto device_input_ms = event_ms(row.device_input);
     report.summary.host_to_device_stage_ms += input_ms;
-    report.summary.read_ms += input_ms;
+    report.summary.device_to_device_stage_ms += device_input_ms;
+    report.summary.read_ms += input_ms + device_input_ms;
     const auto output_ms = event_ms(row.output);
     report.summary.device_to_host_stage_ms += output_ms;
     report.summary.write_ms += output_ms;
@@ -835,11 +846,15 @@ DecodeResult decompress_tensors(const DecodeRequest& req, const ValidatedDecodeR
   const auto plan_start =
       metrics ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const auto& input_fields = validated.input_fields;
+  std::vector<std::array<std::uintptr_t, 2>> device_input_addresses;
+  device_input_addresses.reserve(input_fields.size());
   std::vector<std::size_t> staging_bytes;
   staging_bytes.reserve(input_fields.size());
   for (const auto& fields : input_fields) {
     const auto& exp = fields[0];
     const auto& sm = fields[1];
+    device_input_addresses.push_back({exp.host ? 0 : reinterpret_cast<std::uintptr_t>(exp.ptr),
+                                      sm.host ? 0 : reinterpret_cast<std::uintptr_t>(sm.ptr)});
     staging_bytes.push_back(common::checked_add(exp.host ? pl::input_staging_bytes(exp.bytes) : 0,
         sm.host ? pl::input_staging_bytes(sm.bytes) : 0, "restore staging"));
   }
@@ -863,7 +878,8 @@ DecodeResult decompress_tensors(const DecodeRequest& req, const ValidatedDecodeR
     direct_addresses.push_back((host ? 0 : reinterpret_cast<std::uintptr_t>(task.packed_output_base)) + raw_offset);
   }
   auto execution = pl::make_execution_plan(selected, req.scheduler_opts, main.stream, pl::BatchMemoryOperation::DECOMPRESS,
-                                           metrics, staging_bytes, direct_addresses, output_staging_bytes);
+                                           metrics, staging_bytes, direct_addresses, output_staging_bytes,
+                                           false, device_input_addresses);
   MemoryBudget memory(req.split_merge_opts.gpu);
   if (metrics) pl::describe_execution_plan(report, execution, req.scheduler_opts);
   if (metrics)
@@ -882,7 +898,9 @@ DecodeResult decompress_tensors(const DecodeRequest& req, const ValidatedDecodeR
         const auto& span = input_fields[tensor][part];
         spans.push_back({tensor * 2 + part, span.ptr, span.bytes, span.host,
                          span.registration_offset, span.registration_bytes,
-                         span.source_region, span.alignment});
+                         span.source_region, execution.groups[tensor].parts[part].stage_device_input
+                             ? execution.groups[tensor].parts[part].input_alignment : span.alignment,
+                         execution.groups[tensor].parts[part].stage_device_input});
       }
     }
     return spans;

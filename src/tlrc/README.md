@@ -177,20 +177,25 @@ modes and the LOW_LEVEL codec backend. `NONE` and `DIRECT` bypass split/merge.
 Each thread independently packs fields in 32-bit register words. The full-group
 execution width is 8 elements for BF16, 4 for FP32, 8 for FP16 and FP8 E5M2,
 and 16 for FP8 E4M3FN; these widths may cover several storage clusters.
-Contiguous, aligned input/output uses vector accesses. Each field checks its
-own address and valid byte count; odd-sized FP16/E5M2 fields use exact byte
-accesses. Strided views, unaligned addresses and tails preserve the same
-bitstream through bounded scalar accesses. No float conversion
-or quantization is performed, including for NaNs and signed zero. FP8 support
+Complete fields select naturally aligned access widths that divide their
+per-thread byte stride, keeping the width consistent across regular warp lanes.
+The 5/11/3-byte FP16/E5M2 fields use byte accesses; an 8-byte field may use
+8/4/2/1-byte accesses, while the 12-byte FP32 SM field uses at most 4 bytes.
+Tensor accesses also account for layout strides. Complete groups within a
+contiguous inner row can use wide accesses without crossing row gaps; other
+strides and tails use bounded scalar accesses with the same bitstream. No float
+conversion or quantization is performed, including for NaNs and signed zero. FP8 support
 refers to E5M2 and E4M3FN, not FNUZ variants. Quantization scales belong to the
 caller and must be preserved along with the encoded tensors where applicable.
 
 Each precision uses one split and one merge kernel family, with vector access
 and scalar fallback selected inside the kernel. Single-tensor and batched
-launches share the per-thread transform implementation. BF16 and FP32 use
-specialized pack8/pack4 arithmetic when the full group is contiguous and all
-tensor/field addresses meet their alignment requirements; otherwise the same
-thread handles up to 8/4 elements using the declared strides and storage offset.
+launches share the per-thread transform implementation. BF16 and FP32 retain
+specialized pack8/pack4 arithmetic. Their complete groups can select field and
+tensor access widths independently; irregular views and tails respect the
+declared strides and storage offset. Tensor widths are conservatively bounded
+by the whole layout's alignment, even when an individual row could use wider
+accesses. Boundary handling may still diverge, and threads exchange no data.
 Batched descriptors are grouped by precision, with tiles of 256 thread groups;
 the final tile and thread group may be partial. EXP/SM field sizes and storage
 cluster boundaries are independent of this execution tiling.
@@ -293,8 +298,13 @@ tensor per batch. MULTI_STREAM (default) uses byte-budget batches and, for CPU
 inputs, one nonblocking transfer stream to prefetch at most the next batch while
 the current batch computes. Runtime admission creates that stream only when
 a useful lookahead batch exists; a single admitted batch uploads on the compute
-stream. Later runtime splits can still activate prefetch. GPU-resident inputs are borrowed on the compute
-stream, with no transfer stream or extra copy. Execution mode IDs are
+stream. Later runtime splits can still activate prefetch. GPU-resident tensor inputs
+and aligned encoded fields are borrowed on the compute stream. Restoration stages
+misaligned compressed DEVICE fields in a budgeted GPU arena, using backend-owned
+alignment requirements; RAW fields stay borrowed. DEVICE-only alignment copies
+do not allocate pinned windows or activate a transfer stream. Reports distinguish
+`input_d2d_calls` / `input_d2d_bytes` and `device_to_device_stage_ms` from HOST
+input transfers. Execution mode IDs are
 SEQUENTIAL=0 and MULTI_STREAM=2. A single compute stream preserves the ordered
 tensor-group execution chain.
 
@@ -317,7 +327,8 @@ The 90% CPU-memory fraction remains a safety ceiling, including visible cgroup
 limits. Small tasks and memory pressure may reduce actual capacity; requested,
 planned and effective sizes and limitation reasons are reported. Allocation failure
 retries a smaller pair during initialization, never growing with each batch.
-Already-pinned inputs copy directly; GPU inputs remain borrowed.
+Already-pinned inputs copy directly; GPU tensor inputs and aligned encoded fields
+remain borrowed.
 
 Small pageable tensors are packed whole, in execution order. If the next tensor
 will not fit, submit the partially filled window without splitting that tensor.
@@ -1349,7 +1360,8 @@ Tensor packages use the `TLRPK001` container and metadata version 6.
 
 Compression planning precedes owned CPU-input staging. CPU inputs are staged
 only for admitted complete tensor groups, then retired after their last reader.
-GPU inputs remain borrowed. Admission uses current free memory and actual retained
+GPU tensor inputs remain borrowed; misaligned compressed inputs use admitted
+GPU staging. Admission uses current free memory and actual retained
 allocation capacities; BOTH views sharing an owning slab are charged once.
 A single group may exceed the soft memory fraction, but is rejected before data
 allocation if its reservation cannot fit physical free memory after safe recovery.

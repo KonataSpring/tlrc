@@ -1,6 +1,7 @@
 """The codec consumes and produces GPU data; its host owns payload transport."""
 import pytest
 import torch
+import tlrc
 
 from tlrc.integrations.lmcache.codec import create_tlrc_blob_codec
 
@@ -37,3 +38,53 @@ def test_device_codec_container_roundtrip(mode):
         codec.inspect(host[:-1])
     with pytest.raises(ValueError):
         codec.inspect(torch.cat((host, torch.zeros(1, dtype=torch.uint8))))
+
+
+@pytest.mark.cuda
+def test_device_package_views_retain_container():
+    import gc
+    from tlrc.integrations.lmcache.package import device_package
+
+    codec = create_tlrc_blob_codec({"compression_mode": "exp"})
+    source = torch.randn(4097, device="cuda", dtype=torch.bfloat16)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    blob = codec.encode([source], external_stream=stream.cuda_stream)
+    info = codec.inspect(blob.cpu())
+    package = device_package(blob, info)
+    assert package.exp_payload.data_ptr() == blob.data_ptr() + info.exp_offset
+    assert package.sm_payload.data_ptr() == blob.data_ptr() + info.sm_offset
+    del blob
+    gc.collect()
+    result = tlrc.decode(package)
+    assert torch.equal(result.entries[0].tensor.view(torch.uint8), source.view(torch.uint8))
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("mode", ["exp", "sm", "both", "direct"])
+def test_shifted_receive_buffer_preserves_container(mode: str) -> None:
+    stream = torch.cuda.Stream()
+    tensors = [torch.randn(4097, device="cuda", dtype=torch.bfloat16),
+               torch.randn(3073, device="cuda", dtype=torch.float32)]
+    outputs = [torch.empty_like(t) for t in tensors]
+    stream.wait_stream(torch.cuda.current_stream())
+    codec = create_tlrc_blob_codec({"compression_mode": mode})
+    encoded = codec.encode(tensors, external_stream=stream.cuda_stream)
+    host = encoded.cpu()
+    info = codec.inspect(host)
+    with torch.cuda.stream(stream):
+        blob = codec.allocate_decode_buffer(info, tensors[0].device)
+        assert blob.is_contiguous() and blob.numel() == info.total_bytes
+        if mode == "exp":
+            offset = info.sm_offset
+        elif mode == "sm":
+            offset = info.exp_offset
+        else:
+            offset = info.exp_offset if info.exp_bytes >= info.sm_bytes else info.sm_offset
+        assert (blob.data_ptr() + offset) % info.meta.payload_alignment == 0
+        blob.copy_(host, non_blocking=True)
+        codec.decode(blob, info, outputs, external_stream=stream.cuda_stream)
+        assert torch.equal(blob.cpu(), host)
+        for expected, actual in zip(tensors, outputs, strict=True):
+            assert torch.equal(expected.view(torch.uint8), actual.view(torch.uint8))
+    tlrc.shutdown_workspace_pool()

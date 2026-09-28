@@ -37,6 +37,28 @@ def assemble_device_blob(package: Any) -> torch.Tensor:
     return blob
 
 
+def allocate_decode_buffer(info: Any, device: torch.device) -> torch.Tensor:
+    """Align the borrowed RAW section without changing container byte offsets.
+
+    The host owns this temporary tensor and its H2D operation. Compressed fields
+    with remaining alignment needs are handled by the core's batch planner.
+    """
+    alignment = int(info.meta.payload_alignment)
+    if alignment <= 0:
+        raise ValueError("Container payload alignment must be positive")
+    mode = info.meta.compression_mode
+    if mode == tlrc.CompressionMode.EXP:
+        offset = int(info.sm_offset)
+    elif mode == tlrc.CompressionMode.SM:
+        offset = int(info.exp_offset)
+    else:
+        offset = int(info.exp_offset if info.exp_bytes >= info.sm_bytes else info.sm_offset)
+    size = int(info.total_bytes)
+    storage = torch.empty(size + alignment - 1, dtype=torch.uint8, device=device)
+    shift = -(storage.data_ptr() + offset) % alignment
+    return storage[shift:shift + size]
+
+
 def device_package(blob: torch.Tensor, info: Any) -> Any:
     if not blob.is_cuda or blob.dtype != torch.uint8 or not blob.is_contiguous():
         raise ValueError("Decode requires a contiguous CUDA uint8 container")
@@ -45,8 +67,7 @@ def device_package(blob: torch.Tensor, info: Any) -> Any:
         raise ValueError("Device container length differs from validated host metadata")
     return tlrc.TlrPackage(
         info.meta,
-        # The canonical byte-container prefix is not a device alignment
-        # promise. Separate allocator-backed fields satisfy the codec boundary
-        # without changing the persisted format or moving KV bytes via HOST.
-        exp_payload=blob[int(info.exp_offset):int(info.exp_offset + info.exp_bytes)].clone(),
-        sm_payload=blob[int(info.sm_offset):int(info.sm_offset + info.sm_bytes)].clone())
+        # Views retain the blob. The core stages only codec inputs requiring
+        # alignment; split/merge consumes RAW fields at their actual addresses.
+        exp_payload=blob[int(info.exp_offset):int(info.exp_offset + info.exp_bytes)],
+        sm_payload=blob[int(info.sm_offset):int(info.sm_offset + info.sm_bytes)])

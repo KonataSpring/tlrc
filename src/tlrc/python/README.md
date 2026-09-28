@@ -399,7 +399,13 @@ batch planning, while public reports describe Actual scratch
 observability when reports are enabled.
 For decompression, `estimated_exp_stored_bytes` is the referenced compressed
 input size, not an unconditional scratch allocation. HOST input staging is
-budgeted for admitted batches; DEVICE input payloads are borrowed from the package.
+budgeted for admitted batches. Aligned DEVICE codec inputs and RAW fields are
+borrowed from the package; misaligned compressed fields use a budgeted GPU arena.
+`input_d2d_calls` / `input_d2d_bytes` report these alignment copies separately
+from `input_h2d_calls` / `input_h2d_bytes`. DEVICE-only alignment does not allocate
+pinned windows or activate input prefetch. `summary.device_to_device_stage_ms`
+measures alignment staging separately from `summary.host_to_device_stage_ms`;
+`summary.read_ms` includes both kinds of input staging.
 Staging and workspace capacities are accounted separately.
 Decode preparation resolves selection, output ordering and payload locations
 once per call and passes those validated results into execution. Selected
@@ -901,7 +907,8 @@ Tensor packages use the `TLRPK001` container and metadata version 6.
 
 Compression planning precedes owned CPU-input staging. CPU inputs are staged
 only for admitted complete tensor groups, then retired after their last reader.
-GPU inputs remain borrowed. Admission uses current free memory and actual retained
+GPU tensor inputs remain borrowed; misaligned compressed inputs use admitted
+GPU staging. Admission uses current free memory and actual retained
 allocation capacities; BOTH views sharing an owning slab are charged once.
 A single group may exceed the soft memory fraction, but is rejected before data
 allocation if its reservation cannot fit physical free memory after safe recovery.
@@ -942,8 +949,9 @@ runs, but never multiple compute workers.
 Only SEQUENTIAL and MULTI_STREAM are supported. SEQUENTIAL processes one complete
 tensor per batch. MULTI_STREAM (default) uses byte-budget batches and, for CPU
 inputs, one nonblocking transfer stream to prefetch at most the next batch while
-the current batch computes. GPU-resident inputs are borrowed on the compute
-stream, with no transfer stream or extra copy. Execution mode IDs are
+the current batch computes. GPU tensor inputs and aligned compressed inputs are
+borrowed on the compute stream. Misaligned compressed DEVICE fields use the core's
+budgeted alignment staging; RAW fields remain borrowed. Execution mode IDs are
 SEQUENTIAL=0 and MULTI_STREAM=2. A single compute stream preserves the ordered
 tensor-group execution chain.
 
@@ -954,7 +962,8 @@ The 90% CPU-memory fraction remains a safety ceiling, including visible cgroup
 limits. Small tasks and memory pressure may reduce actual capacity; requested,
 planned and effective sizes and limitation reasons are reported. Allocation failure
 retries a smaller pair during initialization, never growing with each batch.
-Already-pinned inputs copy directly; GPU inputs remain borrowed.
+Already-pinned inputs copy directly; GPU tensor inputs and aligned encoded fields
+remain borrowed.
 
 Small pageable tensors are packed whole, in execution order. If the next tensor
 will not fit, submit the partially filled window without splitting that tensor.

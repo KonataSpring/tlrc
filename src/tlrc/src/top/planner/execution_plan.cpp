@@ -5,6 +5,7 @@
 #include "top/planner/representation.h"
 #include "top/planner/split_compress_plan.h"
 #include "top/planner/backend_selection.h"
+#include "top/planner/input_staging_layout.h"
 #include "nvcomp_codec/low_level/capabilities.h"
 
 #include <algorithm>
@@ -196,7 +197,8 @@ ExecutionPlan make_execution_plan(const TlrPackageMeta& meta,
                                   const std::vector<std::size_t>& staging_bytes,
                                   const std::vector<std::uintptr_t>& direct_addresses,
                                   const std::vector<std::size_t>& output_staging_bytes,
-                                  bool host_compressed_output) {
+                                  bool host_compressed_output,
+                                  const std::vector<std::array<std::uintptr_t, 2>>& device_input_addresses) {
   ExecutionPlan plan;
   const bool compress = is_compression_operation(operation);
   if (meta.compression_mode == CompressionMode::NONE)
@@ -205,6 +207,8 @@ ExecutionPlan make_execution_plan(const TlrPackageMeta& meta,
   // inputs are borrowed and already reflected in free_bytes, never charged twice.
   plan.budget = resolve_auto_batch_byte_budget(scheduler, plan.free_bytes, plan.total_bytes);
   const auto count = meta.tensors.size();
+  if (!device_input_addresses.empty() && (compress || device_input_addresses.size() != count))
+    common::throw_invalid("device restore input addresses do not match tensor groups");
   if (!staging_bytes.empty() && staging_bytes.size() != count)
     common::throw_invalid("input location count does not match tensor groups");
   const bool has_host_input = std::any_of(staging_bytes.begin(), staging_bytes.end(),
@@ -280,6 +284,7 @@ ExecutionPlan make_execution_plan(const TlrPackageMeta& meta,
         nvcomp_codec::validate_codec_chunk_size(run.options.codec_opts, codec_operation);
         const auto alignments = nvcomp_codec::codec_alignments(run.options.codec_opts, codec_operation);
         run.io_alignment = compress ? alignments.input : alignments.output;
+        run.input_alignment = alignments.input;
         run.alignment = std::max<std::size_t>(alignof(std::max_align_t), run.io_alignment);
         if (backend == BatchedCodecBackend::LOW_LEVEL &&
             run.options.codec_opts.chunk_size % run.io_alignment != 0)
@@ -287,6 +292,17 @@ ExecutionPlan make_execution_plan(const TlrPackageMeta& meta,
         plan.runs.push_back(std::move(run));
       }
       part.alignment = plan.runs[entry.first->second].io_alignment;
+      part.input_alignment = plan.runs[entry.first->second].input_alignment;
+      if (!device_input_addresses.empty()) {
+        const auto address = device_input_addresses[i][part.part == PackagePayloadKind::EXP ? 0 : 1];
+        const auto alignment = part.input_alignment;
+        part.stage_device_input = address && address % alignment != 0;
+        if (part.stage_device_input) {
+          if (kInputStagingAlignment % alignment)
+            common::throw_invalid("device input arena cannot satisfy codec input alignment");
+          group.staging_bytes = add(group.staging_bytes, input_staging_bytes(part.stored));
+        }
+      }
       plan.runs[entry.first->second].jobs.push_back(part);
     }
   }

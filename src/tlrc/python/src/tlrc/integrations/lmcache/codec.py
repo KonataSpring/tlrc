@@ -6,7 +6,7 @@ import torch
 import tlrc
 
 from .options import parse_options
-from .package import assemble_device_blob, device_package, inspect_host_blob
+from .package import allocate_decode_buffer, assemble_device_blob, device_package, inspect_host_blob
 
 
 class TlrcBlobCodec:
@@ -25,6 +25,10 @@ class TlrcBlobCodec:
     @staticmethod
     def inspect(blob: torch.Tensor) -> Any:
         return inspect_host_blob(blob)
+
+    @staticmethod
+    def allocate_decode_buffer(info: Any, device: torch.device) -> torch.Tensor:
+        return allocate_decode_buffer(info, device)
 
     def encode(self, tensors: Sequence[torch.Tensor], *,
                external_stream: int) -> torch.Tensor:

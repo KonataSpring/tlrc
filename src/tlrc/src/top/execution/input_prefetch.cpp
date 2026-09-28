@@ -64,6 +64,8 @@ std::unique_ptr<StagedInputs> StagedInputs::take(const std::vector<std::size_t>&
   out->ready_owner = ready_owner;
   out->timing = std::move(timing);
   timing.reset();
+  out->device_timing = std::move(device_timing);
+  device_timing.reset();
   return out;
 }
 void StagedInputs::consume(cudaStream_t compute) {
@@ -85,6 +87,7 @@ void StagedInputs::restore(std::unique_ptr<StagedInputs> prefix) {
       owners.push_back(owner);
   bytes = common::checked_add(bytes, prefix->bytes, "restored resident input lease");
   if (!timing && prefix->timing) timing = std::move(prefix->timing);
+  if (!device_timing && prefix->device_timing) device_timing = std::move(prefix->device_timing);
 }
 void StagedInputs::mark_consumed(cudaStream_t compute) {
   for (auto& owner : owners) {
@@ -291,6 +294,8 @@ void InputPrefetch::report(BatchPlannerReport& report) const {
   report.pageable_fill_ms = fill_ms;
   report.pinned_window_wait_ms = wait_ms;
   report.input_slot_fallback_reason = fallback_reason;
+  report.input_d2d_calls = d2d_calls;
+  report.input_d2d_bytes = d2d_bytes;
   if (pinned_retries) report.pinned_window_limit_reason = "pinned_allocation_failure";
   else if (report.effective_pinned_window_bytes &&
            report.effective_pinned_window_bytes < report.planned_pinned_window_bytes)
@@ -300,20 +305,24 @@ std::unique_ptr<StagedInputs> InputPrefetch::stage(const std::vector<InputSpan>&
     MemoryBudget& memory, bool metrics, const std::function<void()>& progress) {
   auto out = std::make_unique<StagedInputs>();
   try {
-    std::vector<InputSpan> pageable, pinned;
+    std::vector<InputSpan> pageable, direct;
     std::size_t arena_bytes = 0;
     for (const auto& input : inputs) {
-      if (!input.host || !input.bytes) {
+      if ((!input.host && !input.device_copy) || !input.bytes) {
         out->bases.emplace(input.key, static_cast<const std::uint8_t*>(input.ptr));
         continue;
       }
-      cudaPointerAttributes attr{};
-      const auto status = cudaPointerGetAttributes(&attr, input.ptr);
-      if (status == cudaErrorInvalidValue || status == cudaErrorInvalidDevicePointer)
-        cudaGetLastError();
-      else
-        common::check_cuda(status, "query pinned input");
-      (status == cudaSuccess && attr.type == cudaMemoryTypeHost ? pinned : pageable).push_back(input);
+      if (input.device_copy) {
+        direct.push_back(input);
+      } else {
+        cudaPointerAttributes attr{};
+        const auto status = cudaPointerGetAttributes(&attr, input.ptr);
+        if (status == cudaErrorInvalidValue || status == cudaErrorInvalidDevicePointer)
+          cudaGetLastError();
+        else
+          common::check_cuda(status, "query pinned input");
+        (status == cudaSuccess && attr.type == cudaMemoryTypeHost ? direct : pageable).push_back(input);
+      }
       arena_bytes = common::checked_add(arena_bytes, planner::input_staging_bytes(input.bytes), "input slot bytes");
     }
     if (!arena_bytes) return out;
@@ -323,7 +332,9 @@ std::unique_ptr<StagedInputs> InputPrefetch::stage(const std::vector<InputSpan>&
     auto owner = acquire_slot(arena_bytes, memory);
     out->owners.push_back(owner);
     out->bytes = arena_bytes;
-    if (metrics) {
+    const bool host_work = !pageable.empty() || std::any_of(direct.begin(), direct.end(),
+        [](const auto& input) { return input.host; });
+    if (metrics && host_work) {
       out->timing.emplace();
       common::check_cuda(cudaEventRecord(out->timing->start, transfer_), "start input transfer");
     }
@@ -332,18 +343,18 @@ std::unique_ptr<StagedInputs> InputPrefetch::stage(const std::vector<InputSpan>&
       std::vector<InputSpan> fields;
       std::size_t charged = 0;
     };
-    std::stable_sort(pinned.begin(), pinned.end(), [](const auto& a, const auto& b) {
+    std::stable_sort(direct.begin(), direct.end(), [](const auto& a, const auto& b) {
       return reinterpret_cast<std::uintptr_t>(a.ptr) < reinterpret_cast<std::uintptr_t>(b.ptr);
     });
     std::vector<TransferRun> runs;
-    for (const auto& input : pinned) {
+    for (const auto& input : direct) {
       const auto charge = planner::input_staging_bytes(input.bytes);
       if (!runs.empty() && input.source_region) {
         auto& last = runs.back();
         const auto displacement = reinterpret_cast<std::uintptr_t>(input.ptr) -
                                   reinterpret_cast<std::uintptr_t>(last.span.ptr);
         const auto end = common::checked_add(displacement, input.bytes, "pinned transfer end");
-        if (input.source_region == last.span.source_region &&
+        if (input.host == last.span.host && input.source_region == last.span.source_region &&
             displacement >= last.span.bytes && displacement <= last.charged &&
             end <= common::checked_add(last.charged, charge, "pinned coalesced capacity") &&
             displacement % std::max<std::size_t>(1, input.alignment) == 0 &&
@@ -402,6 +413,7 @@ std::unique_ptr<StagedInputs> InputPrefetch::stage(const std::vector<InputSpan>&
     }
     for (const auto& run : runs) {
       const auto& input = run.span;
+      if (!input.host) continue;
       for (std::size_t offset = 0; offset < input.bytes;) {
         if (progress) progress();
         auto bytes = input.bytes - offset;
@@ -418,6 +430,20 @@ std::unique_ptr<StagedInputs> InputPrefetch::stage(const std::vector<InputSpan>&
     }
     if (out->timing)
       common::check_cuda(cudaEventRecord(out->timing->stop, transfer_), "finish input transfer");
+    for (const auto& run : runs) {
+      const auto& input = run.span;
+      if (input.host) continue;
+      if (metrics && !out->device_timing) {
+        out->device_timing.emplace();
+        common::check_cuda(cudaEventRecord(out->device_timing->start, transfer_), "start device input alignment");
+      }
+      common::copy_device_to_device_async(const_cast<std::uint8_t*>(out->bases.at(input.key)),
+          input.ptr, input.bytes, transfer_, "align compressed device input");
+      d2d_bytes = common::checked_add(d2d_bytes, input.bytes, "aligned device input bytes");
+      ++d2d_calls;
+    }
+    if (out->device_timing)
+      common::check_cuda(cudaEventRecord(out->device_timing->stop, transfer_), "finish device input alignment");
     out->ready_owner = std::make_shared<StagedInputs::ReadyEvent>();
     // Same-stream consumers already follow these copies. Keep a CPU identity
     // token for split/retry leases; a CUDA event is needed only across streams.

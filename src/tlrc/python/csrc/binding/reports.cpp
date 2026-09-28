@@ -17,6 +17,7 @@ void bind_reports(py::module_& m) {
       .def_readwrite(
           "host_to_device_stage_ms",
           &RunMetrics::host_to_device_stage_ms)
+      .def_readwrite("device_to_device_stage_ms", &RunMetrics::device_to_device_stage_ms)
       .def_readwrite(
           "device_to_host_stage_ms",
           &RunMetrics::device_to_host_stage_ms)
@@ -196,6 +197,8 @@ void bind_reports(py::module_& m) {
       .def_readwrite("host_cgroup_limited", &BatchPlannerReport::host_cgroup_limited)
       .def_readwrite("input_h2d_calls", &BatchPlannerReport::input_h2d_calls)
       .def_readwrite("input_h2d_bytes", &BatchPlannerReport::input_h2d_bytes)
+      .def_readwrite("input_d2d_calls", &BatchPlannerReport::input_d2d_calls)
+      .def_readwrite("input_d2d_bytes", &BatchPlannerReport::input_d2d_bytes)
       .def_readwrite("input_staging_padding_bytes", &BatchPlannerReport::input_staging_padding_bytes)
       .def_readwrite("pageable_staging_copy_bytes", &BatchPlannerReport::pageable_staging_copy_bytes)
       .def_readwrite("pinned_staging_allocation_count", &BatchPlannerReport::pinned_staging_allocation_count)

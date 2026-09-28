@@ -30,10 +30,15 @@ Each key holds one canonical `TLRPK001` container. The adapter uses public TLRC
 serialization/inspection APIs; it does not implement another format parser.
 The GPU codec input and output are device-resident. Building a device container
 includes a small host-generated metadata prefix and device payload assembly;
-KV payload D2H/H2D belongs to LMCache. Restoring a device container creates
-aligned device payload fields because container byte offsets do not guarantee
-nvCOMP pointer alignment. These device-local copies preserve the file format and
-are included in the integration cost. The codec returns a ready device container.
+KV payload D2H/H2D belongs to LMCache. The codec supplies a temporary receive
+view whose starting offset aligns the RAW section when present (otherwise the
+larger encoded section). LMCache owns that tensor and copies the unchanged
+container bytes into it using its normal H2D operation. The adapter borrows
+EXP/SM views from the received blob. The core copies only compressed inputs
+that fail the selected codec's alignment requirements into budgeted GPU staging;
+RAW fields and already-aligned inputs remain borrowed. No persisted padding or
+container offsets change. Alignment copies are included in the integration cost
+and reported as input D2D bytes/calls. The codec returns a ready device container.
 The ordinary Torch allocator's stream tracking retains that output through async
 D2H. On restore, the host retains CPU objects through H2D and codec completion.
 Errors in this hook drain its submitted work before the read context unwinds.

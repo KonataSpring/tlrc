@@ -129,6 +129,7 @@ struct RunMetrics {
   double selection_ms = 0.0;
   double plan_ms = 0.0;
   double host_to_device_stage_ms = 0.0;
+  double device_to_device_stage_ms = 0.0;
   double device_to_host_stage_ms = 0.0;
   double output_alloc_ms = 0.0;
   double python_marshal_ms = 0.0;

@@ -20,6 +20,9 @@ struct InputSpan {
   // coalescing. The displacement of every field must preserve its alignment.
   const void* source_region = nullptr;
   std::size_t alignment = 1;
+  // DEVICE payloads normally remain borrowed. Codec inputs with insufficient
+  // alignment use the same admitted slot lifetime, but never CPU bounce windows.
+  bool device_copy = false;
 };
 
 // A lease is a view, not the physical slot owner. Splitting a lease preserves
@@ -50,6 +53,7 @@ struct StagedInputs {
   cudaStream_t ready_stream = nullptr;
   std::shared_ptr<ReadyEvent> ready_owner;
   std::optional<common::ScopedEventPair> timing;
+  std::optional<common::ScopedEventPair> device_timing;
   std::size_t bytes = 0;
   std::size_t physical_capacity() const;
   ~StagedInputs();
@@ -82,6 +86,8 @@ class InputPrefetch {
   std::size_t pinned_bytes() const;
   std::size_t h2d_calls = 0;
   std::size_t h2d_bytes = 0;
+  std::size_t d2d_calls = 0;
+  std::size_t d2d_bytes = 0;
   std::size_t staging_padding_bytes = 0;
   std::size_t pageable_copy_bytes = 0;
   std::size_t pinned_allocations = 0;

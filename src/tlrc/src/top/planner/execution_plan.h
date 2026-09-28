@@ -2,6 +2,7 @@
 
 #include "top/planner/batch_memory_planner.h"
 #include <deque>
+#include <array>
 #include <map>
 #include "top/planner/plan_types.h"
 #include "nvcomp_codec/common/batched_internal.h"
@@ -18,6 +19,8 @@ struct PartPlan {
   PartAction action = PartAction::COPY;
   DataType input_type = DataType::CHAR;
   std::size_t alignment = 1;
+  bool stage_device_input = false;
+  std::size_t input_alignment = 1;
 };
 
 struct TensorGroup {
@@ -39,6 +42,7 @@ struct CodecRun {
   std::vector<std::size_t> group_ends;
   std::size_t alignment = alignof(std::max_align_t);
   std::size_t io_alignment = 1;
+  std::size_t input_alignment = 1;
   mutable std::map<std::pair<std::size_t, std::size_t>, BatchMemoryEstimateBreakdown> range_estimates;
 };
 
@@ -96,7 +100,8 @@ ExecutionPlan make_execution_plan(const TlrPackageMeta&, const SchedulerOptions&
                                   const std::vector<std::size_t>& staging_bytes = {},
                                   const std::vector<std::uintptr_t>& direct_addresses = {},
                                   const std::vector<std::size_t>& output_staging_bytes = {},
-                                  bool host_compressed_output = false);
+                                  bool host_compressed_output = false,
+                                  const std::vector<std::array<std::uintptr_t, 2>>& device_input_addresses = {});
 
 // One compute batch per reported step; no concurrent compute workers.
 void schedule_execution_rounds(ExecutionPlan&, BatchMemoryOperation operation);

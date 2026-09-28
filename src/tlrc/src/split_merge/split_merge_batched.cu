@@ -56,6 +56,8 @@ struct DeviceSplitTensorDescriptor {
   int64_t strides[TensorLayout::kMaxRank]{};
   int64_t storage_offset = 0;
   int is_contiguous = 0;
+  int64_t inner_run = 1;
+  std::uint32_t alignment_elements = 0;
   int64_t numel = 0;
 };
 
@@ -68,6 +70,8 @@ struct DeviceMergeTensorDescriptor {
   int64_t strides[TensorLayout::kMaxRank]{};
   int64_t storage_offset = 0;
   int is_contiguous = 0;
+  int64_t inner_run = 1;
+  std::uint32_t alignment_elements = 0;
   int64_t numel = 0;
 };
 
@@ -105,6 +109,12 @@ __device__ __forceinline__ int64_t offset_for_linear(const DescT& d, int64_t lin
 template <typename Desc>
 struct ClusterIndex {
   const Desc& desc;
+  std::uint32_t alignment_elements;
+  __device__ explicit ClusterIndex(const Desc& value)
+      : desc(value), alignment_elements(value.alignment_elements) {}
+  __device__ __forceinline__ bool contiguous_group(int64_t start, int count) const {
+    return desc.is_contiguous || (desc.inner_run >= count && start % desc.inner_run <= desc.inner_run - count);
+  }
   __device__ __forceinline__ int64_t offset(int64_t linear) const {
     return offset_for_linear(desc, linear);
   }
@@ -123,7 +133,8 @@ __global__ void split_batched_cluster_kernel(
       tile.count - local < Format::kWidth ? tile.count - local : Format::kWidth);
   split_cluster<Format>(
       static_cast<const typename Format::StorageType*>(d.input),
-      ClusterIndex<DeviceSplitTensorDescriptor>{d}, d.is_contiguous != 0,
+      ClusterIndex<DeviceSplitTensorDescriptor>{d},
+      ClusterIndex<DeviceSplitTensorDescriptor>{d}.contiguous_group(tile.start + local, count),
       tile.start + local, count, d.exp, d.sm);
 }
 
@@ -140,7 +151,8 @@ __global__ void merge_batched_cluster_kernel(
       tile.count - local < Format::kWidth ? tile.count - local : Format::kWidth);
   merge_cluster<Format>(
       d.exp, d.sm, static_cast<typename Format::StorageType*>(d.output),
-      ClusterIndex<DeviceMergeTensorDescriptor>{d}, d.is_contiguous != 0,
+      ClusterIndex<DeviceMergeTensorDescriptor>{d},
+      ClusterIndex<DeviceMergeTensorDescriptor>{d}.contiguous_group(tile.start + local, count),
       tile.start + local, count);
 }
 
@@ -275,6 +287,9 @@ void split_tensors_cuda_batched(
         d.rank = t.layout.rank == 0 ? 1 : t.layout.rank;
         d.storage_offset = t.layout.storage_offset;
         d.is_contiguous = t.layout.is_contiguous ? 1 : 0;
+        const auto access = describe_layout_access(t.layout);
+        d.inner_run = access.inner_run;
+        d.alignment_elements = access.alignment_elements;
         d.numel = numel;
         for (int i = 0; i < TensorLayout::kMaxRank; ++i) {
           d.sizes[i] = t.layout.sizes[i];
@@ -388,6 +403,9 @@ void merge_tensors_cuda_batched(
         d.rank = t.layout.rank == 0 ? 1 : t.layout.rank;
         d.storage_offset = t.layout.storage_offset;
         d.is_contiguous = t.layout.is_contiguous ? 1 : 0;
+        const auto access = describe_layout_access(t.layout);
+        d.inner_run = access.inner_run;
+        d.alignment_elements = access.alignment_elements;
         d.numel = numel;
         for (int i = 0; i < TensorLayout::kMaxRank; ++i) {
           d.sizes[i] = t.layout.sizes[i];

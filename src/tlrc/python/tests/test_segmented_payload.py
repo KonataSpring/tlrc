@@ -187,3 +187,38 @@ def test_invalid_package_rejected_before_file_overwrite(invalid, tmp_path):
     assert path.read_bytes() == b"preserve"
     with pytest.raises((ValueError, RuntimeError)):
         tlrc.decode(package)
+
+@pytest.mark.parametrize("prefetch", [0, 1])
+@pytest.mark.parametrize("mode", ["exp", "both"])
+def test_mixed_host_and_unaligned_device_budget(prefetch, mode):
+    source = {f"tensor{i}": torch.full((65537,), i, dtype=torch.bfloat16, device="cuda")
+              for i in range(8)}
+    flat = tlrc.encode(source, compression_mode=mode).package
+    sections, host_bytes = segments_for(flat, "mixed")
+    for segments in sections:
+        for segment in segments:
+            if segment.buffer.is_cuda:
+                storage = torch.empty(segment.buffer.numel() + 1, dtype=torch.uint8, device="cuda")
+                view = storage[1:]
+                view.copy_(segment.buffer)
+                segment.buffer = view
+    package = tlrc.TlrPackage(flat.meta, exp_segments=sections[0], sm_segments=sections[1])
+    del flat, sections
+    gc.collect()
+    scheduler = make_scheduler()
+    scheduler.batch_memory_fraction = 1e-8
+    scheduler.enable_input_prefetch = prefetch
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    scheduler.external_stream = stream.cuda_stream
+    result = tlrc.decode(package, scheduler=scheduler, generate_report=True)
+    assert_selected_equal(source, result.entries)
+    report = result.report.batch_planner
+    assert report.executed_batch_count == len(source)
+    assert report.input_h2d_bytes == host_bytes
+    assert report.input_d2d_bytes > 0
+    assert report.staging_peak_bytes > 0
+    selected = {name: tensor for name, tensor in source.items() if name in ("tensor1", "tensor4")}
+    result = tlrc.decode(package, scheduler=scheduler,
+        selection={"tensor_names": list(selected), "decompress_all": False})
+    assert_selected_equal(selected, result.entries)

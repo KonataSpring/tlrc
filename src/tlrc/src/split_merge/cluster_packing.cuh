@@ -52,18 +52,10 @@ struct ClusterField {
 
   // Read once into zero-initialized words. Odd-sized fields and partial bytes
   // use exact byte accesses, without reading outside the canonical field.
-  __device__ __forceinline__ void read(const std::uint8_t* src, int bytes) {
-    if constexpr (kBytes == 8 || kBytes == 16) {
-      if (bytes == kBytes && reinterpret_cast<std::uintptr_t>(src) % kBytes == 0) {
-        if constexpr (kBytes == 16) {
-          const auto v = load_u128_aligned(src);
-          words[0] = v.x; words[1] = v.y; words[2] = v.z; words[3] = v.w;
-        } else {
-          const auto v = load_u64_aligned(src);
-          words[0] = v.x; words[1] = v.y;
-        }
-        return;
-      }
+  __device__ __forceinline__ void read(const std::uint8_t* src, int bytes, std::uintptr_t stride_mask = 0) {
+    if (bytes == kBytes) {
+      read_exact_words<kBytes>(src, words, stride_mask);
+      return;
     }
 #pragma unroll
     for (int i = 0; i < kBytes; ++i) {
@@ -71,16 +63,10 @@ struct ClusterField {
     }
   }
 
-  __device__ __forceinline__ void write(std::uint8_t* dst, int bytes) const {
-    if constexpr (kBytes == 8 || kBytes == 16) {
-      if (bytes == kBytes && reinterpret_cast<std::uintptr_t>(dst) % kBytes == 0) {
-        if constexpr (kBytes == 16) {
-          store_u128_aligned(dst, make_uint4(words[0], words[1], words[2], words[3]));
-        } else {
-          store_u64_aligned(dst, make_uint2(words[0], words[1]));
-        }
-        return;
-      }
+  __device__ __forceinline__ void write(std::uint8_t* dst, int bytes, std::uintptr_t stride_mask = 0) const {
+    if (bytes == kBytes) {
+      write_exact_words<kBytes>(dst, words, stride_mask);
+      return;
     }
 #pragma unroll
     for (int i = 0; i < kBytes; ++i) {
@@ -124,7 +110,8 @@ __device__ __forceinline__ void split_byte_aligned_cluster(
   constexpr int sm_bytes = Format::kSmBits / 8;
   auto* exp_dst = exp + static_cast<std::size_t>(start);
   auto* sm_dst = sm + static_cast<std::size_t>(start) * sm_bytes;
-  if (contiguous && count == Format::kWidth) {
+  if (contiguous && count == Format::kWidth &&
+      (index.alignment_elements * sizeof(Storage)) % 16 == 0) {
     const auto* ptr = input + index.offset(start);
     if constexpr (Format::kSmBits == 8) {
       if (can_vectorize_bf16_split(ptr, exp_dst, sm_dst)) {
@@ -144,6 +131,31 @@ __device__ __forceinline__ void split_byte_aligned_cluster(
         return;
       }
     }
+  }
+  if (count == Format::kWidth) {
+    std::uint32_t raw[4]{};
+    if (contiguous) {
+      read_exact_words<16>(reinterpret_cast<const std::uint8_t*>(input + index.offset(start)), raw, index.alignment_elements * sizeof(Storage));
+    } else {
+#pragma unroll
+      for (int i = 0; i < Format::kWidth; ++i) {
+        raw[i / (4 / sizeof(Storage))] |= std::uint32_t(input[index.offset(start + i)]) <<
+            (i % (4 / sizeof(Storage)) * sizeof(Storage) * 8);
+      }
+    }
+    const auto value = make_uint4(raw[0], raw[1], raw[2], raw[3]);
+    if constexpr (Format::kSmBits == 8) {
+      const auto fields = split_bf16_pack8(value);
+      const std::uint32_t e[2] = {fields.exp.x, fields.exp.y};
+      const std::uint32_t r[2] = {fields.sm.x, fields.sm.y};
+      write_exact_words<8>(exp_dst, e); write_exact_words<8>(sm_dst, r);
+    } else {
+      const auto fields = split_fp32_pack4(value);
+      const std::uint32_t e[1] = {fields.exp};
+      const std::uint32_t r[3] = {fields.sm0, fields.sm1, fields.sm2};
+      write_exact_words<4>(exp_dst, e); write_exact_words<12>(sm_dst, r);
+    }
+    return;
   }
 #pragma unroll
   for (int i = 0; i < Format::kWidth; ++i) {
@@ -173,7 +185,8 @@ __device__ __forceinline__ void merge_byte_aligned_cluster(
   constexpr int sm_bytes = Format::kSmBits / 8;
   const auto* exp_src = exp + static_cast<std::size_t>(start);
   const auto* sm_src = sm + static_cast<std::size_t>(start) * sm_bytes;
-  if (contiguous && count == Format::kWidth) {
+  if (contiguous && count == Format::kWidth &&
+      (index.alignment_elements * sizeof(Storage)) % 16 == 0) {
     auto* ptr = output + index.offset(start);
     if constexpr (Format::kSmBits == 8) {
       if (can_vectorize_bf16_merge(exp_src, sm_src, ptr)) {
@@ -190,6 +203,29 @@ __device__ __forceinline__ void merge_byte_aligned_cluster(
         return;
       }
     }
+  }
+  if (count == Format::kWidth) {
+    std::uint32_t e[(Format::kExpBytes + 3) / 4]{};
+    std::uint32_t r[(Format::kSmBytes + 3) / 4]{};
+    read_exact_words<Format::kExpBytes>(exp_src, e);
+    read_exact_words<Format::kSmBytes>(sm_src, r);
+    uint4 value;
+    if constexpr (Format::kSmBits == 8) {
+      value = merge_bf16_pack8(make_uint2(e[0], e[1]), make_uint2(r[0], r[1]));
+    } else {
+      value = merge_fp32_pack4(e[0], r[0], r[1], r[2]);
+    }
+    const std::uint32_t raw[4] = {value.x, value.y, value.z, value.w};
+    if (contiguous) {
+      write_exact_words<16>(reinterpret_cast<std::uint8_t*>(output + index.offset(start)), raw, index.alignment_elements * sizeof(Storage));
+    } else {
+#pragma unroll
+      for (int i = 0; i < Format::kWidth; ++i) {
+        output[index.offset(start + i)] = static_cast<Storage>(raw[i / (4 / sizeof(Storage))] >>
+            (i % (4 / sizeof(Storage)) * sizeof(Storage) * 8));
+      }
+    }
+    return;
   }
 #pragma unroll
   for (int i = 0; i < Format::kWidth; ++i) {
@@ -227,9 +263,12 @@ __device__ __forceinline__ void split_cluster(
     auto* exp_dst = exp + static_cast<std::size_t>(start / width) * Format::kExpBytes;
     auto* sm_dst = sm + static_cast<std::size_t>(start / width) * Format::kSmBytes;
     const auto* ptr = input + index.offset(start);
-    if (contiguous && count == width && reinterpret_cast<std::uintptr_t>(ptr) % raw_bytes == 0) {
+    if (contiguous && count == width &&
+        ((reinterpret_cast<std::uintptr_t>(ptr) |
+          (index.alignment_elements * sizeof(Storage))) % (sizeof(Storage) * 2) == 0)) {
       ClusterField<sizeof(Storage) * 8, width> raw;
-      raw.read(reinterpret_cast<const std::uint8_t*>(ptr), raw_bytes);
+      raw.read(reinterpret_cast<const std::uint8_t*>(ptr), raw_bytes,
+          index.alignment_elements * sizeof(Storage));
 #pragma unroll
       for (int i = 0; i < width; ++i) fields.put(i, raw.get(i));
       // Keep complete-field stores in the full-group branch so their byte counts
@@ -240,7 +279,7 @@ __device__ __forceinline__ void split_cluster(
     }
 #pragma unroll
     for (int i = 0; i < width; ++i) {
-      if (i < count) fields.put(i, input[index.offset(start + i)]);
+      if (i < count) fields.put(i, contiguous ? ptr[i] : input[index.offset(start + i)]);
     }
     fields.exp.write(exp_dst, (count * Format::kExponentBits + 7) / 8);
     fields.sm.write(sm_dst, (count * Format::kSmBits + 7) / 8);
@@ -265,15 +304,21 @@ __device__ __forceinline__ void merge_cluster(
     fields.sm.read(sm + static_cast<std::size_t>(start / width) * Format::kSmBytes,
         (count * Format::kSmBits + 7) / 8);
     auto* ptr = output + index.offset(start);
-    if (contiguous && count == width && reinterpret_cast<std::uintptr_t>(ptr) % raw_bytes == 0) {
+    if (contiguous && count == width &&
+        ((reinterpret_cast<std::uintptr_t>(ptr) |
+          (index.alignment_elements * sizeof(Storage))) % (sizeof(Storage) * 2) == 0)) {
       ClusterField<sizeof(Storage) * 8, width> raw;
 #pragma unroll
       for (int i = 0; i < width; ++i) raw.put(i, fields.get(i));
-      raw.write(reinterpret_cast<std::uint8_t*>(ptr), raw_bytes);
+      raw.write(reinterpret_cast<std::uint8_t*>(ptr), raw_bytes,
+          index.alignment_elements * sizeof(Storage));
     } else {
 #pragma unroll
       for (int i = 0; i < width; ++i) {
-        if (i < count) output[index.offset(start + i)] = fields.get(i);
+        if (i < count) {
+          if (contiguous) ptr[i] = fields.get(i);
+          else output[index.offset(start + i)] = fields.get(i);
+        }
       }
     }
   }

@@ -81,6 +81,12 @@ struct StridedIndex {
   int64_t strides[N];
   int64_t storage_offset;
   bool is_contig;
+  int64_t inner_run;
+  std::uint32_t alignment_elements;
+
+  __device__ __forceinline__ bool contiguous_group(int64_t start, int count) const {
+    return is_contig || (inner_run >= count && start % inner_run <= inner_run - count);
+  }
 
   __device__ __forceinline__ int64_t offset(int64_t linear) const {
     if (is_contig) return storage_offset + linear;
@@ -100,6 +106,9 @@ StridedIndex<N> make_indexer(const TensorLayout& layout) {
   StridedIndex<N> ix{};
   ix.storage_offset = layout.storage_offset;
   ix.is_contig = layout.is_contiguous;
+  const auto access = split_merge::describe_layout_access(layout);
+  ix.inner_run = access.inner_run;
+  ix.alignment_elements = access.alignment_elements;
   for (int i = 0; i < N; ++i) {
     ix.sizes[i] = (i < layout.rank) ? layout.sizes[i] : 1;
     ix.strides[i] = (i < layout.rank) ? layout.strides[i] : 1;
@@ -117,7 +126,7 @@ __global__ void pack_cluster_kernel(
   const int count = static_cast<int>(
       numel - start < Format::kWidth ? numel - start : Format::kWidth);
   split_merge::split_cluster<Format>(
-      input, index, index.is_contig, start, count, exp, sm);
+      input, index, index.contiguous_group(start, count), start, count, exp, sm);
 }
 
 template <typename Format, int N>
@@ -130,7 +139,7 @@ __global__ void unpack_cluster_kernel(
   const int count = static_cast<int>(
       numel - start < Format::kWidth ? numel - start : Format::kWidth);
   split_merge::merge_cluster<Format>(
-      exp, sm, output, index, index.is_contig, start, count);
+      exp, sm, output, index, index.contiguous_group(start, count), start, count);
 }
 
 template <int N>
