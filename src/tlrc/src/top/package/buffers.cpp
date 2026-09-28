@@ -112,7 +112,8 @@ OwnedBuffer allocate_package_payload_buffer(
     MemoryLocation location,
     cudaStream_t stream,
     int gpu,
-    bool stream_ordered_device_allocation) {
+    bool stream_ordered_device_allocation,
+    bool pinned_host) {
   if (allocator) {
     OwnedBuffer out = allocator(kind, bytes, location);
     validate_external_package_buffer(out, bytes, location, gpu);
@@ -128,7 +129,7 @@ OwnedBuffer allocate_package_payload_buffer(
                : common::allocate_device_buffer(bytes);
   }
   if (location == MemoryLocation::HOST) {
-    return common::allocate_host_buffer(bytes, false);
+    return common::allocate_host_buffer(bytes, pinned_host);
   }
   common::throw_invalid("unsupported package payload buffer location");
 }

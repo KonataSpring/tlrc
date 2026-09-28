@@ -32,8 +32,9 @@ InternalSplitCompressPlan make_split_compress_plan(
     validate_tensor_compression_mode(mode, view.precision);
     if (uses_split(mode)) {
       const auto enc = split_encoding_for_precision(view.precision);
-      task.exp_logical_bytes = enc.exp_bytes(view.layout.numel());
-      task.sm_logical_bytes = enc.sm_bytes(view.layout.numel());
+      const auto numel = view.layout.numel();
+      task.exp_logical_bytes = enc.exp_bytes(numel);
+      task.sm_logical_bytes = enc.sm_bytes(numel);
     }
 
     plan.tasks.push_back(std::move(task));

@@ -99,6 +99,24 @@ __global__ void low_level_pack_payload_kernel(
 
 }  // namespace
 
+std::size_t pack_scan_workspace_bytes(std::size_t subchunk_count, cudaStream_t stream) {
+  if (subchunk_count == 0) return 0;
+  if (subchunk_count > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+    throw_invalid("LOW_LEVEL GPU pack exceeds CUB item limit");
+  std::size_t bytes = 0;
+  check_cuda(cub::DeviceScan::ExclusiveSum(nullptr, bytes,
+      static_cast<std::size_t*>(nullptr), static_cast<std::size_t*>(nullptr),
+      static_cast<int>(subchunk_count), stream), "CUB pack scan workspace query failed");
+  return bytes;
+}
+
+std::size_t low_level_pack_subchunk_workspace_bound_bytes(std::size_t subchunk_count) {
+  if (subchunk_count <= 1) return 0; // Production packs a single subchunk by direct copy.
+  return checked_size_add(checked_size_mul(subchunk_count, 2 * sizeof(std::size_t),
+      "LOW_LEVEL pack aligned size/prefix bytes"), pack_scan_workspace_bytes(subchunk_count, nullptr),
+      "LOW_LEVEL pack workspace bytes");
+}
+
 void launch_low_level_gpu_pack_async(
     const std::vector<LowLevelPackTensorDescriptor>& host_tensor_descs,
     const DeviceBuffer& d_chunk_output_ptrs, const DeviceBuffer& d_chunk_output_sizes,
@@ -163,13 +181,7 @@ void launch_low_level_gpu_pack_async(
       payload_alignment);
   check_cuda(cudaGetLastError(), "LOW_LEVEL pack aligned-size kernel launch failed");
 
-  std::size_t cub_temp_bytes = 0;
-  check_cuda(
-      cub::DeviceScan::ExclusiveSum(nullptr, cub_temp_bytes,
-                                    static_cast<std::size_t*>(ws.d_aligned_chunk_sizes.buf.ptr),
-                                    static_cast<std::size_t*>(ws.d_chunk_prefix_offsets.buf.ptr),
-                                    static_cast<int>(subchunk_count), stream),
-      "CUB temp query failed for LOW_LEVEL pack prefix scan");
+  auto cub_temp_bytes = pack_scan_workspace_bytes(subchunk_count, stream);
   if (cub_temp_bytes > ws.cub_temp_bytes) {
     record_scratch_allocation(scratch_stats, cub_temp_bytes);
     record_scratch_free(scratch_stats, ws.cub_temp_bytes);

@@ -9,6 +9,7 @@ constexpr std::uint8_t kBoundSourceNone = 0;
 constexpr std::uint8_t kBoundSourceLowLevel = 2;
 struct CompressOutputBoundEstimate {
   std::vector<std::size_t> bytes;
+  std::vector<std::size_t> intermediate_bytes;
   std::vector<std::uint8_t> sources;
 };
 inline CompressOutputBoundEstimate estimate_compress_output_bound_details(
@@ -18,14 +19,16 @@ inline CompressOutputBoundEstimate estimate_compress_output_bound_details(
   nvcomp_codec::resolve_batched_codec_backend_checked(make_planner_batched_opts(opts, scheduler));
   CompressOutputBoundEstimate out;
   out.bytes.resize(tasks.size());
+  out.intermediate_bytes.resize(tasks.size());
   out.sources.assign(tasks.size(), kBoundSourceNone);
-  std::unordered_map<std::size_t, std::size_t> cache;
+  std::unordered_map<std::size_t, nvcomp_codec::low_level::TensorOutputBounds> cache;
   for (std::size_t i = 0; i < tasks.size(); ++i) {
     const auto bytes = tasks[i].exp_logical_bytes;
     if (!bytes) continue;
-    auto entry = cache.emplace(bytes, 0);
-    if (entry.second) entry.first->second = nvcomp_codec::low_level_packed_tensor_bound_bytes(opts, bytes);
-    out.bytes[i] = entry.first->second;
+    auto entry = cache.try_emplace(bytes);
+    if (entry.second) entry.first->second = nvcomp_codec::low_level::tensor_output_bounds(opts, bytes);
+    out.bytes[i] = entry.first->second.packed_bytes;
+    out.intermediate_bytes[i] = entry.first->second.intermediate_bytes;
     out.sources[i] = kBoundSourceLowLevel;
   }
   return out;

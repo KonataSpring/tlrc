@@ -25,20 +25,18 @@ struct PendingBatchedDecompressionImpl;
 namespace tlrc::nvcomp_codec::low_level {
 
 std::size_t low_level_chunk_count_for_bytes(std::size_t bytes, std::size_t chunk_size);
-std::size_t low_level_packed_tensor_bound_bytes(
-    const CodecOptions& opts,
-    std::size_t uncompressed_bytes);
+struct TensorOutputBounds {
+  std::size_t packed_bytes = 0;
+  std::size_t intermediate_bytes = 0;
+};
+TensorOutputBounds tensor_output_bounds(const CodecOptions& opts, std::size_t uncompressed_bytes);
 std::size_t low_level_packed_header_bytes(std::size_t num_subchunks);
-std::size_t low_level_intermediate_chunk_slab_bound_bytes(
-    const CodecOptions& opts,
-    std::size_t uncompressed_bytes);
-std::size_t low_level_pack_workspace_bound_bytes(
-    std::size_t tensor_count,
-    std::size_t subchunk_count);
 std::size_t low_level_pack_tensor_workspace_bound_bytes(
     std::size_t tensor_count);
 std::size_t low_level_pack_subchunk_workspace_bound_bytes(
     std::size_t subchunk_count);
+// Size-only CUB query; no data kernel or device allocation is submitted.
+std::size_t pack_scan_workspace_bytes(std::size_t subchunk_count, cudaStream_t stream);
 
 struct LowLevelPackTensorDescriptor {
   std::uint8_t* output = nullptr;
@@ -188,11 +186,8 @@ using low_level::launch_compress_device_buffers_batched_low_level;
 using low_level::launch_decompress_device_buffers_batched_low_level;
 using low_level::launch_low_level_gpu_pack_async;
 using low_level::low_level_chunk_count_for_bytes;
-using low_level::low_level_intermediate_chunk_slab_bound_bytes;
-using low_level::low_level_pack_workspace_bound_bytes;
 using low_level::low_level_pack_tensor_workspace_bound_bytes;
 using low_level::low_level_pack_subchunk_workspace_bound_bytes;
 using low_level::low_level_packed_header_bytes;
-using low_level::low_level_packed_tensor_bound_bytes;
 
 } // namespace tlrc::nvcomp_codec

@@ -47,11 +47,10 @@ EncodeResult compress_copy_only(const EncodeRequest& req) {
   common::StreamExceptionSyncGuard guard(main.stream);
   bool device_work = false;
   const auto allocate = [&](PackagePayloadKind part, std::size_t bytes) {
-    if (req.output_location == MemoryLocation::HOST && !req.package_buffer_allocator)
-      return common::allocate_host_buffer(bytes, req.scheduler_opts.pinned_host_outputs != 0);
     return package::allocate_package_payload_buffer(req.package_buffer_allocator, part, bytes,
                                                     req.output_location, main.stream,
-                                                    req.split_merge_opts.gpu, true);
+                                                    req.split_merge_opts.gpu, true,
+                                                    req.scheduler_opts.pinned_host_outputs != 0);
   };
   if (req.output_location == MemoryLocation::DEVICE && !req.package_buffer_allocator) {
     MemoryBudget memory(req.split_merge_opts.gpu);

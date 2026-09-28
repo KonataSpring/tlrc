@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <string>
 #include <array>
+#include <utility>
 
 namespace tlrc::top::planner {
 
@@ -227,16 +228,13 @@ BatchMemoryEstimateBreakdown make_compress_breakdown(
       out.exp_tmp_bytes,
       out.sm_tmp_bytes);
   if (uses_low_level) {
-    const std::size_t pack_workspace_bytes =
-        nvcomp_codec::low_level_pack_workspace_bound_bytes(
-            stats.active_count,
-            stats.chunk_count);
     const std::size_t pack_tensor_workspace_bytes =
-        nvcomp_codec::low_level_pack_tensor_workspace_bound_bytes(
-            stats.active_count);
+        stats.chunk_count > 1
+            ? nvcomp_codec::low_level_pack_tensor_workspace_bound_bytes(stats.active_count) : 0;
     const std::size_t pack_subchunk_workspace_bytes =
-        nvcomp_codec::low_level_pack_subchunk_workspace_bound_bytes(
-            stats.chunk_count);
+        query_planner_pack_workspace_bytes_cached(planner, stats.chunk_count);
+    const std::size_t pack_workspace_bytes = common::checked_add(
+        pack_tensor_workspace_bytes, pack_subchunk_workspace_bytes, "LOW_LEVEL pack workspace bytes");
     const std::size_t intermediate_slab_bytes =
         stats.intermediate_chunk_slab_bound_bytes;
     if (planner.scheduler_opts.workspace_reuse != 0) {
@@ -400,24 +398,15 @@ BatchMemoryPlanner make_batch_memory_planner(
   planner.scheduler_opts = scheduler_opts;
   planner.tasks = tasks;
   if (compress) {
-    const CompressOutputBoundEstimate output_bounds =
+    auto output_bounds =
         estimate_compress_output_bound_details(
             tasks,
             codec_opts,
             scheduler_opts,
             stream);
-    planner.compress_output_bound_bytes = output_bounds.bytes;
-    planner.compress_output_bound_sources = output_bounds.sources;
-    planner.intermediate_slab_bounds.resize(tasks.size());
-    std::unordered_map<std::size_t, std::size_t> per_size;
-    for (std::size_t i = 0; i < tasks.size(); ++i) {
-      if (!(output_bounds.sources[i] & kBoundSourceLowLevel)) continue;
-      const auto bytes = tasks[i].exp_logical_bytes;
-      auto entry = per_size.emplace(bytes, 0);
-      if (entry.second)
-        entry.first->second = nvcomp_codec::low_level_intermediate_chunk_slab_bound_bytes(codec_opts, bytes);
-      planner.intermediate_slab_bounds[i] = entry.first->second;
-    }
+    planner.compress_output_bound_bytes = std::move(output_bounds.bytes);
+    planner.compress_output_bound_sources = std::move(output_bounds.sources);
+    planner.intermediate_slab_bounds = std::move(output_bounds.intermediate_bytes);
   }
   return planner;
 }

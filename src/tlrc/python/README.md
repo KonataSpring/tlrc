@@ -847,6 +847,8 @@ idle incompatible windows and reject late returns. `shutdown_workspace_pool()` c
 both caches. No final package payload is cached or aliased to an input window.
 `pinned_host_outputs` remains a separate, default-off choice for final
 library-owned CPU package payloads. It does not control pinned input staging.
+The native package allocator applies this policy in both NONE and encoded modes;
+external buffers keep their allocator-provided memory type.
 When `destination_allocator` supplies output segments, that allocator owns their
 memory type; LMCache's pinned blob allocation does not require this flag.
 Task arenas, input slots and RAW temporaries may reuse up to 50% larger cached

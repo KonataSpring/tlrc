@@ -47,7 +47,9 @@ add_executable(tlrc_split_merge_tests
 target_link_libraries(tlrc_split_merge_tests PRIVATE tlrc::split_merge GTest::gtest)
 tlrc_register_tests(tlrc_split_merge_tests)
 
-add_executable(tlrc_core_tests test_main.cpp test_public_contract.cpp test_tensor_operations.cpp)
+add_executable(tlrc_core_tests test_main.cpp test_public_contract.cpp
+  test_tensor_operations.cpp test_planner.cpp test_payload_allocation.cpp)
+target_include_directories(tlrc_core_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 target_link_libraries(tlrc_core_tests PRIVATE tlrc::core GTest::gtest)
 tlrc_register_tests(tlrc_core_tests)
 

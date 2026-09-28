@@ -3,6 +3,7 @@
 #include "common/common_internal.h"
 #include "nvcomp_codec/common/batched_error.h"
 #include "nvcomp_codec/low_level/size_queries.h"
+#include "nvcomp_codec/low_level/batched_state.h"
 #include "top/planner/batch_memory_planner.h"
 #include "top/planner/planner_cache.h"
 
@@ -11,6 +12,17 @@
 #include <string>
 
 namespace tlrc::top::planner {
+
+inline std::size_t query_planner_pack_workspace_bytes_cached(
+    const BatchMemoryPlanner& planner, std::size_t num_chunks) {
+  if (num_chunks <= 1) return 0;
+  const auto key = std::string("pack_subchunk:") + std::to_string(num_chunks);
+  const auto found = planner.workspace_cache.find(key);
+  if (found != planner.workspace_cache.end()) return found->second;
+  const auto bytes = nvcomp_codec::low_level::low_level_pack_subchunk_workspace_bound_bytes(num_chunks);
+  planner.workspace_cache.emplace(key, bytes);
+  return bytes;
+}
 
 inline std::size_t query_planner_compress_temp_bytes(
     const CodecOptions& opts,

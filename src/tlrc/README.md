@@ -88,9 +88,29 @@ segment-coverage checks and inherit the backing view's validated location.
 Decode validation returns one per-call preparation containing the selected plan,
 checked payload spans and output locations. Execution consumes that preparation
 without another plan-cache lookup, output-index map or pointer classification.
-The prepared template retains immutable metadata; borrowed buffers remain owned
-by the caller until synchronous completion. Replacing package buffers requires
-fresh validation, with no cross-request pointer cache.
+The caller retains immutable request metadata and borrowed buffers until synchronous
+completion. Selection is resolved against the current metadata before each cache
+lookup; current names, layer names, tensor indices and output views are bound per
+call. The prepared-template LRU matches only the ordered selected descriptor
+structure, with a fingerprint followed by exact comparison. Equivalent name,
+layer and index selections, renamed tensors and independently created metadata
+can share a template. Unselected tensors, object addresses and inactive layout
+axes do not participate in matching. The cache retains at most 128 entries and
+8 MiB of template/task/sidecar storage, with bounded entry overhead; oversized
+templates are used without retention. Eviction does not invalidate active handles.
+Templates contain no codec execution state, GPU pointers or available-memory
+snapshot. The current package's codec options and runtime resources still drive
+execution planning; payload/output validation and nvCOMP checks run on every call.
+Per-operation plans cache transform workspace bounds and query the
+packed/intermediate codec output bounds together for each distinct input size.
+Split descriptor allocations are accounted independently of retained codec
+workspace. CUB pack-scan storage uses the same size-only query as execution,
+cached per chunk count; restore plans do not reserve final package assembly.
+
+`src/top/package/buffers.*` owns final payload allocation policy. Caller allocators
+take precedence; library-owned HOST payloads follow `pinned_host_outputs` in both
+NONE and encoded modes. Input windows and transform temporaries retain their
+separate allocation and lifetime rules.
 
 The native dependency direction is `top -> codec / split_merge / common`.
 Codec and split/merge do not call one another or include private `top/` headers.

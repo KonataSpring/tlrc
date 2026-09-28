@@ -818,6 +818,7 @@ PackageLoadResult load_device_staged_container(
         MemoryLocation::DEVICE,
         stream,
         opts.gpu,
+        false,
         false);
     package.sm_payload = top::package::allocate_package_payload_buffer(
         opts.package_buffer_allocator,
@@ -826,6 +827,7 @@ PackageLoadResult load_device_staged_container(
         MemoryLocation::DEVICE,
         stream,
         opts.gpu,
+        false,
         false);
     if (collect_io_metrics) {
       result.device_alloc_ms += common::wall_elapsed_ms(

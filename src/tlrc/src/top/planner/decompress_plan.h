@@ -4,6 +4,9 @@
 namespace tlrc::top::planner {
 struct PreparedDecompressPlanHandle {
   std::shared_ptr<const PreparedDecompressPlanTemplate> plan;
+  // Current selection/identity, never retained by the structural cache. The
+  // request metadata stays immutable through binding and synchronous execution.
+  std::vector<const TensorPartDescriptor*> selected_descs;
   double selection_ms = 0.0;
 };
 PreparedDecompressPlanHandle get_prepared_decompress_plan(

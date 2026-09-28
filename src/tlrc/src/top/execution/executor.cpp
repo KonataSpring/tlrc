@@ -375,12 +375,11 @@ EncodeResult compress_tensors(const EncodeRequest& req) {
         out.owner = std::move(buffer);
         return out;
       }
-      if (location == MemoryLocation::HOST && !req.package_buffer_allocator)
-        return common::allocate_host_buffer(bytes, req.scheduler_opts.pinned_host_outputs != 0);
       const auto allocator = location == req.output_location ? req.package_buffer_allocator : PackageBufferAllocator{};
       return top::package::allocate_package_payload_buffer(allocator, part,
                                                            bytes, location, main.stream,
-                                                           req.split_merge_opts.gpu, true);
+                                                           req.split_merge_opts.gpu, true,
+                                                           req.scheduler_opts.pinned_host_outputs != 0);
     } catch (const std::exception& error) {
       throw std::runtime_error(memory.diagnostic(bytes, part == PackagePayloadKind::EXP
                                                             ? "EXP payload allocation"

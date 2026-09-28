@@ -55,32 +55,35 @@ BatchPlan make_batch(const ExecutionPlan& plan, std::size_t run_index,
     batch.staging_bytes = add(batch.staging_bytes, plan.groups[group].staging_bytes);
     output_bytes = add(output_bytes, plan.groups[group].output_staging_bytes);
     if (batch.groups.size() > 1 && plan.groups[group].split)
-      transform_bytes = add(transform_bytes, split_merge::batched_transform_workspace_bound(
-                                                 plan.groups[group].descriptor.layout.numel()));
+      transform_bytes = add(transform_bytes, plan.groups[group].transform_workspace_bytes);
   }
   auto& memory = batch.range.breakdown;
-  const auto before = memory.variable_bytes;
   if (run.planner.operation == BatchMemoryOperation::COMPRESS) {
     memory.split_phase_bytes = add(memory.exp_tmp_bytes, transform_bytes);
     memory.variable_bytes = std::max({memory.split_phase_bytes, memory.codec_phase_bytes,
                                       memory.pack_phase_bytes, memory.compact_phase_bytes});
+    // Split descriptors are transient, even if a larger codec workspace hides
+    // them under the absolute peak. A reused session still owns that workspace
+    // while split runs, so its capacity cannot pay for descriptor allocations.
+    memory.non_workspace_variable_bytes =
+        std::max(memory.non_workspace_variable_bytes, memory.split_phase_bytes);
   } else {
     // No split during restore. Merge uploads may coexist with retained codec
     // workspace, so include their bound in the restore codec/merge phase.
     memory.split_phase_bytes = 0;
     memory.codec_phase_bytes = add(memory.codec_phase_bytes, transform_bytes);
     memory.variable_bytes = memory.codec_phase_bytes;
+    memory.non_workspace_variable_bytes = add(memory.non_workspace_variable_bytes, transform_bytes);
   }
-  memory.non_workspace_variable_bytes =
-      add(memory.non_workspace_variable_bytes, memory.variable_bytes - before);
   // Staging is conservatively included in every batch phase; runtime releases
   // it after the last reader. Host inputs are no longer staged before planning.
+  const auto staging = add(batch.staging_bytes, output_bytes);
   for (auto* phase : {&memory.split_phase_bytes, &memory.codec_phase_bytes,
                       &memory.pack_phase_bytes, &memory.compact_phase_bytes})
-    if (*phase) *phase = add(*phase, add(batch.staging_bytes, output_bytes));
-  memory.variable_bytes = add(memory.variable_bytes, add(batch.staging_bytes, output_bytes));
+    if (*phase) *phase = add(*phase, staging);
+  memory.variable_bytes = add(memory.variable_bytes, staging);
   memory.non_workspace_variable_bytes =
-      add(memory.non_workspace_variable_bytes, add(batch.staging_bytes, output_bytes));
+      add(memory.non_workspace_variable_bytes, staging);
   return batch;
 }
 }  // namespace
@@ -232,6 +235,9 @@ ExecutionPlan make_execution_plan(const TlrPackageMeta& meta,
   for (std::size_t i = 0; i < count; ++i) {
     const auto& d = meta.tensors[i];
     TensorGroup group{d, uses_split(meta.compression_mode), {}};
+    if (group.split && count > 1)
+      group.transform_workspace_bytes =
+          split_merge::batched_transform_workspace_bound(d.layout.numel());
     if (!staging_bytes.empty()) group.staging_bytes = staging_bytes[i];
     if (!output_staging_bytes.empty()) group.output_staging_bytes = output_staging_bytes.at(i);
     for (auto part : {PackagePayloadKind::EXP, PackagePayloadKind::SM}) {
@@ -352,14 +358,16 @@ ExecutionPlan make_execution_plan(const TlrPackageMeta& meta,
       }
     }
   }
-  std::size_t part_counts[2] = {0, 0};
-  for (const auto& run : plan.runs)
-    for (const auto& job : run.jobs) ++part_counts[job.part == PackagePayloadKind::EXP ? 0 : 1];
-  for (auto count : part_counts)
-    if (count > 1 && !host_compressed_output)
-      plan.assembly_scratch_bytes =
-          add(plan.assembly_scratch_bytes,
-              nvcomp_codec::batched::batch_compaction_device_workspace_bytes(count));
+  if (compress && !host_compressed_output) {
+    std::size_t part_counts[2] = {0, 0};
+    for (const auto& run : plan.runs)
+      for (const auto& job : run.jobs) ++part_counts[job.part == PackagePayloadKind::EXP ? 0 : 1];
+    for (auto count : part_counts)
+      if (count > 1)
+        plan.assembly_scratch_bytes =
+            add(plan.assembly_scratch_bytes,
+                nvcomp_codec::batched::batch_compaction_device_workspace_bytes(count));
+  }
   schedule_execution_rounds(plan, operation);
   return plan;
 }

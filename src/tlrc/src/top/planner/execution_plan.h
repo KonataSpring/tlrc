@@ -29,6 +29,7 @@ struct TensorGroup {
   std::vector<PartPlan> parts;
   std::size_t staging_bytes = 0;
   std::size_t output_staging_bytes = 0;
+  std::size_t transform_workspace_bytes = 0;
 };
 
 // Each run has one effective codec configuration on the sole compute stream. The package
