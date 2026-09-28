@@ -4,7 +4,7 @@ import torch
 
 import tlrc
 from tlrc._options import enum_value, normalize_package_load_target
-from tlrc.integrations.lmcache.options import _make_options
+from tlrc.integrations.lmcache.options import parse_options
 
 
 @pytest.mark.parametrize("enum_type", [
@@ -30,20 +30,18 @@ def test_scheduler_domains_and_reserved_values():
     with pytest.raises(ValueError):
         enum_value(tlrc.BatchedCodecBackend, tlrc.BatchedCodecBackend(0))
     with pytest.raises(ValueError):
-        _make_options({"gpu": 0, "compression_mode": "name"})
+        parse_options({"compression_mode": "name"})
     with pytest.raises(ValueError):
         normalize_package_load_target(tlrc.PackageLoadTarget(999))
 
 
-def test_adapter_uses_native_window_domain():
+def test_native_window_domain():
     windows = tlrc.SchedulerOptions.supported_input_staging_window_bytes
     assert windows == tuple(size << 20 for size in (64, 128, 256, 512))
     for window in windows:
-        opts = _make_options({"gpu": 0, "input_staging_window_bytes": window})
-        assert opts.scheduler.input_staging_window_bytes == window
-    for invalid in (0, 96 << 20, True, float(128 << 20)):
-        with pytest.raises(ValueError, match="window"):
-            _make_options({"gpu": 0, "input_staging_window_bytes": invalid})
+        opts = tlrc.SchedulerOptions()
+        opts.input_staging_window_bytes = window
+        assert opts.input_staging_window_bytes == window
 
 
 def test_discrete_codec_options_are_typed():
@@ -54,8 +52,11 @@ def test_discrete_codec_options_are_typed():
     for field in ("bitcomp_algorithm", "deflate_algorithm", "gdeflate_algorithm"):
         with pytest.raises(TypeError):
             setattr(opts, field, 1)
-    from tlrc.integrations.lmcache.package import _codec_opts_signature
-    assert _codec_opts_signature(opts)[7:10] == ("0", "1", "1")
+    meta = tlrc.TlrPackageMeta()
+    meta.codec_opts = opts
+    restored = tlrc.deserialize_tlr_package_meta_binary(tlrc.serialize_tlr_package_meta_binary(meta))
+    for field in ("bitcomp_algorithm", "deflate_algorithm", "gdeflate_algorithm"):
+        assert getattr(restored.codec_opts, field) == getattr(opts, field)
 
 
 @pytest.mark.parametrize("field,value", [

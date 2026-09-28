@@ -7,6 +7,8 @@
 #include <vector>
 
 namespace tlrc::top::package {
+// Copy package-wide fields without copying the descriptor/sidecar arrays.
+TlrPackageMeta metadata_header(const TlrPackageMeta&);
 TlrPackageMeta build_representation_meta(
     const EncodeRequest&, const top::planner::InternalSplitCompressPlan&);
 std::size_t finalize_representation_part(TlrPackageMeta&, PackagePayloadKind);

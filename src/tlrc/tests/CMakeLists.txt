@@ -42,7 +42,8 @@ function(tlrc_register_tests target)
     PROPERTIES LABELS "cuda;multi_gpu" RESOURCE_LOCK tlrc_gpu TIMEOUT 120)
 endfunction()
 
-add_executable(tlrc_split_merge_tests test_main.cpp test_scalar_split_merge.cpp)
+add_executable(tlrc_split_merge_tests
+  test_main.cpp test_scalar_split_merge.cpp test_cluster_split_merge.cpp)
 target_link_libraries(tlrc_split_merge_tests PRIVATE tlrc::split_merge GTest::gtest)
 tlrc_register_tests(tlrc_split_merge_tests)
 

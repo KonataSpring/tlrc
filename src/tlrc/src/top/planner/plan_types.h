@@ -26,6 +26,7 @@ struct TensorTask {
   std::size_t compact_output_byte_offset = 0;
   std::size_t exp_logical_bytes = 0;
   std::size_t sm_logical_bytes = 0;
+  std::size_t output_index = 0;
 };
 
 struct InternalSplitCompressPlan {

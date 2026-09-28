@@ -20,6 +20,7 @@
 #include "top/planner/input_staging_layout.h"
 #include "top/planner/summary_metrics.h"
 #include "top/package/package.h"
+#include "top/request_validation.h"
 
 #include <algorithm>
 #include <deque>
@@ -815,17 +816,17 @@ EncodeResult compress_tensors(const EncodeRequest& req) {
   return result;
 }
 
-DecodeResult decompress_tensors(const DecodeRequest& req) {
-  if (req.package.meta.compression_mode == CompressionMode::NONE) return decompress_copy_only(req);
+DecodeResult decompress_tensors(const DecodeRequest& req, const ValidatedDecodeRequest& validated) {
+  if (req.package.meta.compression_mode == CompressionMode::NONE) return decompress_copy_only(req, validated);
   const bool metrics = common::metrics_enabled(req.report_opts);
   const auto start =
       metrics ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   common::StreamHandle main(
       req.scheduler_opts.external_stream,
       pl::effective_use_default_stream(req.scheduler_opts, req.split_merge_opts));
-  auto plan = tlrc::top::planner::make_decompress_into_plan(req, metrics);
-  TlrPackageMeta selected = req.package.meta;
-  selected.tensors.clear();
+  const auto& plan = validated.plan;
+  auto selected = package::metadata_header(req.package.meta);
+  selected.tensors.reserve(plan.tasks.size());
   for (const auto& task : plan.tasks) selected.tensors.push_back(*task.package_desc);
   selected.tensor_count = selected.tensors.size();
   LibraryRunReport report;
@@ -833,22 +834,25 @@ DecodeResult decompress_tensors(const DecodeRequest& req) {
   const bool split = pl::uses_split(selected.compression_mode);
   const auto plan_start =
       metrics ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  std::vector<std::array<package::PayloadSpan, 2>> input_fields;
+  const auto& input_fields = validated.input_fields;
   std::vector<std::size_t> staging_bytes;
-  for (const auto& d : selected.tensors) {
-    const auto exp = package::resolve_payload_span(req.package, d, PackagePayloadKind::EXP, req.split_merge_opts.gpu);
-    const auto sm = package::resolve_payload_span(req.package, d, PackagePayloadKind::SM, req.split_merge_opts.gpu);
-    input_fields.push_back({exp, sm});
+  staging_bytes.reserve(input_fields.size());
+  for (const auto& fields : input_fields) {
+    const auto& exp = fields[0];
+    const auto& sm = fields[1];
     staging_bytes.push_back(common::checked_add(exp.host ? pl::input_staging_bytes(exp.bytes) : 0,
         sm.host ? pl::input_staging_bytes(sm.bytes) : 0, "restore staging"));
   }
   std::vector<OutputTarget> output_targets;
   std::vector<std::size_t> output_staging_bytes;
   std::vector<std::uintptr_t> direct_addresses;
-  for (const auto& task : plan.tasks) {
+  output_targets.reserve(plan.tasks.size());
+  output_staging_bytes.reserve(plan.tasks.size());
+  direct_addresses.reserve(plan.tasks.size());
+  for (std::size_t i = 0; i < plan.tasks.size(); ++i) {
+    const auto& task = plan.tasks[i];
     const auto& info = task.info;
-    const bool host = common::detect_memory_location(task.packed_output_base, info.storage_byte_size,
-        "restore output", req.split_merge_opts.gpu) == MemoryLocation::HOST;
+    const bool host = validated.output_locations[i] == MemoryLocation::HOST;
     const auto raw_offset = pl::raw_part_offset(info.precision, info.layout);
     const auto span = split ? (info.layout.numel() ? common::checked_mul(
         info.layout.required_storage_elems(), storage_element_size(info.precision), "restore storage extent") : 0)
@@ -872,6 +876,7 @@ DecodeResult decompress_tensors(const DecodeRequest& req) {
   common::StreamExceptionSyncGuard outer_guard(main.stream);
   const auto input_spans = [&](const pl::BatchPlan& item) {
     std::vector<InputSpan> spans;
+    spans.reserve(common::checked_mul(item.groups.size(), 2, "restore input span count"));
     for (auto tensor : item.groups) {
       for (std::size_t part = 0; part < 2; ++part) {
         const auto& span = input_fields[tensor][part];

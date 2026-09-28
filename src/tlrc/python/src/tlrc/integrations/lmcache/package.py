@@ -9,9 +9,10 @@ def inspect_host_blob(blob: torch.Tensor) -> Any:
     if blob.is_cuda or blob.dtype != torch.uint8 or not blob.is_contiguous():
         raise ValueError("Stored TLRC blob must be contiguous CPU uint8")
     flat = blob.view(-1)
-    if int(tlrc.tlr_package_container_declared_size(flat)) != flat.numel():
+    info = tlrc.inspect_tlr_package_container(flat)
+    if int(info.total_bytes) != flat.numel():
         raise ValueError("Stored TLRC container length does not match allocation")
-    return tlrc.inspect_tlr_package_container(flat)
+    return info
 
 
 def assemble_device_blob(package: Any) -> torch.Tensor:

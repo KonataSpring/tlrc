@@ -401,6 +401,14 @@ For decompression, `estimated_exp_stored_bytes` is the referenced compressed
 input size, not an unconditional scratch allocation. HOST input staging is
 budgeted for admitted batches; DEVICE input payloads are borrowed from the package.
 Staging and workspace capacities are accounted separately.
+Decode preparation resolves selection, output ordering and payload locations
+once per call and passes those validated results into execution. Selected
+metadata does not copy the unselected descriptor arrays. Validation, selection
+and planning timings account for this shared preparation without counting it
+twice in `total_ms`. With reports disabled, pure DEVICE work skips CPU staging
+resource queries; dynamic GPU admission checks still run. Same-stream staging
+uses stream order, while cross-stream transfers and CPU pinned-memory reuse
+retain their required event ordering and waits.
 Retry observability includes
 `oom_retry_count`, `oom_retry_split_count`, and `oom_retry_max_depth` for group-allocation and codec
 retries, plus `split_merge_oom_retry_count`,

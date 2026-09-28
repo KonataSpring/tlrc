@@ -10,11 +10,11 @@
 #include "common/memory.h"
 #include "top/package/segments.h"
 #include <algorithm>
-#include <unordered_map>
+#include <utility>
 namespace tlrc::top {
 namespace {
 template <typename View>
-void validate_tensor_view_common(
+MemoryLocation validate_tensor_view_common(
     const View& view,
     int expected_gpu,
     const char* kind) {
@@ -53,12 +53,13 @@ void validate_tensor_view_common(
   }
 
   if (info.storage_byte_size != 0 || view.ptr != nullptr) {
-    (void)common::detect_memory_location(
+    return common::detect_memory_location(
         view.ptr,
         view.storage_byte_size,
         kind,
         expected_gpu);
   }
+  return MemoryLocation::HOST;
 }
 
 template <typename View>
@@ -166,44 +167,34 @@ void validate_compress_tensor_views_request(const EncodeRequest& req) {
   }
 }
 
-void validate_decompress_into_tensor_views_request(
+ValidatedDecodeRequest validate_decompress_into_tensor_views_request(
     const DecodeRequest& req) {
   validate_split_merge_options(req.split_merge_opts);
   validate_scheduler_options(req.scheduler_opts);
   validate_decompress_selection(req.selection);
   package::validate_tlr_package_meta(req.package.meta);
 
-  package::validate_package_payload_sources(req.package, req.split_merge_opts.gpu);
+  const package::PayloadSourceResolver payloads(req.package, req.split_merge_opts.gpu);
 
   validate_unique_tensor_indices(req.outputs, "decode");
-  for (const auto& output : req.outputs) {
-    validate_tensor_view_common(output, req.split_merge_opts.gpu, "output tensor view");
-  }
-
-  const auto prepared = planner::get_prepared_decompress_plan(req.package.meta, req.selection);
+  const bool metrics = common::metrics_enabled(req.report_opts);
+  auto prepared = planner::get_prepared_decompress_plan(req.package.meta, req.selection, metrics);
   if (prepared.plan->tasks.size() != req.outputs.size()) {
     common::throw_invalid(
         "decode requires outputs to match the selected tensor count exactly");
   }
 
-  std::unordered_map<std::size_t, const TensorOutputView*> outputs_by_index;
-  outputs_by_index.reserve(req.outputs.size());
-  for (const auto& output : req.outputs) {
-    outputs_by_index.emplace(output.tensor_index, &output);
-  }
-
-  for (const auto& prepared_task : prepared.plan->tasks) {
-    const auto& desc = prepared_task.desc;
-    (void)package::resolve_payload_span(req.package, desc, PackagePayloadKind::EXP, req.split_merge_opts.gpu);
-    (void)package::resolve_payload_span(req.package, desc, PackagePayloadKind::SM, req.split_merge_opts.gpu);
-    const auto it = outputs_by_index.find(desc.tensor_index);
-    if (it == outputs_by_index.end()) {
-      common::throw_invalid(
-          "decode is missing an output tensor for tensor_index " +
-          std::to_string(desc.tensor_index));
-    }
-
-    const auto& output = *it->second;
+  ValidatedDecodeRequest validated;
+  validated.plan = planner::make_decompress_into_plan(req, std::move(prepared), metrics);
+  validated.input_fields.reserve(validated.plan.tasks.size());
+  validated.output_locations.reserve(validated.plan.tasks.size());
+  for (const auto& task : validated.plan.tasks) {
+    const auto& desc = *task.package_desc;
+    validated.input_fields.push_back({payloads.resolve(desc, PackagePayloadKind::EXP),
+                                      payloads.resolve(desc, PackagePayloadKind::SM)});
+    const auto& output = req.outputs[task.output_index];
+    validated.output_locations.push_back(validate_tensor_view_common(
+        output, req.split_merge_opts.gpu, "output tensor view"));
     if (!top::planner::uses_split(req.package.meta.compression_mode)) {
       common::validate_range_within(top::planner::raw_part_offset(output.precision, output.layout),
           desc.exp_logical_bytes, output.storage_byte_size, "raw output tensor extent");
@@ -224,6 +215,7 @@ void validate_decompress_into_tensor_views_request(
           std::to_string(desc.tensor_index));
     }
   }
+  return validated;
 }
 
 }

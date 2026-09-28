@@ -35,6 +35,7 @@ struct StagedInputs {
     common::DeviceBufferOwner buffer;
     cudaEvent_t consumed = nullptr;
     bool consumed_recorded = false;
+    cudaStream_t consumed_stream = nullptr;
     std::size_t generation = 0;
   };
   struct AllocationView {

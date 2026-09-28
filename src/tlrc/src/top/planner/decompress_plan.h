@@ -10,5 +10,6 @@ PreparedDecompressPlanHandle get_prepared_decompress_plan(
     const TlrPackageMeta& meta, const DecompressSelection& selection,
     bool collect_metrics = false);
 InternalDecompressMergePlan make_decompress_into_plan(
-    const DecodeRequest& req, bool collect_metrics = false);
+    const DecodeRequest& req, PreparedDecompressPlanHandle prepared,
+    bool collect_metrics = false);
 }

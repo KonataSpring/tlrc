@@ -35,3 +35,5 @@ def test_device_codec_container_roundtrip(mode):
         assert torch.equal(expected.view(torch.uint8), actual.view(torch.uint8))
     with pytest.raises(ValueError):
         codec.inspect(host[:-1])
+    with pytest.raises(ValueError):
+        codec.inspect(torch.cat((host, torch.zeros(1, dtype=torch.uint8))))

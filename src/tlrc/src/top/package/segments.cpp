@@ -5,7 +5,10 @@
 
 namespace tlrc::top::package {
 namespace {
-void validate_segments(const std::vector<PayloadSegment>& segments, std::size_t section_bytes, int gpu) {
+std::vector<MemoryLocation> validate_segments(
+    const std::vector<PayloadSegment>& segments, std::size_t section_bytes, int gpu) {
+  std::vector<MemoryLocation> locations;
+  locations.reserve(segments.size());
   std::size_t previous_end = 0;
   for (const auto& segment : segments) {
     if (segment.offset < previous_end) common::throw_invalid("payload segments must be ordered and nonoverlapping");
@@ -14,18 +17,20 @@ void validate_segments(const std::vector<PayloadSegment>& segments, std::size_t 
     const auto location = common::detect_memory_location(segment.buffer.ptr, segment.buffer.bytes, "payload segment", gpu);
     if (location != MemoryLocation::HOST && segment.host_registration_bytes)
       common::throw_invalid("host registration boundaries require HOST payload");
+    locations.push_back(location);
     previous_end = segment.offset + segment.buffer.bytes;
   }
+  return locations;
 }
-void validate_payload_source(const OwnedBuffer& flat, const std::optional<std::vector<PayloadSegment>>& segments,
-                             std::size_t section_bytes, int gpu) {
+std::vector<MemoryLocation> validate_payload_source(
+    const OwnedBuffer& flat, const std::optional<std::vector<PayloadSegment>>& segments,
+    std::size_t section_bytes, int gpu) {
   if (!segments) {
     if (flat.bytes < section_bytes) common::throw_invalid("package payload is smaller than metadata section");
-    common::detect_memory_location(flat.ptr, flat.bytes, "package payload", gpu);
-    return;
+    return {common::detect_memory_location(flat.ptr, flat.bytes, "package payload", gpu)};
   }
   if (flat.ptr || flat.bytes) common::throw_invalid("a section cannot use flat and segmented payloads together");
-  validate_segments(*segments, section_bytes, gpu);
+  return validate_segments(*segments, section_bytes, gpu);
 }
 
 std::unordered_set<std::size_t> validate_discarded_indices(
@@ -40,14 +45,16 @@ std::unordered_set<std::size_t> validate_discarded_indices(
 }
 }  // namespace
 
-void validate_package_payload_sources(const TlrPackage& package, int gpu) {
-  validate_payload_source(package.exp_payload, package.exp_segments, package.meta.exp_payload_bytes, gpu);
-  validate_payload_source(package.sm_payload, package.sm_segments, package.meta.sm_payload_bytes, gpu);
+PayloadSourceResolver::PayloadSourceResolver(const TlrPackage& package, int gpu)
+    : package_(package) {
+  locations_[0] = validate_payload_source(package.exp_payload, package.exp_segments, package.meta.exp_payload_bytes, gpu);
+  locations_[1] = validate_payload_source(package.sm_payload, package.sm_segments, package.meta.sm_payload_bytes, gpu);
   (void)validate_discarded_indices(package.meta, package.discarded_tensor_indices);
 }
 
-PayloadSpan resolve_payload_span(const TlrPackage& package,
-                                 const TensorPartDescriptor& desc, PackagePayloadKind part, int gpu) {
+PayloadSpan PayloadSourceResolver::resolve(
+    const TensorPartDescriptor& desc, PackagePayloadKind part) const {
+  const auto& package = package_;
   if (std::find(package.discarded_tensor_indices.begin(), package.discarded_tensor_indices.end(),
                 desc.tensor_index) != package.discarded_tensor_indices.end())
     common::throw_invalid("selected tensor was discarded from this package");
@@ -58,11 +65,13 @@ PayloadSpan resolve_payload_span(const TlrPackage& package,
   const auto& segments = exp ? package.exp_segments : package.sm_segments;
   const OwnedBuffer* buffer = exp ? &package.exp_payload : &package.sm_payload;
   std::size_t displacement = offset, registration_offset = 0, registration_bytes = 0;
+  std::size_t source_index = 0;
   if (segments) {
     auto found = std::upper_bound(segments->begin(), segments->end(), offset,
         [](std::size_t value, const PayloadSegment& segment) { return value < segment.offset; });
     if (found == segments->begin()) common::throw_invalid("stored field has no payload segment");
     --found;
+    source_index = static_cast<std::size_t>(found - segments->begin());
     buffer = &found->buffer;
     displacement = offset - found->offset;
     registration_offset = common::checked_add(found->host_registration_offset, displacement, "host segment offset");
@@ -70,7 +79,7 @@ PayloadSpan resolve_payload_span(const TlrPackage& package,
   }
   common::validate_range_within(displacement, bytes, buffer->bytes, "stored field must fit within one payload segment");
   const auto* ptr = static_cast<const std::uint8_t*>(buffer->ptr) + displacement;
-  const bool host = common::detect_memory_location(ptr, bytes, "stored field", gpu) == MemoryLocation::HOST;
+  const bool host = locations_[exp ? 0 : 1][source_index] == MemoryLocation::HOST;
   return {ptr, bytes, host, registration_offset, registration_bytes,
           buffer->ptr, std::max<std::size_t>(1, package.meta.payload_alignment)};
 }

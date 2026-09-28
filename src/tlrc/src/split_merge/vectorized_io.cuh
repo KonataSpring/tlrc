@@ -14,8 +14,8 @@ static_assert(sizeof(uint4) == 16 && alignof(uint4) == 16);
 static_assert(sizeof(uint2) == 8 && alignof(uint2) == 8);
 
 // Keep each aligned access at its explicit width under every optimization level.
-// Callers must pass naturally aligned addresses, as enforced by the host gates
-// below and by pack-aligned tile starts.
+// Callers must pass naturally aligned addresses, as checked inside each
+// thread's full-group branch using the effective tensor and field addresses.
 __device__ __forceinline__ uint4 load_u128_aligned(const void* ptr) {
   uint4 value;
   asm volatile(
@@ -60,11 +60,11 @@ __device__ __forceinline__ void store_u64_aligned(
       : "memory");
 }
 
-inline bool is_aligned_for(const void* ptr, std::size_t alignment) {
+__device__ __forceinline__ bool is_aligned_for(const void* ptr, std::size_t alignment) {
   return reinterpret_cast<std::uintptr_t>(ptr) % alignment == 0;
 }
 
-inline bool can_vectorize_bf16_split(
+__device__ __forceinline__ bool can_vectorize_bf16_split(
     const void* effective_input,
     const void* exp_output,
     const void* sm_output) {
@@ -73,7 +73,7 @@ inline bool can_vectorize_bf16_split(
          is_aligned_for(sm_output, alignof(uint2));
 }
 
-inline bool can_vectorize_bf16_merge(
+__device__ __forceinline__ bool can_vectorize_bf16_merge(
     const void* exp_input,
     const void* sm_input,
     const void* effective_output) {
@@ -82,7 +82,7 @@ inline bool can_vectorize_bf16_merge(
          is_aligned_for(effective_output, alignof(uint4));
 }
 
-inline bool can_vectorize_fp32_split(
+__device__ __forceinline__ bool can_vectorize_fp32_split(
     const void* effective_input,
     const void* exp_output,
     const void* sm_output) {
@@ -91,7 +91,7 @@ inline bool can_vectorize_fp32_split(
          is_aligned_for(sm_output, alignof(std::uint32_t));
 }
 
-inline bool can_vectorize_fp32_merge(
+__device__ __forceinline__ bool can_vectorize_fp32_merge(
     const void* exp_input,
     const void* sm_input,
     const void* effective_output) {

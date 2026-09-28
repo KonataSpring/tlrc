@@ -8,6 +8,18 @@
 
 namespace tlrc::top::package {
 namespace pl = tlrc::top::planner;
+TlrPackageMeta metadata_header(const TlrPackageMeta& source) {
+  TlrPackageMeta meta;
+  meta.version = source.version;
+  meta.compression_mode = source.compression_mode;
+  meta.codec_opts = source.codec_opts;
+  meta.original_packed_storage_bytes = source.original_packed_storage_bytes;
+  meta.exp_payload_bytes = source.exp_payload_bytes;
+  meta.sm_payload_bytes = source.sm_payload_bytes;
+  meta.payload_holes = source.payload_holes;
+  meta.payload_alignment = source.payload_alignment;
+  return meta;
+}
 TlrPackageMeta build_representation_meta(
     const EncodeRequest& req, const pl::InternalSplitCompressPlan& plan) {
   TlrPackageMeta meta;

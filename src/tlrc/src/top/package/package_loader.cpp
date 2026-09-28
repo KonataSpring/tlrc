@@ -542,12 +542,12 @@ void write_file_bytes(
 
 bool validate_package_payloads_for_save(const TlrPackage& package, int gpu) {
   validate_tlr_package_meta(package.meta);
-  validate_package_payload_sources(package, gpu);
+  const PayloadSourceResolver payloads(package, gpu);
   if (!package.discarded_tensor_indices.empty())
     common::throw_invalid("cannot save a package with discarded tensors");
   for (const auto& desc : package.meta.tensors) {
-    (void)resolve_payload_span(package, desc, PackagePayloadKind::EXP, gpu);
-    (void)resolve_payload_span(package, desc, PackagePayloadKind::SM, gpu);
+    (void)payloads.resolve(desc, PackagePayloadKind::EXP);
+    (void)payloads.resolve(desc, PackagePayloadKind::SM);
   }
   bool needs_cuda = false;
   for (int part = 0; part < 2; ++part) {

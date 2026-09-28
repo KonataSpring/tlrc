@@ -37,6 +37,30 @@ def segments_for(package, location):
 
 
 @pytest.mark.parametrize("mode", COMPRESSION_MODES)
+@pytest.mark.parametrize("segmented", [False, True])
+def test_payload_locations_are_validated_for_each_call(mode, segmented):
+    source = make_mixed_bit_tensors("cuda")
+    encoded = tlrc.encode(source, compression_mode=mode).package
+    package = tlrc.TlrPackage(encoded.meta)
+    # Reuse the same package/metadata while replacing its backing allocations.
+    # Location information must not survive the validation/execution phase.
+    for location in ("cpu", "cuda", "cpu"):
+        fields = [tensor.to(location) for tensor in (encoded.exp_payload, encoded.sm_payload)]
+        if segmented:
+            package.exp_segments = [tlrc.PayloadSegment(fields[0], 0)] if fields[0].numel() else []
+            package.sm_segments = [tlrc.PayloadSegment(fields[1], 0)] if fields[1].numel() else []
+        else:
+            package.exp_payload, package.sm_payload = fields
+        restored = tlrc.decode(package, generate_report=True)
+        assert_selected_equal(source, restored.entries)
+        if mode != "none":
+            if location == "cuda":
+                assert restored.report.batch_planner.input_h2d_bytes == 0
+            else:
+                assert restored.report.batch_planner.input_h2d_bytes > 0
+
+
+@pytest.mark.parametrize("mode", COMPRESSION_MODES)
 @pytest.mark.parametrize("location", ["cpu", "pinned", "cuda", "mixed"])
 @pytest.mark.parametrize("execution", [tlrc.ExecutionMode.SEQUENTIAL, tlrc.ExecutionMode.MULTI_STREAM])
 def test_segmented_restore_modes_layouts_and_owners(mode, location, execution):

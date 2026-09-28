@@ -11,14 +11,14 @@
 #include "top/planner/execution_plan.h"
 #include "top/planner/representation.h"
 #include "top/planner/summary_metrics.h"
+#include "top/request_validation.h"
 
 namespace tlrc::top::execution {
 namespace pl = tlrc::top::planner;
 namespace {
-bool copy_raw_bytes(void* dst, const void* src, std::size_t bytes, cudaStream_t stream, int gpu) {
+bool copy_raw_bytes(void* dst, const void* src, std::size_t bytes, cudaStream_t stream,
+                    MemoryLocation source, MemoryLocation target) {
   if (bytes == 0) return false;
-  const auto source = common::detect_memory_location(src, bytes, "raw source", gpu);
-  const auto target = common::detect_memory_location(dst, bytes, "raw target", gpu);
   const bool device_work = source == MemoryLocation::DEVICE || target == MemoryLocation::DEVICE;
   // An explicitly aliased device view still needs producer-stream readiness.
   if (dst == src) return device_work;
@@ -71,7 +71,9 @@ EncodeResult compress_copy_only(const EncodeRequest& req) {
                                            d.exp_payload_offset),
                    common::add_byte_offset(static_cast<const std::uint8_t*>(input.ptr),
                                            pl::raw_part_offset(input.precision, input.layout)),
-                   d.exp_logical_bytes, main.stream, req.split_merge_opts.gpu);
+                   d.exp_logical_bytes, main.stream,
+                   common::detect_memory_location(input.ptr, input.storage_byte_size,
+                       "raw source", req.split_merge_opts.gpu), req.output_location);
   }
   if (device_work)
     common::check_cuda(cudaStreamSynchronize(main.stream), "copy-only package completion");
@@ -89,21 +91,18 @@ EncodeResult compress_copy_only(const EncodeRequest& req) {
   return result;
 }
 
-DecodeResult decompress_copy_only(const DecodeRequest& req) {
+DecodeResult decompress_copy_only(const DecodeRequest& req, const ValidatedDecodeRequest& validated) {
   const bool metrics = common::metrics_enabled(req.report_opts);
   const auto start = std::chrono::steady_clock::now();
   common::StreamHandle main(
       req.scheduler_opts.external_stream,
       pl::effective_use_default_stream(req.scheduler_opts, req.split_merge_opts));
-  auto plan = pl::make_decompress_into_plan(req, metrics);
+  const auto& plan = validated.plan;
   common::StreamExceptionSyncGuard guard(main.stream);
   bool device_work = false;
-  TlrPackageMeta selected = req.package.meta;
-  selected.tensors.clear();
-  for (const auto& task : plan.tasks) {
-    const auto& d = *task.package_desc;
-    selected.tensors.push_back(d);
-    const auto span = package::resolve_payload_span(req.package, d, PackagePayloadKind::EXP, req.split_merge_opts.gpu);
+  for (std::size_t i = 0; i < plan.tasks.size(); ++i) {
+    const auto& task = plan.tasks[i];
+    const auto& span = validated.input_fields[i][0];
     for (std::size_t offset = 0; offset < span.bytes;) {
       auto bytes = span.bytes - offset;
       if (span.host && span.registration_bytes)
@@ -111,16 +110,20 @@ DecodeResult decompress_copy_only(const DecodeRequest& req) {
       device_work |= copy_raw_bytes(
           common::add_byte_offset(task.packed_output_base,
               pl::raw_part_offset(task.info.precision, task.info.layout) + offset),
-          span.ptr + offset, bytes, main.stream, req.split_merge_opts.gpu);
+          span.ptr + offset, bytes, main.stream,
+          span.host ? MemoryLocation::HOST : MemoryLocation::DEVICE, validated.output_locations[i]);
       offset += bytes;
     }
   }
-  selected.tensor_count = selected.tensors.size();
   if (device_work)
     common::check_cuda(cudaStreamSynchronize(main.stream), "copy-only restore completion");
   guard.dismiss();
   DecodeResult result;
   if (metrics) {
+    auto selected = package::metadata_header(req.package.meta);
+    selected.tensors.reserve(plan.tasks.size());
+    for (const auto& task : plan.tasks) selected.tensors.push_back(*task.package_desc);
+    selected.tensor_count = selected.tensors.size();
     auto report = pl::make_empty_decompress_report(req.report_opts, plan);
     pl::populate_decompress_summary_metrics(
         report, req.report_opts, plan,

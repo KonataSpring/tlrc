@@ -82,6 +82,16 @@ should extend each owner rather than put the whole workflow into one file.
 | `python/src/tlrc/` | Python API normalization, types, exports and optional integration boundary | Native algorithms or host cache ownership |
 | `python/tests/` | Focused correctness and compatibility tests | Experiment runners or production implementation |
 
+Tensor-field source resolution validates each backing buffer or segment's memory
+location once per resolver. Tensor fields retain independent range and
+segment-coverage checks and inherit the backing view's validated location.
+Decode validation returns one per-call preparation containing the selected plan,
+checked payload spans and output locations. Execution consumes that preparation
+without another plan-cache lookup, output-index map or pointer classification.
+The prepared template retains immutable metadata; borrowed buffers remain owned
+by the caller until synchronous completion. Replacing package buffers requires
+fresh validation, with no cross-request pointer cache.
+
 The native dependency direction is `top -> codec / split_merge / common`.
 Codec and split/merge do not call one another or include private `top/` headers.
 Lower layers may consume shared public value types without calling upper-layer
@@ -163,12 +173,27 @@ alignment and container metadata are accounted separately. Use
 instead of multiplying by an integer byte count per element.
 
 This split representation is used by `EXP`, `SM`, and `BOTH`, for all execution
-modes and the LOW_LEVEL codec backend. `NONE` and `DIRECT` bypass split/merge. The kernel execution width may cover several storage clusters;
-contiguous, aligned input/output uses vector accesses, while strided views and
-tails use the same bitstream with bounded scalar accesses. No float conversion
+modes and the LOW_LEVEL codec backend. `NONE` and `DIRECT` bypass split/merge.
+Each thread independently packs fields in 32-bit register words. The full-group
+execution width is 8 elements for BF16, 4 for FP32, 8 for FP16 and FP8 E5M2,
+and 16 for FP8 E4M3FN; these widths may cover several storage clusters.
+Contiguous, aligned input/output uses vector accesses. Each field checks its
+own address and valid byte count; odd-sized FP16/E5M2 fields use exact byte
+accesses. Strided views, unaligned addresses and tails preserve the same
+bitstream through bounded scalar accesses. No float conversion
 or quantization is performed, including for NaNs and signed zero. FP8 support
 refers to E5M2 and E4M3FN, not FNUZ variants. Quantization scales belong to the
 caller and must be preserved along with the encoded tensors where applicable.
+
+Each precision uses one split and one merge kernel family, with vector access
+and scalar fallback selected inside the kernel. Single-tensor and batched
+launches share the per-thread transform implementation. BF16 and FP32 use
+specialized pack8/pack4 arithmetic when the full group is contiguous and all
+tensor/field addresses meet their alignment requirements; otherwise the same
+thread handles up to 8/4 elements using the declared strides and storage offset.
+Batched descriptors are grouped by precision, with tiles of 256 thread groups;
+the final tile and thread group may be partial. EXP/SM field sizes and storage
+cluster boundaries are independent of this execution tiling.
 
 Signed `INT8` is a separate tensor precision (wire ID 5, one byte per element).
 It supports `NONE` and `DIRECT`, preserving all signed values and layout bits.
@@ -272,6 +297,18 @@ stream. Later runtime splits can still activate prefetch. GPU-resident inputs ar
 stream, with no transfer stream or extra copy. Execution mode IDs are
 SEQUENTIAL=0 and MULTI_STREAM=2. A single compute stream preserves the ordered
 tensor-group execution chain.
+
+Same-stream input readiness uses submission order rather than a redundant CUDA
+event/wait. Retry leases retain a separate CPU generation token, and cross-stream
+producer/consumer dependencies still use events. CPU reuse of pinned windows,
+codec preflight/status checks, allocation-failure drains and terminal completion
+keep their required waits.
+
+Planning queries CPU memory for HOST input staging or explicit reports; pure
+DEVICE work without reports skips that query. DMA engine counts are immutable
+device properties cached by device ordinal. Free GPU memory remains dynamic and
+is refreshed at admission/allocation boundaries and after reclamation. Selected
+metadata is built without first copying the unselected descriptor/sidecar arrays.
 
 Compression stages source tensors; restoration stages only selected stored fields.
 `input_staging_window_bytes` selects a fixed 64/128/256/512 MiB CPU pinned window

@@ -249,12 +249,9 @@ PreparedDecompressPlanHandle get_prepared_decompress_plan(
 
 top::planner::InternalDecompressMergePlan make_decompress_into_plan(
     const DecodeRequest& req,
+    PreparedDecompressPlanHandle prepared,
     bool collect_metrics) {
   top::planner::InternalDecompressMergePlan plan;
-  auto prepared = get_prepared_decompress_plan(
-      req.package.meta,
-      req.selection,
-      collect_metrics);
   const auto plan_t0 = collect_metrics
                            ? std::chrono::steady_clock::now()
                            : std::chrono::steady_clock::time_point{};
@@ -291,6 +288,7 @@ top::planner::InternalDecompressMergePlan make_decompress_into_plan(
 
     const auto& output = *output_ptr;
     top::planner::TensorTask task;
+    task.output_index = static_cast<std::size_t>(output_ptr - req.outputs.data());
     task.info.name = output.name.empty() ? desc.name : output.name;
     task.info.tensor_index = output.tensor_index;
     task.info.layer_name =

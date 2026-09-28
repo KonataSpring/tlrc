@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <limits>
 #include "nvcomp_codec/batched/output_compaction.h"
@@ -17,6 +18,17 @@
 
 namespace tlrc::top::planner {
 namespace {
+int dma_engine_count(int device) {
+  static std::mutex mutex;
+  static std::map<int, int> counts;
+  std::lock_guard<std::mutex> lock(mutex);
+  const auto found = counts.find(device);
+  if (found != counts.end()) return found->second;
+  cudaDeviceProp properties{};
+  common::check_cuda(cudaGetDeviceProperties(&properties, device), "query DMA capabilities");
+  counts.emplace(device, properties.asyncEngineCount);
+  return properties.asyncEngineCount;
+}
 std::size_t resolve_auto_batch_byte_budget(const SchedulerOptions& scheduler,
                                            std::size_t& free_bytes, std::size_t& total_bytes) {
   common::check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "query execution budget");
@@ -192,22 +204,27 @@ ExecutionPlan make_execution_plan(const TlrPackageMeta& meta,
   // Compression snapshots precede owned staging and output allocations. GPU
   // inputs are borrowed and already reflected in free_bytes, never charged twice.
   plan.budget = resolve_auto_batch_byte_budget(scheduler, plan.free_bytes, plan.total_bytes);
-  plan.host_memory = common::query_host_memory();
-  plan.host_staging_budget = static_cast<std::size_t>(
-      static_cast<long double>(plan.host_memory.available_bytes) * scheduler.pinned_memory_fraction);
-  int device = 0;
-  cudaDeviceProp properties{};
-  common::check_cuda(cudaGetDevice(&device), "query planner device");
-  common::check_cuda(cudaGetDeviceProperties(&properties, device), "query DMA capabilities");
-  plan.dma_async_engine_count = properties.asyncEngineCount;
   const auto count = meta.tensors.size();
   if (!staging_bytes.empty() && staging_bytes.size() != count)
     common::throw_invalid("input location count does not match tensor groups");
+  const bool has_host_input = std::any_of(staging_bytes.begin(), staging_bytes.end(),
+      [](std::size_t bytes) { return bytes != 0; });
+  // Pure DEVICE work needs neither CPU input windows nor a DMA capability
+  // decision. Reports can still request the actual host/device observations.
+  if (has_host_input || metrics) {
+    plan.host_memory = common::query_host_memory();
+    int device = 0;
+    common::check_cuda(cudaGetDevice(&device), "query planner device");
+    plan.dma_async_engine_count = dma_engine_count(device);
+  }
+  if (has_host_input)
+    plan.host_staging_budget = static_cast<std::size_t>(
+        static_cast<long double>(plan.host_memory.available_bytes) * scheduler.pinned_memory_fraction);
   plan.one_group_per_batch = scheduler.execution_mode == ExecutionMode::SEQUENTIAL;
   plan.host_compressed_output = host_compressed_output;
   plan.reuse_split_input = compress && uses_split(meta.compression_mode);
-  plan.prefetch = scheduler.execution_mode == ExecutionMode::MULTI_STREAM &&
-                  scheduler.enable_input_prefetch && properties.asyncEngineCount > 0;
+  plan.prefetch = has_host_input && scheduler.execution_mode == ExecutionMode::MULTI_STREAM &&
+                  scheduler.enable_input_prefetch && plan.dma_async_engine_count > 0;
   for (std::size_t i = 0; i < count; ++i) {
     const auto& d = meta.tensors[i];
     TensorGroup group{d, uses_split(meta.compression_mode), {}};
@@ -231,10 +248,6 @@ ExecutionPlan make_execution_plan(const TlrPackageMeta& meta,
     }
     plan.groups.push_back(std::move(group));
   }
-  plan.prefetch = plan.prefetch && std::any_of(plan.groups.begin(), plan.groups.end(),
-      [](const auto& group) { return group.staging_bytes != 0; });
-  const bool has_host_input = std::any_of(plan.groups.begin(), plan.groups.end(),
-      [](const auto& group) { return group.staging_bytes != 0; });
   if (has_host_input) {
     plan.pinned_window_bytes = std::min(scheduler.input_staging_window_bytes,
                                        plan.host_staging_budget / 2);

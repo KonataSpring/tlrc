@@ -76,7 +76,8 @@ void StagedInputs::consume(cudaStream_t compute) {
   for (auto& owner : owners) owner->buffer.stream = compute;
 }
 void StagedInputs::restore(std::unique_ptr<StagedInputs> prefix) {
-  if (ready != prefix->ready) common::throw_runtime("cannot combine different input generations");
+  if (ready_owner != prefix->ready_owner)
+    common::throw_runtime("cannot combine different input generations");
   bases.insert(prefix->bases.begin(), prefix->bases.end());
   allocation_views.insert(prefix->allocation_views.begin(), prefix->allocation_views.end());
   for (auto& owner : prefix->owners)
@@ -92,6 +93,7 @@ void StagedInputs::mark_consumed(cudaStream_t compute) {
     if (owner.use_count() != 2) continue;
     common::check_cuda(cudaEventRecord(owner->consumed, compute), "record input slot last reader");
     owner->consumed_recorded = true;
+    owner->consumed_stream = compute;
   }
   owners.clear();
   allocation_views.clear();
@@ -141,7 +143,8 @@ InputPrefetch::~InputPrefetch() {
   // Exceptional callers drain compute before this owner. Join recorded readers
   // before freeing on transfer, which remains alive through these releases.
   for (auto& slot : slots_) {
-    if (slot->consumed_recorded) cudaStreamWaitEvent(transfer_, slot->consumed, 0);
+    if (slot->consumed_recorded && slot->consumed_stream != transfer_)
+      cudaStreamWaitEvent(transfer_, slot->consumed, 0);
     slot->buffer.stream = transfer_;
   }
   slots_.clear();
@@ -228,7 +231,7 @@ void InputPrefetch::retire_idle(MemoryBudget& memory, cudaStream_t compute) {
   for (auto it = slots_.begin(); it != slots_.end();) {
     auto& slot = *it;
     if (slot.use_count() != 1) { ++it; continue; }
-    if (slot->consumed_recorded)
+    if (slot->consumed_recorded && slot->consumed_stream != compute)
       common::check_cuda(cudaStreamWaitEvent(compute, slot->consumed, 0), "retire consumed input slot");
     // Last transfer readiness has already been consumed before publishing this
     // slot. Empty/unpublished transfers are drained by stage's exception guard.
@@ -247,7 +250,7 @@ std::shared_ptr<StagedInputs::Allocation> InputPrefetch::acquire_slot(
     std::size_t bytes, MemoryBudget& memory) {
   for (auto& slot : slots_) {
     if (slot.use_count() != 1 || slot->buffer.bytes < bytes) continue;
-    if (slot->consumed_recorded)
+    if (slot->consumed_recorded && slot->consumed_stream != transfer_)
       common::check_cuda(cudaStreamWaitEvent(transfer_, slot->consumed, 0), "reuse input slot after last reader");
     slot->consumed_recorded = false;
     ++slot->generation;
@@ -416,11 +419,15 @@ std::unique_ptr<StagedInputs> InputPrefetch::stage(const std::vector<InputSpan>&
     if (out->timing)
       common::check_cuda(cudaEventRecord(out->timing->stop, transfer_), "finish input transfer");
     out->ready_owner = std::make_shared<StagedInputs::ReadyEvent>();
-    common::check_cuda(cudaEventCreateWithFlags(&out->ready_owner->event, cudaEventDisableTiming),
-                       "create input readiness event");
+    // Same-stream consumers already follow these copies. Keep a CPU identity
+    // token for split/retry leases; a CUDA event is needed only across streams.
+    if (transfer_ != compute_)
+      common::check_cuda(cudaEventCreateWithFlags(&out->ready_owner->event, cudaEventDisableTiming),
+                         "create input readiness event");
     out->ready = out->ready_owner->event;
     out->ready_stream = transfer_;
-    common::check_cuda(cudaEventRecord(out->ready, transfer_), "record input ready");
+    if (out->ready)
+      common::check_cuda(cudaEventRecord(out->ready, transfer_), "record input ready");
     return out;
   } catch (...) {
     // Partial transfers must retire before leases/window owners unwind.
