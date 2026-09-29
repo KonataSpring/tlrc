@@ -176,6 +176,18 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
             raise ValueError(f"Unsupported memory format: {fmt}")
 
     @_lmcache_nvtx_annotate
+    def allocate_bytes(self, sizes: list[int]) -> list[TensorMemoryObj] | None:
+        """Reserve variable-sized objects in the tensor-backed pinned arena."""
+        if not isinstance(self.pin_allocator, TensorMemoryAllocator):
+            raise ValueError("Variable byte objects require a tensor allocator")
+        with self.host_mem_lock:
+            objects = self.pin_allocator.allocate_bytes(sizes)
+            if objects is not None:
+                for obj in objects:
+                    obj.parent_allocator = self
+            return objects
+
+    @_lmcache_nvtx_annotate
     def free(self, memory_obj: MemoryObj, allocator_type: Optional[str] = None) -> None:
         """Free one mixed-format memory object.
 

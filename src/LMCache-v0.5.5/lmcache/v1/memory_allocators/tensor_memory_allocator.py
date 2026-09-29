@@ -195,6 +195,41 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
         return tensor_mem_objs
 
     @_lmcache_nvtx_annotate
+    def allocate_bytes(self, sizes: list[int]) -> list[TensorMemoryObj] | None:
+        """Allocate independent uint8 objects through one address transaction."""
+        addresses = self.address_manager.allocate_sizes(sizes)
+        if addresses is None:
+            return None
+        objects: list[TensorMemoryObj] = []
+        try:
+            for size, (address, physical_size) in zip(sizes, addresses, strict=True):
+                shape = torch.Size([size])
+                obj = TensorMemoryObj(
+                    raw_data=self._get_buffer_slice(address, size),
+                    metadata=MemoryObjMetadata(
+                        shape, torch.uint8, address, physical_size, 1, 0,
+                        MemoryFormat.KV_2LTD, shapes=[shape], dtypes=[torch.uint8],
+                    ),
+                    # Attach ownership only after every object is constructed.
+                    parent_allocator=None,
+                )
+                objects.append(obj)
+        except BaseException:
+            for obj in objects:
+                obj.invalidate()
+            for address, physical_size in addresses:
+                self.address_manager.free(address, physical_size)
+            raise
+        self.num_active_allocations += len(objects)
+        for obj in objects:
+            obj.parent_allocator = self
+        self.stats_monitor.update_local_cache_usage(
+            self.address_manager.total_allocated_size
+        )
+        self.stats_monitor.update_active_memory_objs_count(self.num_active_allocations)
+        return objects
+
+    @_lmcache_nvtx_annotate
     def free(self, memory_obj: MemoryObj, allocator_type: Optional[str] = None) -> None:
         """Free one tensor-backed memory object.
 

@@ -32,7 +32,7 @@ from lmcache.v1.distributed.config import (
 )
 from lmcache.v1.distributed.error import L1Error, strerror
 from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2AdapterListener
-from lmcache.v1.distributed.l1_manager import L1Manager
+from lmcache.v1.distributed.l1_manager import L1Manager, L1OperationResult
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
@@ -185,6 +185,14 @@ class StorageManager:
         )
 
     # External APIs for serving engine integration code to call
+    def is_new_write_candidate(self, key: ObjectKey) -> bool:
+        """Avoid encoding existing objects; this does not reserve their absence."""
+        return self._l1_manager.is_new_write_candidate(key)
+
+    def abort_write(self, objects: dict[ObjectKey, MemoryObj]) -> None:
+        """Release unpublished reservations after the writer drains its work."""
+        self._l1_manager.abort_write(objects)
+
     @enable_tracing()
     def reserve_write(
         self,
@@ -209,6 +217,16 @@ class StorageManager:
                 reserved memory objects. Note that not all requested keys could be
                 reserved (e.g., out of memory or write conflict)
         """
+        reserve_result = self.reserve_write_results(keys, layout_desc, mode)
+        return {k: m for k, (e, m) in reserve_result.items() if m is not None}
+
+    def reserve_write_results(
+        self,
+        keys: list[ObjectKey],
+        layout_desc: MemoryLayoutDesc,
+        mode: Literal["new", "update", "all"],
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Reserve through L1 and retain capacity/conflict reasons for callers."""
         reserve_result = self._l1_manager.reserve_write(
             keys=keys,
             is_temporary=[False] * len(keys),
@@ -216,9 +234,13 @@ class StorageManager:
             mode=mode,
         )
 
-        result = {k: m for k, (e, m) in reserve_result.items() if m is not None}
-        successful_keys = list(result.keys())
-        failed_keys = [k for k, (e, m) in reserve_result.items() if m is None]
+        successful_keys: list[ObjectKey] = []
+        failed_keys: list[ObjectKey] = []
+        oom_keys: list[ObjectKey] = []
+        for key, (error, obj) in reserve_result.items():
+            (successful_keys if obj is not None else failed_keys).append(key)
+            if error == L1Error.OUT_OF_MEMORY:
+                oom_keys.append(key)
         self._event_bus.publish(
             Event(
                 event_type=EventType.SM_WRITE_RESERVED,
@@ -229,9 +251,6 @@ class StorageManager:
             )
         )
 
-        oom_keys = [
-            k for k, (e, _) in reserve_result.items() if e == L1Error.OUT_OF_MEMORY
-        ]
         if oom_keys:
             self._event_bus.publish(
                 Event(
@@ -240,7 +259,7 @@ class StorageManager:
                 )
             )
 
-        return result
+        return reserve_result
 
     @enable_tracing()
     def finish_write(

@@ -484,6 +484,7 @@ class L1Manager:
                 continue
 
             entry.write_lock.lock()
+            entry.memory_obj.clear_cached_codec_metadata()
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
             successful_keys.append(key)
 
@@ -532,6 +533,109 @@ class L1Manager:
             )
         )
         return ret
+
+    @l1_mgr_synchronized
+    def is_new_write_candidate(self, key: ObjectKey) -> bool:
+        """Check whether a key is absent; reserve_write remains authoritative."""
+        return key not in self._objects
+
+    @l1_mgr_synchronized
+    def reserve_write_bytes(
+        self,
+        keys: list[ObjectKey],
+        is_temporary: list[bool],
+        sizes: list[int],
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Atomically reserve new byte objects with per-key lengths for a load.
+
+        Hold the L1 lock through allocation and rollback. The ordinary allocator
+        checks physical alignment and fragmentation in one address transaction;
+        no object or listener sees a partial reservation. Failure leaves the
+        allocator unchanged instead of allocating and rolling back each key.
+        """
+        if len(keys) != len(sizes) or len(keys) != len(is_temporary):
+            raise ValueError("Reservation keys, byte sizes and retention must match")
+        if len(set(keys)) != len(keys):
+            raise ValueError("Reservation keys must be unique")
+        if not keys:
+            return {}
+        if any(key in self._objects for key in keys):
+            return {key: (L1Error.KEY_NOT_WRITABLE, None) for key in keys}
+        if not isinstance(self._memory_manager, L1MemoryManager):
+            raise ValueError("Variable byte objects require a tensor-backed CPU L1")
+
+        objects: list[MemoryObj] = []
+        states: dict[ObjectKey, L1ObjectState] = {}
+        committed = False
+        try:
+            err, objects = self._memory_manager.allocate_bytes(sizes)
+            if err != L1Error.SUCCESS:
+                return {key: (err, None) for key in keys}
+            if len(objects) != len(keys):
+                raise RuntimeError("L1 allocator returned an invalid object count")
+            for key, temporary, obj in zip(keys, is_temporary, objects, strict=True):
+                state = L1ObjectState(
+                    memory_obj=obj,
+                    write_lock=TTLLock(self._write_ttl_seconds),
+                    read_lock=TTLLock(self._read_ttl_seconds),
+                    is_temporary=temporary,
+                )
+                state.write_lock.lock()
+                states[key] = state
+            self._objects.update(states)
+            committed = True
+        finally:
+            if not committed:
+                for key in states:
+                    self._objects.pop(key, None)
+                if objects:
+                    self._memory_manager.free(objects)
+
+        try:
+            for listener in self._registered_listeners:
+                listener.on_l1_keys_reserved_write(keys)
+            self._event_bus.publish(
+                Event(event_type=EventType.L1_WRITE_RESERVED, metadata={"keys": keys})
+            )
+        except Exception:
+            self._abort_write(dict(zip(keys, objects, strict=True)))
+            raise
+        return {
+            key: (L1Error.SUCCESS, obj)
+            for key, obj in zip(keys, objects, strict=True)
+        }
+
+    @l1_mgr_synchronized
+    def abort_write(self, objects: dict[ObjectKey, MemoryObj]) -> None:
+        """Discard this writer's unpublished objects after its DMA is drained."""
+        self._abort_write(objects)
+
+    def _abort_write(self, objects: dict[ObjectKey, MemoryObj]) -> None:
+        # Caller holds the L1 lock. Identity prevents a late failure from
+        # deleting a replacement object after a TTL expiry or another writer.
+        keys: list[ObjectKey] = []
+        discarded: list[MemoryObj] = []
+        for key, obj in objects.items():
+            entry = self._objects.get(key)
+            if entry is None or entry.memory_obj is not obj:
+                continue
+            if entry.read_lock.is_locked():
+                continue
+            keys.append(key)
+            discarded.append(obj)
+            del self._objects[key]
+        if not keys:
+            return
+        meta = [self._object_meta(obj) for obj in discarded]
+        self._memory_manager.free(discarded)
+        for listener in self._registered_listeners:
+            listener.on_l1_keys_deleted_by_manager(keys)
+        self._event_bus.publish(
+            Event(
+                event_type=EventType.L1_KEYS_EVICTED,
+                metadata={"keys": keys, "meta": meta},
+            )
+        )
 
     @l1_mgr_synchronized
     def finish_write(

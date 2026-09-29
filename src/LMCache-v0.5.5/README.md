@@ -10,13 +10,20 @@ and Apache-2.0 `LICENSE` describe the upstream project.
 LMCache owns keys, requests, worker routing, batches, the ordinary GPU staging
 buffer, L1 allocation, CPU/GPU payload transfers, L2 storage, locks, eviction,
 prefetch and completion callbacks. TLRC is an optional GPU codec at that boundary.
-Disabling `tlrc_mode` selects the upstream raw transfer path.
+Disabling `tlrc_mode` selects the raw transfer path. Both variants share the
+GPU-prefix-aware lookup described below.
 
 Store follows the upstream one-object batch: gather into the normal staging
 views, encode on GPU, reserve an ordinary byte MemoryObj using the actual encoded
 length, and call LMCache's `lmcache_memcpy_async_d2h`. Its existing finish-write
 callback controls visibility. Objects larger than their original representation
 remain eligible under the ordinary allocator/quota rules.
+Existing L1 keys are skipped before gather/encode; the actual reservation still
+arbitrates concurrent writers. A real capacity failure stops further encoding in
+that store batch, across object groups, while already submitted objects complete
+normally. Key conflicts do not stop the batch, and later stores can retry. The
+first rejected object's encoding cost is unavoidable without predicting its size;
+no estimated compression ratio or raw-size bound controls admission.
 
 Restore follows the host's existing batch and window traversal: LMCache copies
 stored bytes with `lmcache_memcpy_async_h2d`, TLRC decodes into the normal staging
@@ -41,16 +48,32 @@ container offsets change. Alignment copies are included in the integration cost
 and reported as input D2D bytes/calls. The codec returns a ready device container.
 The ordinary Torch allocator's stream tracking retains that output through async
 D2H. On restore, the host retains CPU objects through H2D and codec completion.
-Errors in this hook drain its submitted work before the read context unwinds.
+The enclosing host store owns unpublished reservations before D2H and drains
+its stream once before rolling them back on copy failure. Restore errors drain
+submitted work before the read context unwinds. The codec's ready-return and
+container-assembly lifetime synchronization remain required; this integration
+does not change the public synchronous encode/decode contract.
 No upstream TTL or lock semantics are replaced.
 
 CPU L1 objects use ordinary uint8 MemoryObj allocations, with their real byte
 length and allocator alignment. No MemoryObj ownership wrapper or unpublished
 allocation subsystem is used. FS lookup exposes actual stored lengths only for
-compressed lookups; prefetch uses those byte layouts with the original reserve,
-load-plan, retention and completion logic. Loaded containers are validated before
+compressed lookups. L1 reserves variable-sized byte objects with one allocator
+address transaction, using physical alignment and first-fit free-block checks.
+The allocator plans against detached descriptors and commits only when the whole
+batch fits. Tensor-object construction failures return every reserved span before
+publication. The existing fixed and lazily grown CPU arenas both support this
+path; there is no additional pool. Load plans, retention and completion remain
+host-owned. Loaded containers are validated before
 codec use. Unsupported L2 backends and per-adapter serde are rejected when TLRC is
 selected; their upstream raw capabilities remain available.
+
+Parsed container metadata belongs to the individual tensor-backed MemoryObj.
+Prefetch validation and subsequent restores reuse it while bytes are immutable
+under host locks. Write admission, logical-length changes and allocator release
+invalidate it; a new object at the same address cannot inherit it. This cache
+contains neither payload copies nor decode plans. Device/layout validation and
+nvCOMP preflight/completion checks still run for every decode.
 
 For unified recurrent state, the vLLM registration hook uses actual MambaSpec
 shapes/dtypes to expose separate BF16/FP32 (or engine-declared) views without
@@ -59,6 +82,37 @@ not touch page padding or sibling storage. This shared layout compatibility hook
 applies to raw and compressed registration and is recorded separately from codec
 performance; the raw comparison therefore includes this explicit compatibility
 adaptation. Cache namespaces must match their registered layouts.
+
+## GPU prefix and lookup lifecycle
+
+The current vLLM MP connector submits lookup after the scheduler supplies the
+GPU-resident prefix. The existing IPC key carries the full token sequence for
+hashing and an aligned `[start, end)` range for lookup. Windowed groups retain
+the boundary overlap needed for restoration. Fully GPU-covered complete chunks
+do not trigger L2 loads. Lookup results are absolute token/chunk endpoints for
+the engine, while LMCache hit counters count only the range actually looked up;
+GPU-resident tokens are not reported as external hits. Other clients requesting
+`start=0` retain full-prefix lookup.
+
+Lookup, lock cleanup and transfer share session-owned incremental hashes.
+Token replacement and hash access are atomic, and only hashes whose full token
+prefix still matches can be reused. Empty lookup ranges return before hashing;
+session-end touching consumes only hashes already used by lookup or transfer.
+Hash caches end with their sessions rather than accumulating across requests.
+
+The submitted range is frozen until completion. If the engine's usable GPU
+prefix shrinks below it, the connector waits for completion, releases this
+lookup's locks and falls back to local computation. It never advertises a suffix
+as a complete remote prefix or frees in-flight I/O buffers. Lock cleanup is
+clipped to the session's actual lookup range. Early queue-entry prefetch is not
+used; lookup starts when GPU coverage is known, for both raw and TLRC.
+
+The server's `storage_manager.tlrc` status separates capacity and key-conflict
+rejections, objects skipped before encoding because they already exist, and
+objects skipped after the batch exhausts capacity. Skip counters are published
+once per completed or aborted host batch. Encode attempts remain visible while
+in flight; completion counters are updated together. Lookup completion events include
+`lookup_start_tokens` so partial-range hit counters remain interpretable.
 
 ## Configuration
 
@@ -87,15 +141,19 @@ behavior when operations outlive a configured lock TTL.
 | `tlrc.integrations.lmcache.options` | Codec-only configuration parsing |
 | `tlrc.integrations.lmcache.package` | Canonical device-container assembly and host inspection |
 | `tlrc.integrations.lmcache.codec` | GPU encode/decode of one host object |
-| `lmcache/v1/distributed/tlrc.py` | Thin bridge to native reservations and memcpy helpers; codec counters |
+| `lmcache/v1/distributed/tlrc.py` | GPU codec bridge, exact-size reservations, batch capacity feedback and counters |
 | `distributed/config.py`, `storage_manager.py` | Opt-in, capabilities and lifecycle wiring |
+| `distributed/l1_manager.py`, `memory_manager/l1_memory_manager.py` | Atomic byte reservations and DMA-completed write rollback |
+| `memory_management.py`, `memory_allocators/` | Variable-size address planning, object allocation and parsed metadata lifetime |
 | `multiprocess/modules/lmcache_driven_transfer.py` | Codec hooks around upstream gather/scatter stages |
 | `distributed/l2_adapters/base.py`, `fs_l2_adapter.py` | Optional length-bearing lookup contract |
 | `distributed/storage_controllers/prefetch_controller.py` | Byte allocation descriptors and validation for variable-length objects |
-| `integration/vllm/recurrent_state_views.py`, `lmcache_mp_connector.py` | Typed recurrent-state registration |
+| `integration/vllm/recurrent_state_views.py`, `lmcache_mp_connector.py` | Typed recurrent-state registration and GPU-prefix-aware lookup |
+| `integration/vllm/vllm_multi_process_adapter.py`, `multiprocess/modules/lookup.py` | Aligned lookup ranges, absolute result endpoints and range-scoped lock cleanup |
+| `multiprocess/session.py`, `engine_context.py`, `modules/blend/` | Shared incremental token hashing and session lifecycle |
 
 Paths without the package prefix are relative to `lmcache/v1/`. Native/CUDA
-kernels, staging allocation, lock and eviction implementations follow upstream.
+kernels, staging allocation, TTL lock primitives and eviction policy follow upstream.
 Upstream client lifecycle code and worker affinity are retained.
 
 `GET /status -> storage_manager -> tlrc` reports encode attempts/successes/errors,

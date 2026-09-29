@@ -1082,27 +1082,26 @@ class PrefetchController(StorageControllerInterface):
         # Batch reserve_write by object_group_id so each group uses its own
         # tensor shapes.
         write_results: dict[ObjectKey, tuple[L1Error, MemoryObj | None]] = {}
-        by_group = sorted(keys_to_reserve, key=attrgetter("object_group_id"))
-        for gid, group_iter in groupby(by_group, key=attrgetter("object_group_id")):
-            group_keys = list(group_iter)
-            gld = request.group_layout_descs[gid]
-            if self._object_codec is not None:
-                from lmcache.v1.distributed.tlrc import byte_layout
-                # Variable lengths require per-key allocation descriptors, not
-                # another admission policy or changes to the load plan.
-                for key in group_keys:
-                    write_results.update(self._l1_manager.reserve_write(
-                        keys=[key], is_temporary=[not retention_map[key]],
-                        layout_desc=byte_layout(request.load_object_sizes[key]),
-                        mode="new"))
-                continue
-            gr = self._l1_manager.reserve_write(
-                keys=group_keys,
-                is_temporary=[not retention_map[k] for k in group_keys],
-                layout_desc=gld,
-                mode="new",
+        if self._object_codec is not None:
+            write_results = self._l1_manager.reserve_write_bytes(
+                keys=keys_to_reserve,
+                is_temporary=[not retention_map[key] for key in keys_to_reserve],
+                sizes=[request.load_object_sizes[key] for key in keys_to_reserve],
             )
-            write_results.update(gr)
+        else:
+            by_group = sorted(keys_to_reserve, key=attrgetter("object_group_id"))
+            for gid, group_iter in groupby(
+                by_group, key=attrgetter("object_group_id")
+            ):
+                group_keys = list(group_iter)
+                gld = request.group_layout_descs[gid]
+                gr = self._l1_manager.reserve_write(
+                    keys=group_keys,
+                    is_temporary=[not retention_map[k] for k in group_keys],
+                    layout_desc=gld,
+                    mode="new",
+                )
+                write_results.update(gr)
 
         reserved: set[ObjectKey] = set()
         oom_keys: list[ObjectKey] = []

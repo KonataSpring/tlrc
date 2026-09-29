@@ -314,8 +314,10 @@ class ManagedProcess:
         self.log_path = log_path
         self.proc: subprocess.Popen[str] | None = None
         self._log_fh: Any | None = None
+        self._stopped = False
 
     def start(self) -> None:
+        self._stopped = False
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log_fh = self.log_path.open("w", encoding="utf-8")
         self._log_fh.write("$ " + " ".join(self.cmd) + "\n\n")
@@ -352,33 +354,106 @@ class ManagedProcess:
             return ""
         return "\n".join(lines[-max_lines:])
 
-    def stop(self, timeout_s: float = 20.0) -> None:
+    def _group_active(self) -> bool:
+        """Check the isolated POSIX group, including children of an exited leader."""
+        proc = self.proc
+        if proc is None or os.name == "nt":
+            return False
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return False
+        if sys.platform.startswith("linux"):
+            # An orphan zombie cannot write files and may await container PID 1.
+            # Do not mistake it for a live server or wait forever for its reaper.
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    fields = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except PermissionError:
+                    return True
+                if int(fields[2]) == proc.pid and fields[0] not in ("Z", "X"):
+                    return True
+            return False
+        return True
+
+    def _signal_tree(self, action: Literal["terminate", "kill"]) -> None:
         proc = self.proc
         if proc is None:
             return
-        if proc.poll() is None:
+        if action not in ("terminate", "kill"):
+            raise ValueError(f"Unsupported process action: {action}")
+        group_signalled = False
+        if os.name != "nt":
             try:
-                if os.name != "nt":
-                    os.killpg(proc.pid, signal.SIGTERM)
+                os.killpg(proc.pid, signal.SIGKILL if action == "kill" else signal.SIGTERM)
+                group_signalled = True
+            except ProcessLookupError:
+                pass
+        if proc.poll() is None and (action == "kill" or not group_signalled):
+            # Also target the owned leader directly: a missing/changed group is
+            # not proof that the Popen process has exited.
+            try:
+                if action == "kill":
+                    proc.kill()
                 else:
                     proc.terminate()
             except ProcessLookupError:
                 pass
-            try:
-                proc.wait(timeout=timeout_s)
-            except subprocess.TimeoutExpired:
+
+    def _wait_stopped(self, timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            parent_stopped = self.proc is None or self.proc.poll() is not None
+            if parent_stopped and not self._group_active():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
+
+    def stop(self, timeout_s: float = 120.0, *, kill_timeout_s: float = 20.0) -> None:
+        try:
+            if self._stopped or self.proc is None:
+                return
+            self._signal_tree("terminate")
+            if not self._wait_stopped(timeout_s):
+                self._signal_tree("kill")
+                if not self._wait_stopped(kill_timeout_s):
+                    raise RuntimeError(
+                        f"{self.name} process tree (pid={self.proc.pid}) is still active "
+                        f"after terminate ({timeout_s}s) and kill ({kill_timeout_s}s)"
+                    )
+            self._stopped = True
+        finally:
+            if self._log_fh is not None:
                 try:
-                    if os.name != "nt":
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    else:
-                        proc.kill()
-                except ProcessLookupError:
-                    pass
-                proc.wait(timeout=5)
-        if self._log_fh is not None:
-            self._log_fh.flush()
-            self._log_fh.close()
-            self._log_fh = None
+                    self._log_fh.close()
+                finally:
+                    self._log_fh = None
+
+
+def stop_serving_processes(
+    processes: Sequence[tuple[str, ManagedProcess | None]],
+) -> dict[str, Any]:
+    """Attempt every owned service; one shutdown error must not skip the others."""
+    records: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for name, process in reversed(processes):
+        if process is None or id(process) in seen:
+            continue
+        seen.add(id(process))
+        record = {"name": name, "pid": getattr(process, "pid", None), "stopped": False}
+        try:
+            process.stop()
+            record["stopped"] = True
+        except Exception as error:
+            record.update(error_type=type(error).__name__, error=str(error))
+        records.append(record)
+    return {"processes": records, "processes_stopped": all(r["stopped"] for r in records)}
 
 
 def positive_int(value: str) -> int:
@@ -2785,7 +2860,7 @@ def prepare_clean_dir(path: Path) -> None:
 def _validate_lmcache_l2_path(path: Path, *, scenario_dir: Path) -> Path:
     resolved_path = path.resolve()
     resolved_scenario = scenario_dir.resolve()
-    if resolved_path == resolved_scenario or resolved_scenario not in resolved_path.parents:
+    if (path.is_symlink() or resolved_path != resolved_scenario / "lmcache_l2_fs"):
         raise RuntimeError(f"Refusing to clean unexpected LMCache L2 path: {resolved_path}")
     return resolved_path
 
@@ -2820,6 +2895,39 @@ def cleanup_lmcache_l2_fs(path: Path, *, scenario_dir: Path) -> bool:
     except FileNotFoundError:
         return False
     return True
+
+
+def cleanup_engine_scenario(
+    processes: Sequence[tuple[str, ManagedProcess | None]],
+    *, scenario_dir: Path, l2_path: Path, keep_l2: bool,
+) -> dict[str, Any]:
+    report = stop_serving_processes(processes)
+    report["recorded_at_unix_ns"] = time.time_ns()
+    report["errors"] = [
+        f"{r['name']}: {r['error']}" for r in report["processes"] if not r["stopped"]
+    ]
+    report["l2_path"] = path_for_record(l2_path)
+    if keep_l2:
+        report["l2_status"] = "kept"
+    elif not report["processes_stopped"]:
+        # A live process can recreate files, or still hold outstanding I/O.
+        report["l2_status"] = "skipped_processes_active"
+    else:
+        try:
+            removed = cleanup_lmcache_l2_fs(l2_path, scenario_dir=scenario_dir)
+            report["l2_status"] = "removed" if removed else "absent"
+        except Exception as error:
+            report["l2_status"] = "failed"
+            report["errors"].append(f"L2 cleanup: {error}")
+    report["complete"] = not report["errors"]
+    try:
+        write_json(scenario_dir / "cleanup.json", report)
+    except OSError as error:
+        report["complete"] = False
+        report["errors"].append(f"Cleanup record: {error}")
+    if not report["complete"]:
+        print(f"[cleanup-failed] {scenario_dir}: {'; '.join(report['errors'])}", file=sys.stderr)
+    return report
 
 
 def make_lmcache_env(args: argparse.Namespace, tmp_dir: Path) -> dict[str, str]:
@@ -3046,6 +3154,7 @@ def load_tokenizer_for_counting(model_dir: Path, trust_remote_code: bool) -> Any
 def start_engine_services(
     args: argparse.Namespace, *, engine: Engine, scenario: Scenario,
     model_dir: Path, scenario_dir: Path, logs_dir: Path, tmp_dir: Path, l2_path: Path,
+    owned_processes: list[tuple[str, ManagedProcess | None]] | None = None,
 ) -> tuple[ManagedProcess, ManagedProcess, dict[str, Any]]:
     """Start one pair, with at most one explicit auto-chunk alignment restart."""
     startup: dict[str, Any] = {
@@ -3075,6 +3184,8 @@ def start_engine_services(
                 args, tlrc_enabled=scenario == "tlrc", l2_path=l2_path)
             record["lmcache_command"] = lmcache_cmd
             lmcache_proc = ManagedProcess("lmcache", lmcache_cmd, lmcache_env, attempt_logs / "lmcache.log")
+            if owned_processes is not None:
+                owned_processes.append(("lmcache", lmcache_proc))
             lmcache_proc.start()
             wait_for_url(f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/healthcheck",
                          timeout_s=args.lmcache_startup_timeout_s, process=lmcache_proc, label="LMCache")
@@ -3087,19 +3198,20 @@ def start_engine_services(
                 engine_cmd = build_sglang_command(args, model_dir, lmcache_config_path=config_path)
             record["engine_command"] = engine_cmd
             engine_proc = ManagedProcess(engine, engine_cmd, env, attempt_logs / f"{engine}.log")
+            if owned_processes is not None:
+                owned_processes.append((engine, engine_proc))
             engine_proc.start()
             wait_for_url(f"http://{args.host}:{args.port}/v1/models",
                          timeout_s=args.engine_startup_timeout_s, process=engine_proc, label=engine)
         except BaseException as error:
-            if engine_proc is not None:
-                engine_proc.stop()
-            if lmcache_proc is not None:
-                lmcache_proc.stop()
+            stopped = stop_serving_processes([("lmcache", lmcache_proc), (engine, engine_proc)])
+            record["cleanup"] = stopped
             log = (attempt_logs / f"{engine}.log").read_text(errors="replace") if (attempt_logs / f"{engine}.log").exists() else ""
             record.update(status="failed", error=str(error)[-4000:], geometry=recorded_geometry(log))
             next_chunk = (aligned_chunk_from_startup(log, args.lmcache_chunk_size)
                           if isinstance(error, Exception) and engine == "vllm" and attempt == 0
                           and args.requested_lmcache_chunk_size == "auto"
+                          and stopped["processes_stopped"]
                           and not getattr(args, "_chunk_negotiated", False) else None)
             record["alignment_retry_chunk_size"] = next_chunk
             write_json(scenario_dir / "startup.json", startup)
@@ -3161,12 +3273,14 @@ def run_engine_scenario(
     lmcache_proc: ManagedProcess | None = None
     engine_proc: ManagedProcess | None = None
     scenario_manifest: dict[str, Any] | None = None
+    owned_processes: list[tuple[str, ManagedProcess | None]] = []
     progress: dict[str, Any] = {"stage": "startup", "persisted_request_count": 0}
 
     try:
         lmcache_proc, engine_proc, startup = start_engine_services(
             args, engine=engine, scenario=scenario, model_dir=model_dir,
-            scenario_dir=scenario_dir, logs_dir=logs_dir, tmp_dir=tmp_dir, l2_path=l2_path)
+            scenario_dir=scenario_dir, logs_dir=logs_dir, tmp_dir=tmp_dir, l2_path=l2_path,
+            owned_processes=owned_processes)
         settle_options = {"process": lmcache_proc,
                           "diagnostics_path": scenario_dir / "storage_status.jsonl"}
 
@@ -3445,19 +3559,16 @@ def run_engine_scenario(
                   file=sys.stderr)
         raise
     finally:
-        if engine_proc is not None:
-            engine_proc.stop()
-        if lmcache_proc is not None:
-            lmcache_proc.stop()
-        if not args.keep_lmcache_l2_fs:
-            try:
-                cleaned = cleanup_lmcache_l2_fs(l2_path, scenario_dir=scenario_dir)
-                if scenario_manifest is not None:
-                    scenario_manifest["l2_fs_cleaned"] = cleaned
-            except Exception as exc:
-                if scenario_manifest is not None:
-                    scenario_manifest["l2_fs_cleanup_error"] = str(exc)
-                print(f"Warning: failed to clean LMCache L2 FS at {l2_path}: {exc}", file=sys.stderr)
+        # The registry also retains handles from partially failed startup attempts.
+        owned_processes.extend([("lmcache", lmcache_proc), (engine, engine_proc)])
+        cleanup = cleanup_engine_scenario(
+            owned_processes, scenario_dir=scenario_dir, l2_path=l2_path,
+            keep_l2=args.keep_lmcache_l2_fs)
+        if scenario_manifest is not None:
+            scenario_manifest["cleanup"] = cleanup
+            scenario_manifest["l2_fs_cleaned"] = cleanup["l2_status"] == "removed"
+            if not cleanup["complete"]:
+                scenario_manifest["l2_fs_cleanup_error"] = "; ".join(cleanup["errors"])
 
 
 def add_common_args(
@@ -3732,6 +3843,7 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
     scenario_manifests: list[dict[str, Any]] = []
     prompt_sets: list[dict[str, Any]] = []
     started_at = datetime.now().isoformat(timespec="seconds")
+    cleanup_failed = False
 
     for token_pair in args.token_pairs:
         runtime_args = make_token_pair_args(args, token_pair)
@@ -3795,11 +3907,16 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
             all_iterations.extend(iteration_metrics)
             all_requests.extend(request_metrics)
             scenario_manifests.append(scenario_manifest)
+            cleanup_failed = not scenario_manifest["cleanup"]["complete"]
             prompt_sets[-1]["lmcache_chunk_size"] = runtime_args.lmcache_chunk_size
             for record in prompt_sets[-1]["mrc_prompts"]:
                 shared = record.get("previous_request_shared_tokens")
                 if shared is not None:
                     record["chunk_aligned_shared_tokens"] = shared // runtime_args.lmcache_chunk_size * runtime_args.lmcache_chunk_size
+            if cleanup_failed:
+                break
+        if cleanup_failed:
+            break
 
     runs_csv = output_dir / f"{engine}_lmcache_tlrc_runs.csv"
     requests_csv = output_dir / f"{engine}_lmcache_tlrc_requests.csv"
@@ -3848,4 +3965,6 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
                             if engine == "vllm" else 0)
     if missing_engine_cache:
         print(f"Incomplete engine cache accounting: {missing_engine_cache} windows lack fresh GPU/connector counters", file=sys.stderr)
+    if cleanup_failed:
+        return 70  # Persist measured results, but do not launch another dirty case.
     return 1 if missing_usage or missing_lookup or missing_engine_cache or any(not row.ok for row in all_requests) else 0

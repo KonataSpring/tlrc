@@ -671,6 +671,7 @@ class LMCacheMPSchedulerAdapter:
         # - _per_server_hits: {request_id: {server_url: hit_chunks}}.
         #   Per-server hit counts, used to detect disagreement and free tail locks.
         self._pending_lookups: set[str] = set()
+        self._lookup_starts: dict[str, int] = {}
         self._unacked_lookups: dict[str, _LookupAck] = {}
         self._finished_lookup_results: dict[str, int] = {}
         self._per_server_hits: dict[str, dict[str, int]] = {}
@@ -774,6 +775,7 @@ class LMCacheMPSchedulerAdapter:
         token_ids: list[int],
         cache_salt: str = "",
         request_configs: dict[str, Any] | None = None,
+        start: int = 0,
     ):
         """
         Submit a new lookup request to LMCache if there is no ongoing request.
@@ -790,6 +792,8 @@ class LMCacheMPSchedulerAdapter:
                 cache_salt values produce separate cache entries.
             request_configs: Optional LMCache request configs to include in
                 the IPC key.
+            start: Aligned GPU-covered prefix to omit from the lookup. Hashing
+                still uses the complete token sequence.
 
         Returns:
             None
@@ -813,10 +817,14 @@ class LMCacheMPSchedulerAdapter:
         aligned_end = (
             len(token_ids) // self.lmcache_tokens_per_chunk
         ) * self.lmcache_tokens_per_chunk
+        if type(start) is not int or start < 0 or start > aligned_end:
+            raise ValueError("Lookup start must lie within the complete token chunks")
+        if start % self.lmcache_tokens_per_chunk:
+            raise ValueError("Lookup start must be LMCache chunk aligned")
 
         key = self._create_key(
             token_ids,
-            start=0,
+            start=start,
             end=aligned_end,
             request_id=request_id,
             cache_salt=cache_salt,
@@ -835,6 +843,7 @@ class LMCacheMPSchedulerAdapter:
             futures=futures, submitted_at=time.monotonic()
         )
         self._pending_lookups.add(request_id)
+        self._lookup_starts[request_id] = start
         self._lookup_params[request_id] = (token_ids, cache_salt, request_configs)
 
     def _free_inconsistent_lookup_locks(
@@ -1005,11 +1014,16 @@ class LMCacheMPSchedulerAdapter:
             request_id: The ID of the finished request.
         """
         self._pending_lookups.discard(request_id)
+        self._lookup_starts.pop(request_id, None)
         self._unacked_lookups.pop(request_id, None)
         self._lookup_status.pop(request_id, None)
         self._finished_lookup_results.pop(request_id, None)
         self._per_server_hits.pop(request_id, None)
         self._lookup_params.pop(request_id, None)
+
+    def lookup_start(self, request_id: str) -> int:
+        """Frozen GPU-covered boundary for the submitted lookup."""
+        return self._lookup_starts.get(request_id, 0)
 
     def shutdown(self) -> None:
         """Shutdown the scheduler adapter and its resources."""

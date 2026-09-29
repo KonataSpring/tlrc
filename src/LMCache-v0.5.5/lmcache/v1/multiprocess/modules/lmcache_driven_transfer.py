@@ -484,6 +484,7 @@ def transfer_kv_per_object_group(
     store_codec: Callable[[int, list[torch.Tensor]], None] | None = None,
     restore_codec: Callable[[MemoryObj, list[torch.Tensor]], None] | None = None,
     store_skip: Sequence[bool] | None = None,
+    store_admit: Callable[[int], bool] | None = None,
 ) -> None:
     """Helper function to transfer memory objects of a single object group
     to/from GPU, with batching support.
@@ -553,6 +554,8 @@ def transfer_kv_per_object_group(
             if batch_size != 1 or is_h2d or store_skip is None:
                 raise ValueError("Encoded store follows the upstream one-object store batch")
             if store_skip[start_object_idx]:
+                continue
+            if store_admit is not None and not store_admit(start_object_idx):
                 continue
         elif any(mo is None for mo in memory_object_batch):
             if is_h2d:
@@ -1215,24 +1218,31 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
             all_dict: dict[ObjectKey, MemoryObj] = {}
             total_bytes: int = 0
             store_succeeded = False
+            store_batch = None
             try:
+                if self._ctx.storage_manager.tlrc is not None:
+                    from lmcache.v1.distributed.tlrc import StoreBatchState
+
+                    store_batch = StoreBatchState(reservations=all_dict)
                 for obj_group_id in range(num_object_groups):
                     obj_keys = obj_keys_per_obj_group[obj_group_id]
                     skip_mask = skipped_chunks[obj_group_id]
                     manager = self._ctx.storage_manager
                     if manager.tlrc is not None:
+                        assert store_batch is not None
                         def store_object(index: int, tensors: list[torch.Tensor]) -> None:
-                            obj = manager.tlrc.store(
-                                tensors, obj_keys[index], manager, cache_context.stream)
-                            if obj is not None:
-                                all_dict[obj_keys[index]] = obj
+                            manager.tlrc.store(
+                                tensors, obj_keys[index], manager, cache_context.stream,
+                                store_batch)
                         transfer_kv_per_object_group(
                             cache_context, block_ids_per_group_gpu,
                             [None] * len(obj_keys), object_group_id=obj_group_id,
                             batch_size=1, skip_first_n_tokens=0,
                             direction=lmcache_native.TransferDirection.D2H,
                             transfer_key=transfer_key, store_codec=store_object,
-                            store_skip=skip_mask)
+                            store_skip=skip_mask,
+                            store_admit=lambda index: manager.tlrc.should_encode(
+                                obj_keys[index], manager, store_batch))
                         continue
                     keys_to_reserve = [
                         k for i, k in enumerate(obj_keys) if not skip_mask[i]
@@ -1275,7 +1285,13 @@ class LMCacheDrivenTransferModule(InstanceLivenessTarget):
                 store_succeeded = True
             except Exception:
                 logger.exception("Cannot store keys due to exception")
+                # No failed batch is published. Drain outstanding D2H before
+                # returning this writer's reservations to the host allocator.
+                cache_context.stream.synchronize()
+                self._ctx.storage_manager.abort_write(all_dict)
             finally:
+                if store_batch is not None:
+                    self._ctx.storage_manager.tlrc.finish_store_batch(store_batch)
                 event_backend.record_event(event, cache_context.stream)
                 # Fail closed: commit the reserved objects only when every chunk
                 # copied successfully; otherwise the whole store is skipped.

@@ -465,8 +465,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     - lmcache.mp.mq_timeout: timeout (seconds) for message queue requests.
     - lmcache.mp.heartbeat_interval: interval (seconds) between server
       heartbeat pings.
-    - lmcache.mp.eager_prefetch: submit the LMCache lookup when a request
-      enters vLLM's waiting queue. Disabled by default.
+    Lookups start after vLLM supplies the locally computed prefix, so L2
+    loads cover the missing range rather than speculating over GPU hits.
     """
 
     def __init__(
@@ -493,12 +493,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         cache_model_name = get_dcp_decorated_model_name(vllm_config, kv_cache_config)
 
         assert vllm_config.kv_transfer_config is not None
-
-        self._eager_prefetch: bool = bool(
-            vllm_config.kv_transfer_config.get_from_extra_config(
-                "lmcache.mp.eager_prefetch", False
-            )
-        )
 
         # Multi-server: prefer lmcache.mp.server_urls (list or comma-separated
         # string) over the single-server lmcache.mp.host / lmcache.mp.port.
@@ -1052,11 +1046,23 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             tracker.state = LMCacheMPRequestState.BYPASS_LMCACHE
             return 0, False
 
+        lookup_alignment = math.lcm(
+            self._hit_alignment_tokens,
+            self.scheduler_adapter.lmcache_tokens_per_chunk,
+        )
+        gpu_prefix = num_computed_tokens // lookup_alignment * lookup_alignment
+        # Preserve engine-hit reporting even when no external chunk is needed.
+        tracker.num_vllm_hit_tokens = (
+            num_computed_tokens
+            // self._hit_alignment_tokens
+            * self._hit_alignment_tokens
+        )
         self.scheduler_adapter.maybe_submit_lookup_request(
             request.request_id,
             token_ids=tracker.get_token_ids(),
             cache_salt=tracker.cache_salt,
             request_configs=tracker.request_configs,
+            start=gpu_prefix,
         )
 
         ret = self.scheduler_adapter.check_lookup_result(request.request_id)
@@ -1066,20 +1072,29 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if ret == 0:
             return 0, False
 
+        lookup_start = self.scheduler_adapter.lookup_start(request.request_id)
+        if gpu_prefix < lookup_start:
+            # The earlier GPU prefix is no longer usable. The lookup has
+            # completed, so release its locks and let vLLM recompute; a suffix
+            # hit must never be advertised as a complete remote prefix.
+            self.scheduler_adapter.free_lookup_locks(
+                token_ids=tracker.get_token_ids(), start=0, end=ret,
+                request_id=request.request_id, cache_salt=tracker.cache_salt,
+                request_configs=tracker.request_configs,
+            )
+            self.scheduler_adapter.cleanup_lookup_result(request.request_id)
+            tracker.state = LMCacheMPRequestState.BYPASS_LMCACHE
+            return 0, False
+
         assert ret % self.scheduler_adapter.lmcache_tokens_per_chunk == 0
 
         # Update num stored tokens for the tracker
-        tracker.increase_num_stored_tokens(ret)
+        # A GPU-covered prefix was not looked up and may still need storing.
+        if lookup_start == 0:
+            tracker.increase_num_stored_tokens(ret)
 
-        # Save the vllm and lmcache hit tokens. The vLLM hit count is
-        # rounded down to a boundary aligned for every engine group (e.g.
-        # a full-prompt APC hit reports ``num_prompt_tokens - 1``), so the
-        # retrieve-skip range stays paged-chunk-aligned in all groups.
-        tracker.num_vllm_hit_tokens = (
-            num_computed_tokens
-            // self._hit_alignment_tokens
-            * self._hit_alignment_tokens
-        )
+        # The local hit recorded above stays aligned for every engine group,
+        # including full-prompt APC hits reporting num_prompt_tokens - 1.
         tracker.num_lmcache_hit_tokens = ret
 
         need_to_load = max(0, ret - num_computed_tokens)
@@ -1095,25 +1110,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             "vLLM hit is: %d, Need to load is %d", num_computed_tokens, need_to_load
         )
         return need_to_load, need_to_load > 0
-
-    def on_new_request(self, request: "Request") -> None:
-        """Submit an LMCache lookup when a request enters the waiting queue.
-
-        Args:
-            request (Request): The request object.
-        """
-        if self.role != KVConnectorRole.SCHEDULER:
-            return
-        if not self._eager_prefetch or request.resumable:
-            return
-
-        tracker = self._get_or_create_request_tracker(request)
-        self.scheduler_adapter.maybe_submit_lookup_request(
-            request.request_id,
-            token_ids=tracker.get_token_ids(),
-            cache_salt=tracker.cache_salt,
-            request_configs=tracker.request_configs,
-        )
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int

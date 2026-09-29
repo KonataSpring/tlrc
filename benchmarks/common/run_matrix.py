@@ -388,7 +388,8 @@ def main() -> int:
             if first["kind"] == "e2e":
                 for server_log in directory.rglob("*.log"):
                     text += server_log.read_text(encoding="utf-8", errors="replace")
-            if code in (70, -11, 139, -6, 134) or fatal_gpu_error(text) or not args.continue_on_error:
+            if (code in (70, -11, 139, -6, 134) or fatal_gpu_error(text)
+                    or "[cleanup-failed]" in text or not args.continue_on_error):
                 break
     from common.summarize_results import summarize
     summarize(root)

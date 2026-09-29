@@ -5,9 +5,9 @@ in the multiprocess cache server.
 """
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Optional, overload
+from typing import Any, Optional
 import threading
 import time
 
@@ -36,7 +36,7 @@ class Session:
 
     request_id: str
     hasher: TokenHasher
-    token_ids: list[int] = field(default_factory=list)
+    token_ids: tuple[int, ...] = field(default_factory=tuple)
     chunk_hashes: list = field(default_factory=list)
     last_prefix_hash: Any = None
     num_chunks_processed: int = 0
@@ -52,28 +52,39 @@ class Session:
     )
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def set_tokens(self, full_token_ids: list[int]) -> None:
+    def set_tokens(self, full_token_ids: Sequence[int]) -> None:
         """Update the token sequence (idempotent, replaces not extends).
 
         Args:
             full_token_ids: Complete token sequence.
         """
         with self._lock:
-            self.token_ids = full_token_ids
+            self._set_tokens(full_token_ids)
 
-    @overload
-    def get_hashes(self, start: int, end: int) -> list: ...
+    def _set_tokens(self, full_token_ids: Sequence[int]) -> None:
+        """Replace tokens under the session lock, retaining only valid hashes."""
+        tokens = tuple(full_token_ids)
+        if tokens == self.token_ids:
+            return
+        keep = min(len(tokens) // self.hasher.chunk_size, self.num_chunks_processed)
+        boundary = keep * self.hasher.chunk_size
+        if tokens[:boundary] != self.token_ids[:boundary]:
+            keep = 0
+        del self.chunk_hashes[keep:]
+        self.num_chunks_processed = keep
+        self.last_prefix_hash = self.chunk_hashes[-1] if self.chunk_hashes else None
+        self.token_ids = tokens
 
-    @overload
-    def get_hashes(self, start: int) -> list: ...
-
-    def get_hashes(self, start: int, end: int | None = None) -> list:
+    def get_hashes(
+        self, start: int, end: int | None = None, *,
+        token_ids: Sequence[int] | None = None,
+    ) -> list:
         """Compute and return chunk hashes for the [start, end) token range.
 
         Internally computes rolling hashes up to end_chunk, skipping
         already-computed chunks.
 
-        Two calling conventions are supported (declared via ``@overload``)::
+        Two calling conventions are supported::
 
             get_hashes(start, end)  # explicit end
             get_hashes(start)       # end = last full-chunk boundary
@@ -83,6 +94,9 @@ class Session:
             end: End token index (must be aligned to chunk_size).
                 When omitted (``None``), automatically set to the last
                 full-chunk boundary of the current token sequence.
+            token_ids: Optional immutable input snapshot, validated and installed
+                under the same lock as hashing so concurrent operations cannot
+                hash a different request range between set_tokens and get_hashes.
 
         Returns:
             List of hash values for chunks in [start_chunk, end_chunk).
@@ -98,6 +112,8 @@ class Session:
         start_chunk = start // chunk_size
 
         with self._lock:
+            if token_ids is not None:
+                self._set_tokens(token_ids)
             if end is not None and end > len(self.token_ids):
                 raise ValueError(
                     f"get_hashes end ({end}) exceeds the session's "
@@ -112,9 +128,18 @@ class Session:
             assert end % chunk_size == 0, (
                 f"end ({end}) must be a multiple of chunk_size ({chunk_size})"
             )
+            if start < 0 or end < start:
+                raise ValueError("Hash range must satisfy 0 <= start <= end")
+            if start == end:
+                return []
             end_chunk = end // chunk_size
             self._compute_hash(end_chunk)
             return self.chunk_hashes[start_chunk:end_chunk]
+
+    def get_cached_hashes(self) -> list:
+        """Snapshot hashes already used by lookup or transfer, without hashing."""
+        with self._lock:
+            return self.chunk_hashes.copy()
 
     def _compute_hash(self, end_chunk: int) -> None:
         """Compute rolling hashes up to end_chunk.
@@ -129,7 +154,7 @@ class Session:
         while self.num_chunks_processed < end_chunk:
             cs = self.num_chunks_processed * chunk_size
             ce = cs + chunk_size
-            chunk = self.token_ids[cs:ce]
+            chunk = list(self.token_ids[cs:ce])
 
             prefix = (
                 self.last_prefix_hash

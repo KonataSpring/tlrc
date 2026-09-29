@@ -2,7 +2,7 @@
 """LookupModule: lookup, prefetch polling, and session lifecycle."""
 
 # Standard
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import threading
 import time
@@ -40,9 +40,22 @@ def resolve_prefetched_obj_keys(
     A worker-specific key resolves only that worker's shard (or one MLA reader
     share), which is required for per-instance RETRIEVE failure cleanup.
     """
-    chunk_hashes = ctx.token_hasher.compute_chunk_hashes(
-        list(key.token_ids), start=key.start, end=key.end
+    session = ctx.session_manager.get(key.request_id)
+    if session is None:
+        return []
+    lookup_key = session.lookup_ipc_key
+    if lookup_key is None:
+        return []
+    key = replace(
+        key, start=max(key.start, lookup_key.start),
+        end=min(key.end, lookup_key.end),
     )
+    if key.start >= key.end:
+        return []
+    chunk_hashes = [
+        TokenHasher.hash_to_bytes(h)
+        for h in session.get_hashes(key.start, key.end, token_ids=key.token_ids)
+    ]
     if not chunk_hashes:
         return []
 
@@ -98,6 +111,9 @@ class _PrefetchJob:
     # Names the ``lookup()`` branch that returned before submitting a prefetch
     # task; empty on the normal path.
     early_exit_reason: str = ""
+    # Storage bitmaps are relative to this suffix. Wire hit endpoints and
+    # session lock ranges remain absolute chunk positions in the full prompt.
+    start_chunk: int = 0
 
 
 class LookupModule:
@@ -155,10 +171,15 @@ class LookupModule:
         via query_prefetch_status.
 
         Args:
-            key: Cache key with request_id embedded.
+            key: Full-context key with an aligned lookup range and request_id.
             tp_size: Legacy wire field; ignored (kept for payload arity).
         """
         model_name, world_size = key.model_name, key.world_size
+        chunk_size = self._ctx.chunk_size
+        if not (0 <= key.start <= key.end <= len(key.token_ids)):
+            raise ValueError("Lookup range must lie within the full token sequence")
+        if key.start % chunk_size or key.end % chunk_size:
+            raise ValueError("Lookup range must be chunk aligned")
         self._ctx.event_bus.publish(
             Event(
                 event_type=EventType.MP_REQUEST_START,
@@ -200,8 +221,21 @@ class LookupModule:
             return
 
         num_kv_readers = key.require_num_kv_readers()
-
-        chunk_hashes = self._ctx.token_hasher.compute_chunk_hashes(list(key.token_ids))
+        attn_desc = self._ctx.layout_desc_registry.find_attn_desc(
+            model_name, world_size
+        )
+        # A windowed group can need chunks immediately before the missing
+        # range to restore its boundary state. Keep that overlap, but never
+        # load anything when no complete remote chunk remains.
+        overlap = max(0, max(attn_desc.num_chunks_in_sw) - 1) * chunk_size
+        if key.start < key.end:
+            key = replace(key, start=max(0, key.start - overlap))
+        session = self._ctx.session_manager.get_or_create(key.request_id)
+        session.begin_lookup(key, tuple(attn_desc.num_chunks_in_sw))
+        chunk_hashes = [
+            TokenHasher.hash_to_bytes(h)
+            for h in session.get_hashes(key.start, key.end, token_ids=key.token_ids)
+        ]
         if not chunk_hashes:
             self._register_prefetch_job(
                 _PrefetchJob(
@@ -218,7 +252,10 @@ class LookupModule:
                     requested_tokens=0,
                     model_name=model_name,
                     cache_salt=key.cache_salt,
-                    early_exit_reason="empty_chunk_hashes",
+                    early_exit_reason=(
+                        "gpu_prefix_covered" if key.start else "empty_chunk_hashes"
+                    ),
+                    start_chunk=key.start // chunk_size,
                 )
             )
             return
@@ -244,6 +281,8 @@ class LookupModule:
                         "model_name": model_name,
                         "chunk_size": self._ctx.chunk_size,
                         "seq_len": len(key.token_ids),
+                        "lookup_start_tokens": key.start,
+                        "lookup_end_tokens": key.end,
                         "dtypes": [str(d) for d in layout_desc.dtypes],
                         "shapes": [list(s) for s in layout_desc.shapes],
                     },
@@ -252,12 +291,6 @@ class LookupModule:
 
         # Lay keys out chunk-major across object groups (see
         # _chunk_major_object_keys); pass the windows to the prefetch policy.
-        attn_desc = self._ctx.layout_desc_registry.find_attn_desc(
-            model_name, world_size
-        )
-        session = self._ctx.session_manager.get_or_create(key.request_id)
-        session.set_tokens(list(key.token_ids))
-        session.begin_lookup(key, tuple(attn_desc.num_chunks_in_sw))
         obj_keys = self._chunk_major_object_keys(key, chunk_hashes)
 
         group_layout_descs = self._ctx.layout_desc_registry.find_group_layout_descs(
@@ -309,6 +342,7 @@ class LookupModule:
                 attn_desc=attn_desc,
                 model_name=model_name,
                 cache_salt=key.cache_salt,
+                start_chunk=key.start // chunk_size,
             )
         )
 
@@ -337,7 +371,8 @@ class LookupModule:
             return 0
 
         # Result is already in chunk-level units (l1_hit_chunks + l2_hit_chunks).
-        return self._ctx.storage_manager.query_prefetch_lookup_hits(job.handle)
+        count = self._ctx.storage_manager.query_prefetch_lookup_hits(job.handle)
+        return count + job.start_chunk if count else count
 
     def query_prefetch_status(
         self,
@@ -354,7 +389,7 @@ class LookupModule:
             request_id: The external request ID passed in the lookup key.
 
         Returns:
-            Chunk count (int) when done, None if still in progress,
+            Absolute hit endpoint in chunks (int) when done, None if in progress,
             0 if the request_id is unknown (already completed and consumed,
             or invalid).
         """
@@ -380,13 +415,14 @@ class LookupModule:
             job.attn_desc.num_chunks_in_sw,
         )
 
-        # Record the model-wide hit length on the session so a later
+        # Record the absolute model-wide hit endpoint on the session so a later
         # free_lookup_locks can reconstruct which keys the prefetch
         # read-locked (see ``unfold``: full-attention groups lock the whole
         # hit prefix, sliding-window groups only its in-window suffix).
         session = self._ctx.session_manager.get_or_create(job.request_id)
+        absolute_end = job.start_chunk + found_count if found_count else 0
         session.record_prefetch_result(
-            found_count,
+            absolute_end,
             tuple(range(job.attn_desc.num_object_groups)),
         )
 
@@ -410,6 +446,7 @@ class LookupModule:
                 session_id=job.request_id,
                 metadata={
                     "found_count": found_count,
+                    "lookup_start_tokens": job.start_chunk * self._ctx.chunk_size,
                     "requested_tokens": job.requested_tokens,
                     "hit_tokens": found_count * self._ctx.chunk_size,
                     "l1_hit_tokens": l1_chunks * self._ctx.chunk_size,
@@ -424,7 +461,7 @@ class LookupModule:
         with self._prefetch_job_lock:
             self._prefetch_jobs.pop(request_id, None)
 
-        return found_count
+        return absolute_end
 
     def wait_prefetch_status(
         self,
@@ -537,7 +574,7 @@ class LookupModule:
             )
             return
 
-        chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
+        chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_cached_hashes()]
         obj_keys = self._chunk_major_object_keys(session.lookup_ipc_key, chunk_hashes)
         # unified touch of all keys, which include retrieved and stored keys
         # TODO(chunxiaozheng): when l2 is enabled, the prefetched keys from l2 are temp

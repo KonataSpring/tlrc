@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cache, wraps
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, Callable, List, Optional, Tuple, Union
 import abc
 import ctypes
 import os
@@ -229,6 +229,10 @@ class MemoryObj(metaclass=abc.ABCMeta):
 
     def __init__(self, metadata: MemoryObjMetadata):
         self.meta = metadata
+
+    def clear_cached_codec_metadata(self) -> None:  # noqa: B027
+        """Invalidate optional parsed metadata before the host grants a writer."""
+        pass
 
     @abc.abstractmethod
     def invalidate(self):
@@ -656,6 +660,8 @@ class TensorMemoryObj(MemoryObj):
         # paths must reset this to None along with the rest of the
         # per-allocation metadata.
         self._used_size_override: Optional[int] = None
+        # Object-owned, non-serialized cache; never shared by address or key.
+        self._cached_codec_metadata: tuple[object, int, Any] | None = None
         # Calculate the prefix sum of the group sizes
         # If there are two groups, the prefix sum will be
         # [0, size_of_group_1, size_of_group_1 + size_of_group_2]
@@ -688,6 +694,31 @@ class TensorMemoryObj(MemoryObj):
 
     def invalidate(self):
         self.valid = False
+        self._cached_codec_metadata = None
+
+    def clear_cached_codec_metadata(self) -> None:
+        with self.lock:
+            self._cached_codec_metadata = None
+
+    def inspect_cached(
+        self, codec: object, inspect: Callable[[torch.Tensor], Any]
+    ) -> Any:
+        """Inspect immutable bytes while the caller owns an L1 read/write lock.
+
+        Write admission and logical-size changes clear this cache. Allocator
+        invalidation ends its lifetime; another object at the same address
+        cannot inherit it. Concurrent readers parse at most once per codec.
+        """
+        with self.lock:
+            if not self.valid:
+                raise ValueError("Cannot inspect an invalidated MemoryObj")
+            size = self.get_size()
+            cached = self._cached_codec_metadata
+            if cached is not None and cached[0] is codec and cached[1] == size:
+                return cached[2]
+            info = inspect(self.raw_data.view(torch.uint8)[:size])
+            self._cached_codec_metadata = (codec, size, info)
+            return info
 
     def is_valid(self):
         return self.valid
@@ -725,6 +756,7 @@ class TensorMemoryObj(MemoryObj):
             )
         with self.lock:
             self._used_size_override = n
+            self._cached_codec_metadata = None
 
     # TODO(chunxiaozheng): use get_shapes and get_dtypes to replace
     #  get_shape and get_dtype
@@ -1524,6 +1556,46 @@ class AddressManager:
         self.total_allocated_size += total_allocated
 
         return allocate_result
+
+    @_lmcache_nvtx_annotate
+    @synchronized("_lock")
+    def allocate_sizes(self, sizes: list[int]) -> list[tuple[int, int]] | None:
+        """Plan a variable-size first-fit batch and commit it atomically.
+
+        Work on detached free-block descriptors so OOM leaves the live list
+        untouched. Each size's search cursor only moves forward: planning can
+        shrink a block but cannot make a previously unsuitable block fit.
+        """
+        if any(type(size) is not int or size <= 0 for size in sizes):
+            raise ValueError("Allocation sizes must be positive integers")
+        if not sizes:
+            return []
+        blocks = [FreeBlock(start=b.start, size=b.size) for b in self._explicit_list]
+        cursors: dict[int, int] = {}
+        aligned_sizes = {size: self.compute_aligned_size(size) for size in set(sizes)}
+        results: list[tuple[int, int]] = []
+        for size in sizes:
+            aligned = aligned_sizes[size]
+            index = cursors.get(aligned, 0)
+            while index < len(blocks) and blocks[index].size < aligned:
+                index += 1
+            if index == len(blocks):
+                logger.warning(
+                    "Cannot reserve %d variable-size objects (%d aligned bytes): "
+                    "capacity or fragmentation prevents a complete reservation",
+                    len(sizes), sum(aligned_sizes[n] for n in sizes),
+                )
+                return None
+            block = blocks[index]
+            results.append((block.start, aligned))
+            block.start += aligned
+            block.size -= aligned
+            cursors[aligned] = index
+        free_list = SortedList((b for b in blocks if b.size), key=lambda b: b.start)
+        allocated_size = self.total_allocated_size + sum(n for _, n in results)
+        self._explicit_list = free_list
+        self.total_allocated_size = allocated_size
+        return results
 
     @_lmcache_nvtx_annotate
     @synchronized("_lock")

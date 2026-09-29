@@ -296,11 +296,11 @@ class MPCacheServerContext:
             ValueError: If ``key.worker_id`` is ``None``.
         """
         session = self.session_manager.get_or_create(key.request_id)
-        session.set_tokens(list(key.token_ids))
         if session.lookup_ipc_key is None:
             session.lookup_ipc_key = key.no_worker_id_version()
         chunk_hashes = [
-            TokenHasher.hash_to_bytes(h) for h in session.get_hashes(key.start, key.end)
+            TokenHasher.hash_to_bytes(h)
+            for h in session.get_hashes(key.start, key.end, token_ids=key.token_ids)
         ]
         if key.worker_id is None:
             raise ValueError("Must resolve keys with worker_id != None")

@@ -16,6 +16,7 @@ from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryFormat,
     MemoryObj,
+    TensorMemoryObj,
 )
 from lmcache.v1.platform import current_device_spec
 from lmcache.v1.system_detection import NUMAMapping
@@ -225,6 +226,14 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         for obj in ret:
             obj.parent_allocator = self
         return ret
+
+    def allocate_bytes(self, sizes: list[int]) -> list[TensorMemoryObj] | None:
+        """Allocate only from committed address space, including during growth."""
+        objects = self._allocator.allocate_bytes(sizes)
+        if objects is not None:
+            for obj in objects:
+                obj.parent_allocator = self
+        return objects
 
     def free(
         self,

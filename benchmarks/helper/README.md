@@ -68,6 +68,15 @@ export PYTHON_BIN=/opt/venvs/vllm/bin/python
 
 # After resolving a failure, resume with the same settings and input files.
 "$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py --run-id e2e_diagnostic --resume
+
+# Start at Qwen 9B and include subsequent models in matrix configuration order.
+# Use a separate result directory when evaluating updated code or an image.
+"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py \
+  --start-model Qwen/Qwen3.5-9B --run-id e2e_diagnostic_from_9b
+
+# Resume that selection with the same code/image, settings and input files.
+"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py \
+  --start-model Qwen/Qwen3.5-9B --run-id e2e_diagnostic_from_9b --resume
 ```
 
 For native installation, replace `PYTHON_BIN` with the Python executable from
@@ -82,15 +91,37 @@ options, and `--gpu` to select the first logical GPU. The helper requires four
 distinct models and two distinct capacity endpoints. It does not reduce prompt
 length or concurrency after a failure. `--continue-on-error` continues ordinary
 case failures; fatal GPU errors still stop through the main runner's checks.
+Incomplete service or cache cleanup also stops the sweep, even with
+`--continue-on-error`.
+
+`--start-model` selects a suffix of the configured model order without changing
+the full diagnostic definition. With the supplied matrix, starting at
+`Qwen/Qwen3.5-9B` runs Qwen 9B, Gemma E4B and Gemma 12B: **30 conditions / 60
+baseline-and-TLRC cases**. Each model keeps all five workloads, both L1 capacity
+endpoints and three passes. Qwen 4B is skipped only for that invocation. Resume
+requires the same model selection; use a new run ID after changing code or the
+container image so completed results from another version are not silently reused.
 
 The selected configuration is saved as
 `BM_results/<run_id>.diagnostic.json`; cases, service logs, request records,
 telemetry and summaries are under `BM_results/<run_id>/`. The default stops at
-the first failed case and returns the main runner's exit status. All 80 cases
-must complete before treating this subset as passed; completed requests alone
+the first failed case and returns the main runner's exit status. All selected
+cases must complete before treating that selection as passed (80 by default,
+60 when starting at Qwen 9B); completed requests alone
 do not establish that compressed restores occurred. Inspect the TLRC decode
 counters and GPU/LMCache hit counters to identify the exercised paths. Passing
 this subset does not establish acceptance of the remaining full-sweep cases.
+
+The diagnostic uses the same service lifecycle as the formal E2E runner.
+Each service has 120 seconds to exit gracefully, followed by up to 20 seconds
+after forced termination. These are runner deadlines, not cache-lock TTLs.
+On success, failure or Ctrl-C, it stops the owned services before removing
+each scenario's temporary `lmcache_l2_fs` directory. Logs, requests and telemetry
+remain available. `cleanup.json` in the scenario directory records process
+termination and L2 removal separately. If a process cannot be confirmed stopped,
+its cache is retained and the sweep stops; the report identifies the unresolved
+process instead of claiming cleanup succeeded. Completed measurements are still
+saved when only teardown fails, but the case is not marked complete.
 
 Run the full sweep with a separate run ID after inspecting the diagnostic:
 

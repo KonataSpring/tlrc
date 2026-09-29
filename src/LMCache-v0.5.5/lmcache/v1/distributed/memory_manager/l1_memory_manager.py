@@ -3,6 +3,7 @@
 
 # Standard
 from multiprocessing import shared_memory
+from typing import cast
 
 # First Party
 from lmcache.logging import init_logger
@@ -129,6 +130,15 @@ class L1MemoryManager:
         if objects is None:
             return L1Error.OUT_OF_MEMORY, []
         return L1Error.SUCCESS, objects
+
+    def allocate_bytes(self, sizes: list[int]) -> tuple[L1Error, list[MemoryObj]]:
+        """Reserve variable-size byte objects with one allocator transaction."""
+        if not isinstance(self._allocator, (MixedMemoryAllocator, LazyMemoryAllocator)):
+            raise ValueError("Variable byte objects require a tensor-backed CPU L1")
+        objects = self._allocator.allocate_bytes(sizes)
+        if objects is None:
+            return L1Error.OUT_OF_MEMORY, []
+        return L1Error.SUCCESS, cast(list[MemoryObj], objects)
 
     def free(self, mem_objs: list[MemoryObj]) -> L1Error:
         """

@@ -402,6 +402,22 @@ Standalone runners retain their existing BM_results/LMCache_e2e defaults.
 The scheduler waits for GPU idle at experiment boundaries, records temperature
 and utilization, and stops on fatal CUDA/native crashes. Ctrl-C allows worker
 finally blocks to terminate servers before temporary FS cleanup.
+Service shutdown allows 120 seconds for graceful exit, then signals the owned
+process group and leader forcibly and waits up to 20 seconds. On Linux, live
+children remain part of this check even after the group leader exits; zombies
+awaiting their reaper are not active writers. Each service is stopped independently
+so one exception cannot skip the other service's shutdown.
+
+Each scenario records the shutdown and temporary `lmcache_l2_fs` removal in
+`cleanup.json`. Logs, requests and telemetry are retained. L2 deletion is confined
+to that scenario's cache directory and runs only after its owned processes stop;
+`--keep-lmcache-l2-fs` explicitly retains it. Cleanup errors do not replace an
+earlier experiment exception. If measurements completed before a teardown error,
+their CSVs and manifest are saved and the worker returns a failure status.
+An incomplete cleanup stops the matrix even with `--continue-on-error`, and failed
+cases are excluded from completed-case summaries. The diagnostic helper inherits
+this same lifecycle.
+
 Resume skips only complete cases whose manifest configuration, cases, interpreter,
 snapshot settings and input-file metadata match. It does not hash benchmark source
 or large input payloads.

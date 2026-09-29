@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select 40 E2E conditions and run their raw/TLRC pairs with the matrix runner."""
+"""Run E2E endpoint conditions, optionally starting at a configured model."""
 from __future__ import annotations
 
 import argparse
@@ -49,6 +49,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", default="benchmarks/configs/matrix_config.json")
     parser.add_argument("--engine", choices=("vllm", "sglang"))
+    parser.add_argument(
+        "--start-model",
+        help="Run this model and subsequent models in configuration order",
+    )
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--python", default=os.environ.get("PYTHON_BIN", sys.executable))
     parser.add_argument("--run-id")
@@ -79,8 +83,19 @@ def main() -> int:
             or any(count != 2 for count in conditions.values())
             or Counter(case["scenario"] for case in cases) != {"baseline": 40, "tlrc": 40}):
         parser.error("The E2E matrix must provide 40 conditions, each with raw and TLRC")
+    selected_models = [model["id"] for model in config["models"]]
+    if args.start_model is not None:
+        if args.start_model not in selected_models:
+            parser.error("--start-model must name a model in the configured matrix")
+        selected_models = selected_models[selected_models.index(args.start_model):]
+        cases = [case for case in cases if case["model"] in selected_models]
+        conditions = Counter(
+            (case["model"], case["source"], case["workload"], case["l1_size_gib"])
+            for case in cases
+        )
     summary = {
         "conditions": len(conditions), "e2e_cases": len(cases),
+        "models": selected_models, "start_model": args.start_model,
         "engine": config["e2e"]["engine"],
         "pressure": {"high_l1_gib": config["e2e"]["capacity_gib"][0],
                      "low_l1_gib": config["e2e"]["capacity_gib"][1]},
@@ -111,6 +126,8 @@ def main() -> int:
     command = [sys.executable, str(BENCHMARKS / "common/run_matrix.py"),
                "--config", str(config_path), "--groups", "e2e",
                "--gpu", str(args.gpu), "--python", args.python, "--run-id", run_id]
+    if args.start_model is not None:
+        command.extend(["--models", *selected_models])
     if args.resume:
         command.append("--resume")
     if args.continue_on_error:
