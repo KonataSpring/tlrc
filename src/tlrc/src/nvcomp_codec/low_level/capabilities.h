@@ -12,6 +12,8 @@ struct CodecChunkLimits {
   std::size_t decompression_input;
   std::size_t decompression_output;
 };
+// Effective launch constraints: compressed buffers satisfy both vendor and
+// packed-layout alignment. Planning and execution share this contract.
 CodecAlignments codec_alignments(const CodecOptions& opts, CodecOperation operation);
 CodecChunkLimits codec_chunk_limits(CodecAlgorithm algorithm);
 void validate_codec_chunk_size(const CodecOptions& opts, CodecOperation operation);

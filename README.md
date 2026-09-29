@@ -66,7 +66,7 @@ have the following additional directories:
 Benchmark scripts create `BM_results/` as needed. `model/` and `dataset/` must
 be supplied before the corresponding workloads run.
 
-Private design notes and experiment instructions live in `futurework/prv/`.
+Private design notes and experiment instructions live in `futurework/`.
 The local `AGENTS.md` independently defines the current technology stack,
 version declarations, coding conventions, and work boundaries. The entire
 `futurework/` directory and `AGENTS.md` are excluded from version control and

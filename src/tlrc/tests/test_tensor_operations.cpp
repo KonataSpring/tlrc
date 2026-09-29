@@ -1,5 +1,7 @@
 #include "tlrc/tlrc.h"
 #include "test_support.h"
+#include "nvcomp_codec/common/option_domains.h"
+#include "nvcomp_codec/low_level/capabilities.h"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -131,12 +133,54 @@ TEST_P(CodecCuda, ByteBufferRoundTrip) {
   } catch (...) { free_compressed_buffer(encoded); throw; }
   free_compressed_buffer(encoded);
 }
-INSTANTIATE_TEST_SUITE_P(AllAlgorithms, CodecCuda, testing::Values(
-    CodecAlgorithm::ANS, CodecAlgorithm::BITCOMP, CodecAlgorithm::CASCADED, CodecAlgorithm::GDEFLATE,
-    CodecAlgorithm::DEFLATE, CodecAlgorithm::LZ4, CodecAlgorithm::SNAPPY, CodecAlgorithm::ZSTD),
+INSTANTIATE_TEST_SUITE_P(AllAlgorithms, CodecCuda, testing::ValuesIn([] {
+      std::vector<CodecAlgorithm> algorithms;
+      for (const auto& entry : nvcomp_codec::kCodecAlgorithms) algorithms.push_back(entry.second);
+      return algorithms;
+    }()),
     [](const testing::TestParamInfo<CodecAlgorithm>& info) {
       return codec_algorithm_to_string(info.param);
     });
+
+TEST_P(CodecCuda, RejectsUnalignedPackedInputWithoutPoisoningCuda) {
+  CodecOptions options;
+  options.algorithm = GetParam();
+  const auto alignment = nvcomp_codec::codec_alignments(
+      options, nvcomp_codec::CodecOperation::DECOMPRESS);
+  EXPECT_GE(alignment.input, 8u);
+  EXPECT_EQ(alignment.input % 8, 0u);
+  EXPECT_EQ(nvcomp_codec::codec_alignments(
+                options, nvcomp_codec::CodecOperation::COMPRESS).output % 8, 0u);
+  std::vector<std::uint8_t> source(65536), actual(source.size());
+  for (std::size_t i = 0; i < source.size(); ++i) source[i] = 120 + (i * 37 % 7);
+  TestDeviceBuffer input(source.size()), output(source.size());
+  check_cuda(cudaMemcpy(input.get(), source.data(), source.size(), cudaMemcpyHostToDevice));
+  for (auto variant : {BitcompAlgorithm::DEFAULT, BitcompAlgorithm::SPARSE}) {
+    if (variant == BitcompAlgorithm::SPARSE && options.algorithm != CodecAlgorithm::BITCOMP) continue;
+    options.bitcomp_algorithm = variant;
+    auto encoded = compress_device_buffer(static_cast<std::uint8_t*>(input.get()),
+                                          source.size(), options, nullptr);
+    try {
+      TestDeviceBuffer storage(encoded.compressed_bytes + alignment.input);
+      auto view = encoded; // The shifted view borrows storage; only encoded owns its allocation.
+      view.d_buffer.bytes = encoded.compressed_bytes;
+      view.d_buffer.ptr = static_cast<std::uint8_t*>(storage.get()) + 4;
+      check_cuda(cudaMemcpy(view.d_buffer.ptr, encoded.d_buffer.ptr, encoded.compressed_bytes,
+                            cudaMemcpyDeviceToDevice));
+      EXPECT_THROW(decompress_device_buffer(view, static_cast<std::uint8_t*>(output.get()),
+                                            source.size(), options, nullptr), std::invalid_argument);
+      // The host-side rejection must leave the device usable for a valid decode.
+      view.d_buffer.ptr = storage.get();
+      check_cuda(cudaMemcpy(view.d_buffer.ptr, encoded.d_buffer.ptr, encoded.compressed_bytes,
+                            cudaMemcpyDeviceToDevice));
+      decompress_device_buffer(view, static_cast<std::uint8_t*>(output.get()), source.size(),
+                               options, nullptr);
+      check_cuda(cudaMemcpy(actual.data(), output.get(), actual.size(), cudaMemcpyDeviceToHost));
+      EXPECT_EQ(actual, source);
+    } catch (...) { free_compressed_buffer(encoded); throw; }
+    free_compressed_buffer(encoded);
+  }
+}
 
 TEST_F(OperationsCuda, SegmentsFileRoundTripAndIncompleteRejection) {
   std::vector<std::uint32_t> source(65, 0x7f800001), actual(65);

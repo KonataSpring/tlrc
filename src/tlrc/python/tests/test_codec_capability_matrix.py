@@ -135,3 +135,90 @@ def test_aligned_device_payloads_stay_borrowed():
     assert_selected_equal(source, result.entries)
     assert result.report.batch_planner.input_d2d_bytes == 0
     assert result.report.batch_planner.input_d2d_calls == 0
+
+
+@pytest.mark.parametrize("algorithm,variant", [
+    (algorithm, tlrc.BitcompAlgorithm.DEFAULT) for algorithm in ALL_CODEC_ALGORITHMS
+] + [(tlrc.CodecAlgorithm.BITCOMP, tlrc.BitcompAlgorithm.SPARSE)])
+@pytest.mark.parametrize("mode", ["exp", "sm", "both", "direct"])
+@pytest.mark.parametrize("segmented", [False, True])
+@pytest.mark.parametrize("reuse", [0, 1])
+@pytest.mark.parametrize("execution", [tlrc.ExecutionMode.SEQUENTIAL, tlrc.ExecutionMode.MULTI_STREAM])
+def test_packed_input_alignment(algorithm, variant, mode, segmented, reuse, execution):
+    """Four-byte-aligned inputs still need staging; aligned/RAW fields do not."""
+    codec = make_codec(algorithm)
+    codec.bitcomp_algorithm = variant
+    source = {
+        "fp32": make_bit_tensor(torch.float32, 65539, "cuda"),
+        "bf16": make_bit_tensor(torch.bfloat16, 65537, "cuda"),
+    }
+    scheduler = make_scheduler(reuse=reuse, execution=execution)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    scheduler.external_stream = stream.cuda_stream
+    with torch.cuda.stream(stream):
+        encoded = tlrc.encode(source, codec=codec, scheduler=scheduler,
+                              compression_mode=mode).package
+        metadata = tlrc.serialize_tlr_package_meta_binary(encoded.meta)
+        # Exercise all residues plus the fully borrowed case, with independent
+        # section origins. In EXP/SM, moving only the RAW field must not stage it.
+        for exp_shift, sm_shift in [(0, 0)] + [(i, (i + 4) % 8) for i in range(8)]:
+            fields = []
+            for payload, shift in zip((encoded.exp_payload, encoded.sm_payload),
+                                      (exp_shift, sm_shift), strict=True):
+                backing = torch.empty(payload.numel() + 8, dtype=torch.uint8, device="cuda")
+                view = backing[shift:shift + payload.numel()]
+                view.copy_(payload)
+                fields.append(view)
+            if segmented:
+                sections = [
+                    [tlrc.PayloadSegment(field[getattr(d, f"{part}_payload_offset"):
+                                              getattr(d, f"{part}_payload_offset") +
+                                              getattr(d, f"{part}_stored_bytes")],
+                                         getattr(d, f"{part}_payload_offset"))
+                     for d in encoded.meta.tensors if getattr(d, f"{part}_stored_bytes")]
+                    for field, part in zip(fields, ("exp", "sm"), strict=True)
+                ]
+                package = tlrc.TlrPackage(encoded.meta, exp_segments=sections[0], sm_segments=sections[1])
+            else:
+                package = tlrc.TlrPackage(encoded.meta, exp_payload=fields[0], sm_payload=fields[1])
+            restored = tlrc.decode(package, scheduler=scheduler, generate_report=True)
+            assert_selected_equal(source, restored.entries)
+            report = restored.report.batch_planner
+            needs_copy = (bool(exp_shift) and mode != "sm") or (
+                bool(sm_shift) and mode in ("sm", "both"))
+            assert (report.input_d2d_bytes > 0) == needs_copy
+            assert (report.input_d2d_calls > 0) == needs_copy
+            assert report.input_h2d_bytes == 0
+            assert report.pinned_staging_peak_bytes == 0
+            assert tlrc.serialize_tlr_package_meta_binary(package.meta) == metadata
+
+
+@pytest.mark.parametrize("algorithm,variant", [
+    (algorithm, tlrc.BitcompAlgorithm.DEFAULT) for algorithm in ALL_CODEC_ALGORITHMS
+] + [(tlrc.CodecAlgorithm.BITCOMP, tlrc.BitcompAlgorithm.SPARSE)])
+def test_canonical_container_at_every_device_origin(algorithm, variant):
+    """Canonical sections need not have the same absolute alignment in a blob."""
+    codec = make_codec(algorithm)
+    codec.bitcomp_algorithm = variant
+    source = {f"state{i}": make_bit_tensor(torch.float32, 65537 + i, "cuda") for i in range(3)}
+    encoded = tlrc.encode(source, codec=codec, compression_mode="both").package
+    prefix = torch.frombuffer(bytearray(tlrc.serialize_tlr_package_container_prefix(encoded.meta)),
+                              dtype=torch.uint8)
+    host = torch.cat((prefix, encoded.exp_payload.cpu(), encoded.sm_payload.cpu()))
+    info = tlrc.inspect_tlr_package_container(host)
+    scheduler = make_scheduler()
+    stream = torch.cuda.Stream()
+    scheduler.external_stream = stream.cuda_stream
+    with torch.cuda.stream(stream):
+        for shift in range(8):
+            storage = torch.empty(host.numel() + 8, dtype=torch.uint8, device="cuda")
+            blob = storage[shift:shift + host.numel()]
+            blob.copy_(host)
+            exp = blob[info.exp_offset:info.exp_offset + info.exp_bytes]
+            sm = blob[info.sm_offset:info.sm_offset + info.sm_bytes]
+            package = tlrc.TlrPackage(info.meta, exp_payload=exp, sm_payload=sm)
+            restored = tlrc.decode(package, scheduler=scheduler, generate_report=True)
+            assert_selected_equal(source, restored.entries)
+            assert (restored.report.batch_planner.input_d2d_bytes > 0) == bool(
+                exp.data_ptr() % 8 or sm.data_ptr() % 8)

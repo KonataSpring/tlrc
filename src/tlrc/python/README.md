@@ -345,6 +345,11 @@ implicitly. Admission uses the requested chunk size and available memory; the
 vendor maximum is not an allocation target.
 
 Input, output and scratch alignments are queried and checked independently.
+Every codec combines the 8-byte packed-layout alignment with its vendor
+requirement for compressed output and compressed input. Misaligned borrowed
+tensor payloads use the ordinary budgeted GPU staging path; aligned fields stay
+borrowed and no container bytes change. Raw input, restored output and scratch
+retain their independent requirements.
 The persisted packed layout uses 8-byte alignment; incompatible codec
 requirements are rejected, not silently repacked. No extra data copies or stream
 waits are required by these host-side checks. The planner uses asynchronous

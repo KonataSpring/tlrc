@@ -182,6 +182,9 @@ CompressedBuffer compress_device_buffer(
     const CodecOptions& opts,
     cudaStream_t stream);
 
+// Compressed input must satisfy both the 8-byte packed layout and the codec's
+// input alignment. Tensor decode stages misaligned borrowed fields; this
+// byte-buffer API rejects such input. RAW input/output rules are independent.
 void decompress_device_buffer(
     const CompressedBuffer& compressed,
     uint8_t* d_output,

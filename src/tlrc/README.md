@@ -101,6 +101,14 @@ templates are used without retention. Eviction does not invalidate active handle
 Templates contain no codec execution state, GPU pointers or available-memory
 snapshot. The current package's codec options and runtime resources still drive
 execution planning; payload/output validation and nvCOMP checks run on every call.
+All codecs share one compressed-buffer alignment contract: both the 8-byte
+packed layout and the vendor requirement must be satisfied. The capability layer
+combines them for compression output and decompression input, and supplies the
+same effective requirement to planner and launch validation. Tensor decode stages
+only affected borrowed fields within its memory budget; the byte-buffer codec API
+rejects insufficient alignment before decoder launch. Aligned fields remain
+borrowed, and canonical container offsets do not change. Raw input, restored
+output and workspace retain their independent vendor requirements.
 Per-operation plans cache transform workspace bounds and query the
 packed/intermediate codec output bounds together for each distinct input size.
 Split descriptor allocations are accounted independently of retained codec
