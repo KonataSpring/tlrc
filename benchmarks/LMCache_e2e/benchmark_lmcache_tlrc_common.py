@@ -38,6 +38,9 @@ from LMCache_e2e.engine_configuration import (
     workload_request_concurrency,
 )
 from LMCache_e2e.engine_metrics import cache_counter_delta, read_cache_counters
+from LMCache_e2e.lookup_metrics import (
+    DEFAULT_LOOKUP_METRICS_TIMEOUT_S, lookup_metrics_timeout, read_lookup_counters,
+)
 
 DEFAULT_MODEL_DIR = PROJECT_ROOT / "model"
 DEFAULT_DATASET_ROOT = PROJECT_ROOT / "dataset"
@@ -2212,40 +2215,6 @@ def percentile(values: Sequence[float], pct: float) -> float | None:
     return ordered[lo] * (1.0 - weight) + ordered[hi] * weight
 
 
-def read_lookup_counters(args: argparse.Namespace, *, fresh_server: bool = False) -> dict[str, float] | None:
-    if args.disable_lmcache_prometheus_observability:
-        return None
-    from prometheus_client.parser import text_string_to_metric_families
-    url = f"http://{args.lmcache_http_host}:{args.lmcache_http_port}/metrics"
-    names = {"requested": "lmcache_mp_lookup_requested", "l1": "lmcache_mp_lookup_hit_l1",
-             "l2": "lmcache_mp_lookup_hit_l2", "dropped": "lmcache_mp_event_bus_dropped_events"}
-    previous = None
-    deadline = time.monotonic() + 3
-    while time.monotonic() < deadline:
-        with urllib.request.urlopen(url, timeout=10) as response:
-            body = response.read().decode("utf-8")
-        result: dict[str, float] = {}
-        queue_depth = None
-        for family in text_string_to_metric_families(body):
-            for sample in family.samples:
-                if sample.name.startswith("lmcache_mp_event_bus_queue_depth"):
-                    queue_depth = sample.value
-                for key, prefix in names.items():
-                    if sample.name.startswith(prefix) and sample.name.endswith("_total"):
-                        result[key] = result.get(key, 0.0) + sample.value
-        if fresh_server and queue_depth == 0 and result.get("dropped") == 0:
-            # OTel publishes counters only after their first add. The caller has
-            # validated a newly started, empty server after sub-chunk warmup.
-            for key in ("requested", "l1", "l2"):
-                result.setdefault(key, 0.0)
-        if all(key in result for key in names) and queue_depth == 0 and result == previous:
-            return result
-        previous = result
-        time.sleep(0.05)
-    # Missing or still-draining counters are unavailable, never inferred to be zero.
-    return None
-
-
 def lookup_delta(current: Any, previous: Any) -> dict[str, float] | None:
     now = (current or {}).get("benchmark_lookup_counters")
     before = (previous or {}).get("benchmark_lookup_counters")
@@ -3315,7 +3284,16 @@ def run_engine_scenario(
         )
         validate_cold_storage_baseline(warmup_cleanup.status)
         previous_lmcache_status = warmup_cleanup.status
-        previous_lmcache_status["benchmark_lookup_counters"] = read_lookup_counters(args, fresh_server=True)
+        lookup_metrics_path = scenario_dir / "lookup_metrics.jsonl"
+        lookup_baseline_diagnostics: dict[str, Any] = {}
+        previous_lmcache_status["benchmark_lookup_counters"] = read_lookup_counters(
+            args, fresh_server=True, process=lmcache_proc,
+            diagnostics_path=lookup_metrics_path,
+            context={"model": args.model_name, "scenario": scenario,
+                     "phase": "warmup", "iteration": 0},
+            diagnostic_summary=lookup_baseline_diagnostics,
+        )
+        previous_lmcache_status["benchmark_lookup_diagnostics"] = lookup_baseline_diagnostics
         engine_metrics_path = scenario_dir / "engine_metrics.jsonl"
         previous_engine_cache = read_cache_counters(
             args, engine, len(engine_warmup_prompts), process=engine_proc,
@@ -3401,7 +3379,22 @@ def run_engine_scenario(
                     storage_metric_scope = "continuous_final"
             progress["stage"] = "metrics"
             if status is not None:
-                status["benchmark_lookup_counters"] = read_lookup_counters(args)
+                lookup_diagnostics: dict[str, Any] = {}
+                status["benchmark_lookup_counters"] = read_lookup_counters(
+                    args, process=lmcache_proc, diagnostics_path=lookup_metrics_path,
+                    context={"model": args.model_name, "scenario": scenario,
+                             "phase": phase, "iteration": iteration,
+                             "scope": storage_metric_scope},
+                    minimum_counters=previous_lmcache_status.get("benchmark_lookup_counters"),
+                    diagnostic_summary=lookup_diagnostics,
+                )
+                status["benchmark_lookup_diagnostics"] = lookup_diagnostics
+                if lookup_delta(status, previous_lmcache_status) is None:
+                    if status["benchmark_lookup_counters"] is None:
+                        reason = lookup_diagnostics.get("last_reason", lookup_diagnostics.get("outcome"))
+                    else:
+                        reason = "previous_snapshot_unavailable"
+                    notes += f"; lookup_accounting={reason}; diagnostics={path_for_record(lookup_metrics_path)}"
                 validate_lmcache_metrics_available(
                     engine=engine,
                     scenario=scenario,
@@ -3643,6 +3636,9 @@ def add_common_args(
     parser.add_argument("--l2-prefetch-policy", dest="prefetch_policy", choices=("default", "retain"), default="default",
                         help="Native LMCache L2 policy, identical for raw and TLRC scenarios")
     parser.add_argument("--request-timeout-s", type=positive_float, default=900.0, **hidden)
+    parser.add_argument("--lookup-metrics-timeout-s", type=lookup_metrics_timeout,
+                        default=DEFAULT_LOOKUP_METRICS_TIMEOUT_S,
+                        help="LMCache lookup counter stabilization budget in seconds (outside timing)")
     parser.add_argument("--no-stream", dest="stream", action="store_false", default=True, **hidden)
     parser.add_argument("--trust-remote-code", action="store_true", **hidden)
     parser.add_argument("--run-id", type=str, default=None, **hidden)
@@ -3953,13 +3949,18 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
     print(f"Wrote {requests_csv}")
     print(f"Wrote {manifest_path}")
     missing_usage = sum(row.ok and row.output_tokens is None for row in all_requests)
-    missing_lookup = sum(row.storage_mode == "quiescent" and row.lookup_requested_tokens_delta is None
-                         or row.storage_metric_scope == "continuous_final" and row.lookup_requested_tokens_delta is None
-                         for row in all_iterations) if not args.disable_lmcache_prometheus_observability else 0
+    missing_lookup_rows = ([row for row in all_iterations
+                            if (row.storage_mode == "quiescent" or row.storage_metric_scope == "continuous_final")
+                            and row.lookup_requested_tokens_delta is None]
+                           if not args.disable_lmcache_prometheus_observability else [])
+    missing_lookup = len(missing_lookup_rows)
     if missing_usage:
         print(f"Incomplete token accounting: {missing_usage} successful responses omitted completion usage", file=sys.stderr)
     if missing_lookup:
         print(f"Incomplete lookup accounting: {missing_lookup} committed windows lack reliable token counters", file=sys.stderr)
+        for row in missing_lookup_rows:
+            print(f"  model={args.model_name} scenario={row.scenario} "
+                  f"phase={row.phase} iteration={row.iteration}: {row.notes}", file=sys.stderr)
     missing_engine_cache = (sum(row.storage_metric_scope != "continuous_progress"
                                and row.gpu_prefix_queried_tokens_delta is None for row in all_iterations)
                             if engine == "vllm" else 0)

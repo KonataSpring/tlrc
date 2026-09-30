@@ -15,6 +15,7 @@ BENCHMARKS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BENCHMARKS))
 from common.experiment_utils import ROOT, workspace_path, write_json
 from common.run_matrix import expand
+from LMCache_e2e.lookup_metrics import DEFAULT_LOOKUP_METRICS_TIMEOUT_S, lookup_metrics_timeout
 
 
 def diagnostic_config(config: dict, *, engine: str | None, gpu: int) -> dict:
@@ -49,6 +50,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", default="benchmarks/configs/matrix_config.json")
     parser.add_argument("--engine", choices=("vllm", "sglang"))
+    parser.add_argument("--lookup-metrics-timeout-s", type=lookup_metrics_timeout,
+                        help="LMCache metrics stabilization budget; defaults to 60 seconds")
     parser.add_argument(
         "--start-model",
         help="Run this model and subsequent models in configuration order",
@@ -73,8 +76,12 @@ def main() -> int:
         config = diagnostic_config(
             json.loads(workspace_path(args.config).read_text(encoding="utf-8")),
             engine=args.engine, gpu=args.gpu)
+        if args.lookup_metrics_timeout_s is not None:
+            config["e2e"]["lookup_metrics_timeout_s"] = args.lookup_metrics_timeout_s
+        metrics_timeout = lookup_metrics_timeout(
+            config["e2e"].get("lookup_metrics_timeout_s", DEFAULT_LOOKUP_METRICS_TIMEOUT_S))
         cases = expand(config, ["e2e"], None)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, argparse.ArgumentTypeError) as error:
         parser.error(str(error))
     conditions = Counter(
         (case["model"], case["source"], case["workload"], case["l1_size_gib"])
@@ -96,6 +103,7 @@ def main() -> int:
     summary = {
         "conditions": len(conditions), "e2e_cases": len(cases),
         "models": selected_models, "start_model": args.start_model,
+        "lookup_metrics_timeout_s": metrics_timeout,
         "engine": config["e2e"]["engine"],
         "pressure": {"high_l1_gib": config["e2e"]["capacity_gib"][0],
                      "low_l1_gib": config["e2e"]["capacity_gib"][1]},

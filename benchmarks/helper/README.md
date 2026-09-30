@@ -94,6 +94,16 @@ case failures; fatal GPU errors still stop through the main runner's checks.
 Incomplete service or cache cleanup also stops the sweep, even with
 `--continue-on-error`.
 
+LMCache counter collection allows 60 seconds to obtain two stable, complete
+snapshots with an empty event queue and no lost events. Override this separately
+from request and shutdown timeouts with `--lookup-metrics-timeout-s 120` (or
+`e2e.lookup_metrics_timeout_s` in the matrix configuration). The direct and formal
+E2E runners accept the same option. Collection is outside the measured window.
+Per-scenario `lookup_metrics.jsonl` records each attempt and its failure reason;
+`lookup_metrics-<capture_id>.prom` retains the last available response. Missing
+counts remain unavailable and fail acceptance; completed requests and cleanup
+records are still preserved. Resume requires unchanged recorded settings.
+
 `--start-model` selects a suffix of the configured model order without changing
 the full diagnostic definition. With the supplied matrix, starting at
 `Qwen/Qwen3.5-9B` runs Qwen 9B, Gemma E4B and Gemma 12B: **30 conditions / 60

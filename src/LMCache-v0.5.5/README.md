@@ -100,6 +100,41 @@ prefix still matches can be reused. Empty lookup ranges return before hashing;
 session-end touching consumes only hashes already used by lookup or transfer.
 Hash caches end with their sessions rather than accumulating across requests.
 
+## L1 admission recovery
+
+Raw and TLRC CPU-L1 prefetches share one allocation-recovery path. After a
+capacity failure, the prefetch controller asks the existing eviction controller
+for a single demand-driven reclaim and retries only failed reservations once.
+Key conflicts do not trigger reclamation. Layouts, object grouping, retention
+decisions and successful reservations are reused across the attempt.
+
+The configured policy supplies candidates in its normal order. L1 checks current
+physical usage and uses the allocator's alignment to compute the missing bytes;
+this can trigger reclaim below the periodic eviction watermark. Read/write-locked
+objects, temporary objects and queued or dispatching stores are protected. Once
+stores are submitted, their ordinary read locks protect the in-flight I/O.
+Candidate eligibility is rechecked under L1's lock before deletion. There is no
+codec-specific ranking, forced unlock, retention override or new memory pool.
+
+Reclaim has a one-second preparation/lock-wait budget and never queues behind
+another reclaim or sleeps for the periodic eviction tick. Periodic and demand
+eviction are serialized. Reclamation targets the physical byte deficit and never
+exceeds the failed batch's physical demand. When free bytes already suffice,
+the controller permits the single allocation retry without further eviction;
+the allocator still checks fragmentation, and a failure remains a miss. No
+compaction or speculative cache clearing is performed. No objects are removed
+when the target cannot be met, and batches larger than the committed arena are
+rejected without eviction. The byte accounting applies to the existing CPU
+arenas; other L1 backends retain their allocation behavior.
+
+Failure still returns the existing L1-only prefix or a miss. This path introduces
+no CUDA synchronization or disk reads: only a successful admission submits the
+normal L2 load. It does not change store admission, L2 deduplication, recovery
+cost selection, TTLs or partial-prefix loading. Status reports expose reclaim
+attempts/bytes/no-progress/busy counts under `l1_eviction_controller` and actual
+retry/success counts under `prefetch_controller`. An allocation retry is not
+evidence that a later load or decode succeeded.
+
 The submitted range is frozen until completion. If the engine's usable GPU
 prefix shrinks below it, the connector waits for completion, releases this
 lookup's locks and falls back to local computation. It never advertises a suffix
@@ -144,6 +179,7 @@ behavior when operations outlive a configured lock TTL.
 | `lmcache/v1/distributed/tlrc.py` | GPU codec bridge, exact-size reservations, batch capacity feedback and counters |
 | `distributed/config.py`, `storage_manager.py` | Opt-in, capabilities and lifecycle wiring |
 | `distributed/l1_manager.py`, `memory_manager/l1_memory_manager.py` | Atomic byte reservations and DMA-completed write rollback |
+| `distributed/storage_controllers/eviction_controller.py`, `store_controller.py` | Bounded demand reclaim using the existing eviction policy; pending-store protection |
 | `memory_management.py`, `memory_allocators/` | Variable-size address planning, object allocation and parsed metadata lifetime |
 | `multiprocess/modules/lmcache_driven_transfer.py` | Codec hooks around upstream gather/scatter stages |
 | `distributed/l2_adapters/base.py`, `fs_l2_adapter.py` | Optional length-bearing lookup contract |

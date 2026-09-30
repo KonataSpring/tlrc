@@ -14,6 +14,7 @@ from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 from lmcache.v1.memory_management import (
+    AddressManager,
     MemoryAllocatorInterface,
     MemoryObj,
 )
@@ -183,22 +184,27 @@ class L1MemoryManager:
         if hasattr(self._allocator, "get_memory_usage"):
             return self._allocator.get_memory_usage()
 
-        def get_address_manager(allocator: MemoryAllocatorInterface):
-            if isinstance(allocator, MixedMemoryAllocator) and hasattr(
-                allocator.pin_allocator, "address_manager"
-            ):
-                return allocator.pin_allocator.address_manager
-            if isinstance(allocator, LazyMemoryAllocator):
-                return allocator.get_address_manager()
-            raise NotImplementedError(
-                "get_memory_usage is not implemented for this allocator type."
-            )
-
-        address_manager = get_address_manager(self._allocator)
+        address_manager = self._get_address_manager()
         free_size = address_manager.get_free_size()
         total_size = address_manager.get_heap_size()
         used_size = total_size - free_size
         return used_size, total_size
+
+    def allocation_bytes(self, sizes: list[int]) -> int:
+        """Return physical batch bytes using the allocator's alignment rule."""
+        if any(type(size) is not int or size <= 0 for size in sizes):
+            raise ValueError("Allocation sizes must be positive integers")
+        address_manager = self._get_address_manager()
+        aligned = {size: address_manager.compute_aligned_size(size)
+                   for size in set(sizes)}
+        return sum(aligned[size] for size in sizes)
+
+    def _get_address_manager(self) -> AddressManager:
+        if isinstance(self._allocator, MixedMemoryAllocator):
+            return self._allocator.pin_allocator.address_manager
+        if isinstance(self._allocator, LazyMemoryAllocator):
+            return self._allocator.get_address_manager()
+        raise NotImplementedError("This L1 allocator has no address manager")
 
     def get_l1_memory_desc(self) -> L1MemoryDesc:
         """

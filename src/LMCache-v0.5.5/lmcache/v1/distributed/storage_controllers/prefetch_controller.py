@@ -58,6 +58,7 @@ import threading
 # First Party
 from lmcache.lmcache_native import Bitmap
 from lmcache.logging import init_logger
+from lmcache.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     DEFAULT_ATTN_WINDOW_DESC,
     AttnWindowDesc,
@@ -82,6 +83,7 @@ from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     AdapterDescriptor,
 )
+from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
@@ -92,7 +94,9 @@ from lmcache.v1.platform import (
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.memory_management import MemoryObj
+    from lmcache.v1.distributed.storage_controllers.eviction_controller import (
+        L1EvictionController,
+    )
 
 logger = init_logger(__name__)
 
@@ -285,8 +289,12 @@ class PrefetchController(StorageControllerInterface):
         policy: PrefetchPolicy,
         max_in_flight: int = 8,
         object_codec: Any | None = None,
+        eviction_controller: "L1EvictionController | None" = None,
     ) -> None:
         self._object_codec = object_codec
+        self._eviction_controller = eviction_controller
+        self._allocation_retries = 0
+        self._allocation_retry_successes = 0
         self._l1_manager = l1_manager
         self._l2_adapters: dict[int, L2AdapterInterface] = {
             desc.index: adapter
@@ -525,6 +533,8 @@ class PrefetchController(StorageControllerInterface):
             "is_healthy": is_healthy,
             "thread_alive": is_healthy,
             "max_in_flight": self._max_in_flight,
+            "allocation_retries": self._allocation_retries,
+            "allocation_retry_successes": self._allocation_retry_successes,
             "submission_queue_size": submission_queue_size,
             "pending_queue_size": self._status_pending_count,
             "in_flight_request_count": self._status_in_flight_count,
@@ -1026,7 +1036,18 @@ class PrefetchController(StorageControllerInterface):
         keys_to_reserve = merge_bitmaps(trimmed_plan.values(), num_keys).gather(
             request.keys
         )
-        reserved = self._reserve_load_buffers(request, keys_to_reserve)
+        try:
+            reserved = self._reserve_load_buffers(request, keys_to_reserve)
+        except Exception:
+            logger.exception("Prefetch request %d: L1 reservation/reclaim failed", request.request_id)
+            self._event_bus.publish(Event(
+                event_type=EventType.L2_PREFETCH_FAILED,
+                metadata={"reason": "l1_reservation_error", "keys": keys_to_reserve},
+            ))
+            # No L2 loads have been submitted yet. The normal finalizer owns
+            # partial reservations and releases this request's lookup locks.
+            self._finish_request(request)
+            return
         if len(reserved) < len(keys_to_reserve):
             self._finish_request(request)
             return
@@ -1079,37 +1100,79 @@ class PrefetchController(StorageControllerInterface):
             )
         retention_map = dict(zip(keys_to_reserve, retentions, strict=True))
 
-        # Batch reserve_write by object_group_id so each group uses its own
-        # tensor shapes.
-        write_results: dict[ObjectKey, tuple[L1Error, MemoryObj | None]] = {}
-        if self._object_codec is not None:
-            write_results = self._l1_manager.reserve_write_bytes(
-                keys=keys_to_reserve,
-                is_temporary=[not retention_map[key] for key in keys_to_reserve],
-                sizes=[request.load_object_sizes[key] for key in keys_to_reserve],
-            )
-        else:
+        # Prepare groups once. A capacity retry reuses the same layout/retention
+        # decisions and only requests keys that were not reserved initially.
+        raw_groups: list[tuple[list[ObjectKey], MemoryLayoutDesc]] = []
+        if self._object_codec is None:
             by_group = sorted(keys_to_reserve, key=attrgetter("object_group_id"))
             for gid, group_iter in groupby(
                 by_group, key=attrgetter("object_group_id")
             ):
-                group_keys = list(group_iter)
-                gld = request.group_layout_descs[gid]
-                gr = self._l1_manager.reserve_write(
-                    keys=group_keys,
-                    is_temporary=[not retention_map[k] for k in group_keys],
-                    layout_desc=gld,
-                    mode="new",
+                raw_groups.append((list(group_iter), request.group_layout_descs[gid]))
+
+        def remember(results: dict[ObjectKey, tuple[L1Error, MemoryObj | None]]) -> None:
+            # Publish ownership immediately, including partial raw-group success.
+            # The request's existing failure finalizer then owns every rollback
+            # even if reclaim or a later group raises an exception.
+            for key, (err, obj) in results.items():
+                if (err == L1Error.SUCCESS and obj is not None
+                        and key not in request.write_reserved_objs):
+                    request.write_reserved_keys.append(key)
+                    request.write_reserved_objs[key] = obj
+
+        def reserve(keys: list[ObjectKey]) -> dict[ObjectKey, tuple[L1Error, MemoryObj | None]]:
+            if self._object_codec is not None:
+                results = self._l1_manager.reserve_write_bytes(
+                    keys=keys,
+                    is_temporary=[not retention_map[key] for key in keys],
+                    sizes=[request.load_object_sizes[key] for key in keys],
                 )
-                write_results.update(gr)
+                remember(results)
+                return results
+            selected = None if keys is keys_to_reserve else set(keys)
+            results: dict[ObjectKey, tuple[L1Error, MemoryObj | None]] = {}
+            for group_keys, layout in raw_groups:
+                batch = (group_keys if selected is None
+                         else [key for key in group_keys if key in selected])
+                if batch:
+                    group_result = self._l1_manager.reserve_write(
+                        keys=batch, is_temporary=[not retention_map[key] for key in batch],
+                        layout_desc=layout, mode="new",
+                    )
+                    remember(group_result)
+                    results.update(group_result)
+            return results
+
+        write_results = reserve(keys_to_reserve)
+        failed = [key for key, (err, _) in write_results.items() if err != L1Error.SUCCESS]
+        if (failed and self._eviction_controller is not None
+                and all(write_results[key][0] == L1Error.OUT_OF_MEMORY for key in failed)):
+            if self._object_codec is not None:
+                sizes = [request.load_object_sizes[key] for key in failed]
+            else:
+                # One byte-size calculation per group, only on the OOM path.
+                group_bytes = {keys[0].object_group_id: get_size_bytes(layout.shapes, layout.dtypes)
+                               for keys, layout in raw_groups}
+                sizes = [group_bytes[key.object_group_id] for key in failed]
+            # Reservation returned and released L1's lock. Reclamation invokes
+            # the same host policy for raw and TLRC, with no sleep or DMA wait.
+            reclaimed = self._eviction_controller.reclaim_for_allocation(sizes)
+            if reclaimed is not None:
+                self._allocation_retries += 1
+                retry_results = reserve(failed)
+                write_results.update(retry_results)
+                if all(err == L1Error.SUCCESS for err, _ in retry_results.values()):
+                    self._allocation_retry_successes += 1
+                logger.info(
+                    "Prefetch request %d: reclaimed %d L1 bytes; retried %d keys once",
+                    request.request_id, reclaimed, len(failed),
+                )
 
         reserved: set[ObjectKey] = set()
         oom_keys: list[ObjectKey] = []
         contended_keys: list[ObjectKey] = []
         for key, (err, mem_obj) in write_results.items():
             if err == L1Error.SUCCESS and mem_obj is not None:
-                request.write_reserved_keys.append(key)
-                request.write_reserved_objs[key] = mem_obj
                 reserved.add(key)
                 continue
             if err == L1Error.OUT_OF_MEMORY:
@@ -1397,8 +1460,10 @@ class PrefetchController(StorageControllerInterface):
 
         # Clean up failed keys
         if failed_keys:
-            l1_mgr.finish_write(failed_keys)
-            l1_mgr.delete(failed_keys)
+            # No load is outstanding here. Abort unpublished buffers by identity
+            # instead of briefly publishing failed data through finish_write
+            # (which would enqueue a store for retained/WARM allocations).
+            l1_mgr.abort_write({key: request.write_reserved_objs[key] for key in failed_keys})
 
         self._event_bus.publish(
             Event(

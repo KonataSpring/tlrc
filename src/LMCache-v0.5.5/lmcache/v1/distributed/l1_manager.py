@@ -4,9 +4,11 @@ Managing objects and memory for L1 cache
 """
 
 # Standard
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 import threading
+import time
 
 # First Party
 from lmcache.lmcache_native import TTLLock
@@ -626,16 +628,87 @@ class L1Manager:
             del self._objects[key]
         if not keys:
             return
-        meta = [self._object_meta(obj) for obj in discarded]
-        self._memory_manager.free(discarded)
+        self._free_deleted_objects(keys, discarded)
+
+    def _free_deleted_objects(
+        self, keys: list[ObjectKey], objects: list[MemoryObj]
+    ) -> None:
+        """Free removed entries and notify listeners while holding the L1 lock."""
+        meta = [self._object_meta(obj) for obj in objects]
+        self._memory_manager.free(objects)
         for listener in self._registered_listeners:
             listener.on_l1_keys_deleted_by_manager(keys)
         self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_KEYS_EVICTED,
-                metadata={"keys": keys, "meta": meta},
-            )
+            Event(event_type=EventType.L1_KEYS_EVICTED,
+                  metadata={"keys": keys, "meta": meta})
         )
+
+    def reclaim_for_allocation(
+        self,
+        candidates: list[ObjectKey],
+        sizes: list[int],
+        *,
+        deadline: float,
+        protected_keys: Callable[[], set[ObjectKey]],
+    ) -> int | None:
+        """Reclaim one bounded LRU prefix for a failed CPU allocation.
+
+        Called after reservation has released the L1 lock. The controller owns
+        candidate ordering; this method owns the eligibility recheck and deletion.
+        The protection snapshot is taken under the L1 lock, in the same lock order
+        as write-completion notification. It must not call back into L1.
+        Return reclaimed bytes (zero permits a retry after concurrent freeing),
+        or None if recovery cannot proceed. The allocator still checks geometry.
+        """
+        if not isinstance(self._memory_manager, L1MemoryManager):
+            return None
+        required = self._memory_manager.allocation_bytes(sizes)
+        remaining = deadline - time.monotonic()
+        if required == 0 or remaining <= 0 or not self._lock.acquire(timeout=remaining):
+            return None
+        try:
+            used, total = self._memory_manager.get_memory_usage()
+            if required > total:
+                return None  # Cannot admit this batch even in an empty arena.
+            deficit = max(0, required - (total - used))
+            if deficit == 0:
+                # Another operation may have released memory since the failure.
+                # Retry the actual allocator once; do not evict more objects on
+                # a guess about fragmentation or treat free bytes as admission.
+                return 0
+            protected = protected_keys()
+            keys: list[ObjectKey] = []
+            objects: list[MemoryObj] = []
+            selected_bytes = 0
+            seen: set[ObjectKey] = set()
+            for key in candidates:
+                if time.monotonic() >= deadline:
+                    return None
+                if key in seen or key in protected:
+                    continue
+                seen.add(key)
+                entry = self._objects.get(key)
+                if (entry is None or entry.is_temporary or entry.read_lock.is_locked()
+                        or entry.write_lock.is_locked()):
+                    continue
+                size = entry.memory_obj.get_physical_size()
+                # Bound total reclamation by this batch's physical demand. Do
+                # not evict a huge cached object for a much smaller allocation.
+                if size <= 0 or selected_bytes + size > required:
+                    continue
+                keys.append(key)
+                objects.append(entry.memory_obj)
+                selected_bytes += size
+                if selected_bytes >= deficit:
+                    break
+            if selected_bytes < deficit or time.monotonic() >= deadline:
+                return None  # No partial eviction when the deficit cannot be met.
+            for key in keys:
+                del self._objects[key]
+            self._free_deleted_objects(keys, objects)
+            return selected_bytes
+        finally:
+            self._lock.release()
 
     @l1_mgr_synchronized
     def finish_write(
@@ -822,17 +895,7 @@ class L1Manager:
             ret[key] = L1Error.SUCCESS
             successful_keys.append(key)
 
-        freed_meta = [self._object_meta(obj) for obj in need_to_free]
-        self._memory_manager.free(need_to_free)
-
-        for listener in self._registered_listeners:
-            listener.on_l1_keys_deleted_by_manager(successful_keys)
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_KEYS_EVICTED,
-                metadata={"keys": successful_keys, "meta": freed_meta},
-            )
-        )
+        self._free_deleted_objects(successful_keys, need_to_free)
         return ret
 
     def touch_keys(self, keys: list[ObjectKey]):

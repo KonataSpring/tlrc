@@ -79,6 +79,7 @@ class StoreListener(L1ManagerListener):
 
     def __init__(self) -> None:
         self._pending_keys: list[ObjectKey] = []
+        self._dispatching_keys: set[ObjectKey] = set()
         self._lock = threading.Lock()
         self._event_fd = create_event_notifier()
 
@@ -109,12 +110,23 @@ class StoreListener(L1ManagerListener):
         with self._lock:
             keys = self._pending_keys
             self._pending_keys = []
+            self._dispatching_keys = set(keys)
         return keys
+
+    def finish_dispatch(self) -> None:
+        """End the handoff after the store loop acquired its normal read locks."""
+        with self._lock:
+            self._dispatching_keys.clear()
+
+    def protected_keys(self) -> set[ObjectKey]:
+        """Snapshot queued/dispatching stores without calling back into L1."""
+        with self._lock:
+            return self._dispatching_keys.union(self._pending_keys)
 
     def pending_count(self) -> int:
         """Return the number of pending keys waiting to be processed."""
         with self._lock:
-            return len(self._pending_keys)
+            return len(self._pending_keys) + len(self._dispatching_keys)
 
     # L1ManagerListener implementation
 
@@ -334,6 +346,10 @@ class StoreController(StorageControllerInterface):
             "num_draining_adapters": num_draining,
         }
 
+    def pending_store_keys(self) -> set[ObjectKey]:
+        """Protect queued stores until existing L1 read locks cover their I/O."""
+        return self._listener.protected_keys()
+
     def add_adapter(
         self,
         adapter_id: int,
@@ -468,7 +484,10 @@ class StoreController(StorageControllerInterface):
                     if fd == listener_efd:
                         keys = self._listener.pop_pending_keys()
                         if keys:
-                            self._process_new_keys(keys)
+                            try:
+                                self._process_new_keys(keys)
+                            finally:
+                                self._listener.finish_dispatch()
                     else:
                         adapter_idx = self._efd_to_adapter_index.get(fd)
                         if adapter_idx is not None:

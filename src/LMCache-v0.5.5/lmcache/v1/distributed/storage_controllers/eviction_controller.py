@@ -6,6 +6,7 @@ from __future__ import annotations
 # Standard
 from abc import abstractmethod
 from collections import Counter
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 import threading
 import time
@@ -31,6 +32,9 @@ if TYPE_CHECKING:
     from lmcache.v1.distributed.quota_manager import QuotaManager
 
 logger = init_logger(__name__)
+
+# One foreground reclaim pass; no sleep or wait for the background watermark.
+L1_ALLOCATION_RECLAIM_TIMEOUT_S = 1.0
 
 
 class EvictionController(StorageControllerInterface):
@@ -98,6 +102,7 @@ class L1EvictionController(EvictionController):
         self,
         l1_manager: L1Manager,
         eviction_config: EvictionConfig,
+        pending_store_keys: Callable[[], set[ObjectKey]] | None = None,
     ):
         super().__init__()
         self._eviction_config = eviction_config
@@ -107,15 +112,63 @@ class L1EvictionController(EvictionController):
         self._l1_manager.register_listener(self._listener)
         self._event_bus = get_event_bus()
         self._last_extra_log = time.monotonic()
+        self._pending_store_keys = pending_store_keys or set
+        self._reclaim_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self._allocation_stats: Counter[str] = Counter(
+            allocation_reclaim_attempts=0, allocation_reclaimed_bytes=0,
+            allocation_reclaim_no_progress=0, allocation_reclaim_busy=0,
+        )
 
     def report_status(self) -> dict:
+        with self._stats_lock:
+            allocation_stats = dict(self._allocation_stats)
         return {
             "is_healthy": self._thread.is_alive(),
             "thread_alive": self._thread.is_alive(),
             "eviction_policy": self._eviction_config.eviction_policy,
             "trigger_watermark": self._eviction_config.trigger_watermark,
             "eviction_ratio": self._eviction_config.eviction_ratio,
+            "allocation_reclaim_timeout_seconds": L1_ALLOCATION_RECLAIM_TIMEOUT_S,
+            **allocation_stats,
         }
+
+    def reclaim_for_allocation(self, sizes: list[int]) -> int | None:
+        """Ask the configured policy for candidates after a failed reservation.
+
+        Serialize against periodic eviction without queueing behind another
+        reclaim. No L1 lock is held while consulting the policy, and no CUDA,
+        disk I/O or sleeps are introduced. The caller may retry allocation once
+        after recovery (including concurrent frees); None means no retry.
+        This function does not reserve objects.
+        """
+        if self._stop_flag.is_set() or not sizes:
+            return None
+        if not self._reclaim_lock.acquire(blocking=False):
+            with self._stats_lock:
+                self._allocation_stats["allocation_reclaim_busy"] += 1
+            return None
+        deadline = time.monotonic() + L1_ALLOCATION_RECLAIM_TIMEOUT_S
+        reclaimed = None
+        try:
+            actions = self._eviction_policy.get_eviction_actions(1.0)
+            # Preserve policy order and destination. Demand reclaim must never
+            # turn a migration action into an unconditional discard.
+            candidates = [key for action in actions
+                          if action.destination == EvictionDestination.DISCARD
+                          for key in action.keys]
+            if not self._stop_flag.is_set():
+                reclaimed = self._l1_manager.reclaim_for_allocation(
+                    candidates, sizes, deadline=deadline,
+                    protected_keys=self._pending_store_keys,
+                )
+            return reclaimed
+        finally:
+            with self._stats_lock:
+                self._allocation_stats["allocation_reclaim_attempts"] += 1
+                self._allocation_stats["allocation_reclaimed_bytes"] += reclaimed or 0
+                self._allocation_stats["allocation_reclaim_no_progress"] += reclaimed is None
+            self._reclaim_lock.release()
 
     def _publish_skipped(self, usage: float, watermark: float) -> None:
         """Publish a below-watermark loop tick (no eviction this cycle)."""
@@ -161,33 +214,30 @@ class L1EvictionController(EvictionController):
         watermark = self._eviction_config.trigger_watermark
         eviction_ratio = self._eviction_config.eviction_ratio
 
-        while not self._stop_flag.is_set():
-            time.sleep(1)
-            used_bytes, total_bytes = self._l1_manager.get_memory_usage()
-            if self._eviction_config.extra_logging_enabled:
-                self._maybe_log_memory_usage(used_bytes, total_bytes)
-            usage = 0 if total_bytes == 0 else used_bytes / total_bytes
-            if usage < watermark:
-                logger.debug(
-                    "L1 memory usage %.2f below watermark %.2f; skipping eviction.",
-                    usage,
-                    watermark,
-                )
-                self._publish_skipped(usage, watermark)
+        while not self._stop_flag.wait(1):
+            if not self._reclaim_lock.acquire(blocking=False):
                 continue
-
-            logger.info(
-                "L1 memory usage %.2f above watermark %.2f; triggering eviction.",
-                usage,
-                watermark,
-            )
-            actions = self._eviction_policy.get_eviction_actions(
-                eviction_ratio,
-                key_eligible_filter=self._l1_manager.is_key_evictable,
-            )
-            for action in actions:
-                self.execute_eviction_action(action)
-            self._publish_triggered(usage, watermark)
+            try:
+                used_bytes, total_bytes = self._l1_manager.get_memory_usage()
+                if self._eviction_config.extra_logging_enabled:
+                    self._maybe_log_memory_usage(used_bytes, total_bytes)
+                usage = 0 if total_bytes == 0 else used_bytes / total_bytes
+                if usage < watermark:
+                    self._publish_skipped(usage, watermark)
+                    continue
+                logger.info(
+                    "L1 memory usage %.2f above watermark %.2f; triggering eviction.",
+                    usage, watermark,
+                )
+                actions = self._eviction_policy.get_eviction_actions(
+                    eviction_ratio,
+                    key_eligible_filter=self._l1_manager.is_key_evictable,
+                )
+                for action in actions:
+                    self.execute_eviction_action(action)
+                self._publish_triggered(usage, watermark)
+            finally:
+                self._reclaim_lock.release()
 
     def execute_eviction_action(self, action: EvictionAction):
         if action.destination == EvictionDestination.DISCARD:

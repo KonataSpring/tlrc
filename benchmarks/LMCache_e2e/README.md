@@ -392,7 +392,21 @@ baseline and final whole-window counters, without polling barriers between passe
 Per-scenario engine_metrics.jsonl records each collection's phase, iteration,
 expected count, observed counters, response/counter timestamps and error category.
 Each terminal collection also saves its last received response in an accompanying
-engine_metrics-<capture_id>.prom file. Missing counters stay unavailable, never
+engine_metrics-<capture_id>.prom file. LMCache lookup counters have an independent
+`--lookup-metrics-timeout-s` budget (default 60 seconds), supported by direct
+engine runners, `run_e2e_matrix.sh`, `common/run_matrix.py` and the diagnostic
+helper. Matrix configuration may set `e2e.lookup_metrics_timeout_s`; an explicit
+CLI value overrides it. Each HTTP attempt uses at most 10 seconds or the
+remaining budget, whichever is smaller. Transient transport/parse failures
+retry within the budget; acceptance requires two consecutive complete, stable
+snapshots with an empty event queue and no lost events or counter resets.
+
+Per-scenario `lookup_metrics.jsonl` records model/scenario/pass context, attempts,
+durations, queue depth, counters and the failure reason. Terminal captures retain
+the last available response in `lookup_metrics-<capture_id>.prom`. Telemetry and
+failed-window messages identify missing current or previous snapshots. Metrics
+polling stays outside request and committed-throughput timing; continuous chat
+has no added polling barrier between passes. Missing counters stay unavailable, never
 zero, and a case with incomplete cache accounting still fails acceptance.
 Worker logs also include 200-ms device-memory samples and their sampled peak,
 including native allocations. This is not an exact peak or process attribution;

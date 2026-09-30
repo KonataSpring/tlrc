@@ -86,13 +86,6 @@ class StorageManager:
         self._l1_config = config.l1_manager_config
         self._event_bus = get_event_bus()
 
-        # L1 eviction controller
-        self._eviction_controller = L1EvictionController(
-            l1_manager=self._l1_manager,
-            eviction_config=config.eviction_config,
-        )
-        self._eviction_controller.start()
-
         # L2 adapters and store controller. When an adapter config carries
         # a ``serde_config``, the adapter is wrapped with
         # ``SerdeL2AdapterWrapper`` so controllers see a plain L2 adapter
@@ -161,8 +154,18 @@ class StorageManager:
         )
         self._store_controller.start()
 
+        # The store queue must be visible to allocation-driven reclamation
+        # before prefetch begins. In-flight stores retain their normal read locks.
+        self._eviction_controller = L1EvictionController(
+            l1_manager=self._l1_manager,
+            eviction_config=config.eviction_config,
+            pending_store_keys=self._store_controller.pending_store_keys,
+        )
+        self._eviction_controller.start()
+
         # Prefetch controller
         self._prefetch_controller = PrefetchController(
+            eviction_controller=self._eviction_controller,
             object_codec=self.tlrc,
             l1_manager=self._l1_manager,
             l2_adapters=list(self._l2_adapters.values()),

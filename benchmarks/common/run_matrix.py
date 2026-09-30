@@ -21,6 +21,7 @@ from LMCache_e2e.engine_configuration import (
     chunk_size_argument, engine_option_arguments, matrix_engine_options, select_engine_devices,
     workload_request_concurrency,
 )
+from LMCache_e2e.lookup_metrics import DEFAULT_LOOKUP_METRICS_TIMEOUT_S, lookup_metrics_timeout
 
 GROUPS = ("weight", "kv", "kv-context", "kv-chunk", "e2e",
           "e2e-retention")
@@ -165,7 +166,8 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
     return list(cases.values())
 
 
-def e2e_command(case: dict, directory: Path, python: str) -> list[str]:
+def e2e_command(case: dict, directory: Path, python: str, *,
+                lookup_metrics_timeout_s: float = DEFAULT_LOOKUP_METRICS_TIMEOUT_S) -> list[str]:
     command = [python, str(ROOT / f"benchmarks/LMCache_e2e/benchmark_{case['engine']}_lmcache_tlrc.py"),
                "--model-name", case["model"], "--data-source", case["source"], "--workload", case["workload"],
                "--scenarios", case["scenario"], "--token-pairs", f"({case['context_tokens']},{case['output_tokens']})",
@@ -174,6 +176,7 @@ def e2e_command(case: dict, directory: Path, python: str) -> list[str]:
                "--seed", str(case["seed"]), "--output-dir", str(directory), "--run-id", case["case_id"],
                "--l2-prefetch-policy", "retain" if case["retain"] else "default"]
     command += ["--codec-chunk-size", "65536"]
+    command += ["--lookup-metrics-timeout-s", str(lookup_metrics_timeout_s)]
     command += ["--min-input-tokens", str(case["min_input_tokens"])]
     command += ["--context-window-limit", str(case["context_window_limit"])]
     if case["document_target_tokens"] is not None:
@@ -215,6 +218,8 @@ def main() -> int:
                         help="CPU L1 capacities for every selected E2E group; one value runs one capacity")
     parser.add_argument("--python", default=os.environ.get("PYTHON_BIN", sys.executable))
     parser.add_argument("--engine", choices=("vllm", "sglang"))
+    parser.add_argument("--lookup-metrics-timeout-s", type=lookup_metrics_timeout,
+                        help="LMCache metrics stabilization budget; defaults to 60 seconds")
     parser.allow_abbrev = False
     parser.add_argument("--tensor-parallel-size", type=int)
     parser.add_argument("--tp-size", type=int)
@@ -227,6 +232,13 @@ def main() -> int:
     parser.add_argument("--chunk-size", type=chunk_size_argument)
     args = parser.parse_args()
     config = json.loads(workspace_path(args.config).read_text(encoding="utf-8"))
+    if args.lookup_metrics_timeout_s is not None:
+        config["e2e"]["lookup_metrics_timeout_s"] = args.lookup_metrics_timeout_s
+    try:
+        metrics_timeout = lookup_metrics_timeout(
+            config["e2e"].get("lookup_metrics_timeout_s", DEFAULT_LOOKUP_METRICS_TIMEOUT_S))
+    except argparse.ArgumentTypeError as error:
+        parser.error(str(error))
     config["gpu"] = args.gpu
     if args.engine:
         config["e2e"]["engine"] = args.engine
@@ -344,7 +356,8 @@ def main() -> int:
                        {"log": str(log), "device_samples": str(log.with_suffix(".gpu.csv"))})
         if first["kind"] == "e2e":
             interpreter = os.environ.get(f"{first['engine'].upper()}_PYTHON", args.python)
-            command = e2e_command(first, root / "cases" / first["case_id"], interpreter)
+            command = e2e_command(first, root / "cases" / first["case_id"], interpreter,
+                                  lookup_metrics_timeout_s=metrics_timeout)
             write_json(root / "cases" / first["case_id"] / "engine_launch.json",
                        {"command": command, "cuda_visible_devices": selected_devices})
         else:
