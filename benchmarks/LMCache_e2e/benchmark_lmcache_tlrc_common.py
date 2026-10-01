@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import http.client
 import json
 import os
@@ -17,8 +16,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, replace
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Literal, Sequence, Mapping
@@ -40,6 +39,10 @@ from LMCache_e2e.engine_configuration import (
 from LMCache_e2e.engine_metrics import cache_counter_delta, read_cache_counters
 from LMCache_e2e.lookup_metrics import (
     DEFAULT_LOOKUP_METRICS_TIMEOUT_S, lookup_metrics_timeout, read_lookup_counters,
+)
+from LMCache_e2e.request_tokens import (
+    PreparedChatRequest, PromptTokenMismatch, ServerChatPreflight,
+    read_input_reference, verify_input_reference,
 )
 
 DEFAULT_MODEL_DIR = PROJECT_ROOT / "model"
@@ -136,6 +139,11 @@ class PromptRecord:
     chunk_aligned_shared_tokens: int | None = None
     history_turns: int | None = None
     source_round_index: int | None = None
+    local_input_tokens: int | None = None
+    request_sha256: str = ""
+    server_token_sha256: str = ""
+    input_group_id: str = ""
+    prepared_request: PreparedChatRequest | None = None
 
 
 @dataclass(frozen=True)
@@ -209,6 +217,10 @@ class RequestMetric:
     chunk_aligned_shared_tokens: int | None = None
     history_turns: int | None = None
     source_round_index: int | None = None
+    input_validation_error: bool = False
+    local_input_tokens: int | None = None
+    request_sha256: str = ""
+    server_token_sha256: str = ""
 
 
 @dataclass
@@ -624,8 +636,9 @@ def resolve_model_length_budget(args: argparse.Namespace, model_dir: Path) -> No
     context_limit = infer_model_context_limit(model_dir)
     context_limit = min(context_limit, args.context_window_limit) if context_limit is not None else args.context_window_limit
     chat_margin = int(args.chat_template_margin_tokens)
+    prepared_peak = getattr(args, "prepared_input_peak_tokens", args.max_input_tokens)
     if args.max_model_len is None:
-        requested = args.max_input_tokens + max(
+        requested = prepared_peak + max(
             int(args.max_tokens), AUTO_MODEL_LEN_MARGIN_TOKENS
         ) + chat_margin
         if context_limit is not None:
@@ -645,7 +658,7 @@ def resolve_model_length_budget(args: argparse.Namespace, model_dir: Path) -> No
             f"margin: max_model_len={args.max_model_len}, "
             f"max_tokens={args.max_tokens}, margin={chat_margin}"
         )
-    if args.max_input_tokens > max_input_allowed:
+    if prepared_peak > max_input_allowed:
         raise ValueError(
             f"Token pair {args.token_pair_label} ({args.max_input_tokens},"
             f"{args.max_tokens}) leaves no chat-template margin under "
@@ -673,8 +686,9 @@ def resolve_prepared_length_budget(args: argparse.Namespace, model_dir: Path, re
     peak = max(record.input_tokens for record in records)
     if peak > args.selection_input_cap_tokens:
         raise ValueError("Prepared request exceeds the selection input ceiling")
-    args.max_input_tokens = peak
-    args.token_pair_label = f"in{peak}_out{args.max_tokens}"
+    # The declared budget and output path stay stable across serving scenarios.
+    # The engine validates the actual peak after its renderer is available.
+    args.prepared_input_peak_tokens = peak
     resolve_model_length_budget(args, model_dir)
     if args.max_model_len > args.context_window_limit:
         raise ValueError("Explicit max-model-len exceeds context-window-limit")
@@ -692,8 +706,13 @@ def manifest_arg_value(value: Any) -> Any:
     return value
 
 
+def prompt_record_for_trace(prompt: PromptRecord) -> dict[str, Any]:
+    return {field.name: getattr(prompt, field.name) for field in fields(PromptRecord)
+            if field.name != "prepared_request"}
+
+
 def prompt_record_for_manifest(prompt: PromptRecord) -> dict[str, Any]:
-    payload = asdict(prompt)
+    payload = prompt_record_for_trace(prompt)
     payload["prompt"] = ""
     payload["messages"] = [
         {"role": message.get("role", ""), "content": ""}
@@ -1712,7 +1731,7 @@ def document_record(args: argparse.Namespace, tokenizer: Any, source: SourceText
         dataset_row_index=source.row_index,
         dataset_config=ldqa_dataset_config_label(args, source),
         dataset_split=args.dataset_split if args.data_source in {"longbench", "scbench"} else "synthetic",
-        prompt=prompt, messages=messages, input_tokens=tokens,
+        prompt=prompt, messages=messages, input_tokens=tokens, input_group_id=source.source_id,
         input_preparation="document_prefix_crop" if source.original_text_tokens != source.retained_text_tokens else "document_original",
         source_text_tokens=source.original_text_tokens, retained_text_tokens=source.retained_text_tokens)
 
@@ -1800,7 +1819,7 @@ def load_prompt_records(
 def http_request_json(
     method: str,
     url: str,
-    payload: dict[str, Any] | None = None,
+    payload: dict[str, Any] | bytes | None = None,
     timeout_s: float = 30.0,
 ) -> Any:
     body = http_request_body(method, url, payload, timeout_s)
@@ -1812,10 +1831,11 @@ def http_request_json(
 def http_request_body(
     method: str,
     url: str,
-    payload: dict[str, Any] | None = None,
+    payload: dict[str, Any] | bytes | None = None,
     timeout_s: float = 30.0,
 ) -> str:
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    data = payload if isinstance(payload, bytes) else (
+        None if payload is None else json.dumps(payload).encode("utf-8"))
     req = urllib.request.Request(
         url,
         data=data,
@@ -2037,25 +2057,19 @@ class Completion:
 
 
 def chat_completion(
-    *, base_url: str, model_name: str, messages: Sequence[dict[str, str]],
-    max_tokens: int, temperature: float, timeout_s: float, stream: bool, seed: int,
+    *, base_url: str, prepared: PreparedChatRequest, timeout_s: float,
 ) -> Completion:
-    payload = {
-        "model": model_name, "messages": list(messages), "max_tokens": max_tokens,
-        "temperature": temperature, "stream": stream, "seed": seed,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }
+    stream = prepared.parameters[3]
     if not stream:
         body = http_request_json("POST", base_url.rstrip("/") + "/v1/chat/completions",
-                                 payload, timeout_s=timeout_s)
+                                 prepared.body, timeout_s=timeout_s)
         choice = (body.get("choices") or [{}])[0]
         usage = body.get("usage") or {}
         return Completion(str((choice.get("message") or {}).get("content") or ""),
                           None, None, usage.get("completion_tokens"), usage.get("prompt_tokens"),
                           None, choice.get("finish_reason"))
-    payload["stream_options"] = {"include_usage": True}
     request = urllib.request.Request(base_url.rstrip("/") + "/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"), method="POST", headers={"Content-Type": "application/json"})
+        data=prepared.body, method="POST", headers={"Content-Type": "application/json"})
     parts = []
     start = time.perf_counter()
     first = visible_first = last = None
@@ -2107,7 +2121,7 @@ def chat_completion(
 def request_input_metadata(prompt: PromptRecord, chunk_tokens: int | None = None) -> dict[str, Any]:
     result = {name: getattr(prompt, name) for name in (
         "input_preparation", "source_text_tokens", "retained_text_tokens",
-        "previous_request_shared_tokens", "chunk_aligned_shared_tokens", "history_turns", "source_round_index")}
+        "previous_request_shared_tokens", "chunk_aligned_shared_tokens", "history_turns", "source_round_index", "local_input_tokens", "request_sha256", "server_token_sha256")}
     if chunk_tokens is not None and result["previous_request_shared_tokens"] is not None:
         shared = result["previous_request_shared_tokens"]
         result["chunk_aligned_shared_tokens"] = shared // chunk_tokens * chunk_tokens
@@ -2129,18 +2143,19 @@ def run_one_request(
     temperature: float,
     timeout_s: float,
     stream: bool,
-    tokenizer: Any,
 ) -> tuple[RequestMetric, str]:
     started_ns = time.time_ns()
     t0 = time.perf_counter()
     completion: Completion | None = None
     try:
-        completion = chat_completion(base_url=base_url, model_name=model_name,
-            messages=prompt.messages, max_tokens=max_tokens, temperature=temperature,
-            timeout_s=timeout_s, stream=stream, seed=args.seed)
+        prepared = prompt.prepared_request
+        if (prepared is None or prepared.input_tokens != prompt.input_tokens
+                or prepared.parameters != (model_name, max_tokens, temperature, stream, args.seed)):
+            raise PromptTokenMismatch("Request has not been certified for these serving parameters")
+        completion = chat_completion(base_url=base_url, prepared=prepared, timeout_s=timeout_s)
         output_text, ttft_ms = completion.text, completion.ttft_ms
         if type(completion.prompt_tokens) is not int or completion.prompt_tokens != prompt.input_tokens:
-            raise RuntimeError(
+            raise PromptTokenMismatch(
                 f"Client/server prompt token mismatch: client={prompt.input_tokens}, "
                 f"engine={completion.prompt_tokens}; check tokenizer and chat-template settings")
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -2169,7 +2184,7 @@ def run_one_request(
             engine_prompt_tokens=completion.prompt_tokens,
             completion_tokens_source="engine_usage" if output_tokens is not None else "unavailable",
             finish_reason=completion.finish_reason,
-            input_trace_sha256=hashlib.sha256(json.dumps(prompt.messages, sort_keys=True).encode()).hexdigest(),
+            input_trace_sha256=prepared.input_trace_sha256,
             started_at_unix_ns=started_ns,
             finished_at_unix_ns=time.time_ns(),
             **request_input_metadata(prompt, args.lmcache_chunk_size),
@@ -2198,6 +2213,7 @@ def run_one_request(
             started_at_unix_ns=started_ns,
             finished_at_unix_ns=time.time_ns(),
             engine_prompt_tokens=None if completion is None else completion.prompt_tokens,
+            input_validation_error=isinstance(exc, PromptTokenMismatch),
             **request_input_metadata(prompt, args.lmcache_chunk_size),
         ), ""
 
@@ -2454,7 +2470,7 @@ def prepare_mrc_session(
                 shared += 1
         records.append(PromptRecord(
             prompt_id=f"mrc_session{session_index:04d}_round{index:03d}",
-            dataset_row_index=source.row_index,
+            dataset_row_index=source.row_index, input_group_id=source.source_id,
             dataset_config=f"multi-round-chat/{args.data_source}/{args.mrc_schedule_policy}",
             dataset_split=args.data_source, prompt=messages_to_text(messages),
             messages=messages, input_tokens=len(ids), input_preparation=policy,
@@ -2492,21 +2508,22 @@ def build_mrc_batches(args: argparse.Namespace, tokenizer: Any, source_texts: Se
 
 def run_multi_round_chat_batch(
     *, args: argparse.Namespace, scenario: str, engine: str, phase: str, iteration: int,
-    base_url: str, tokenizer: Any, source_texts: Sequence[SourceText],
-    max_tokens_override: int | None = None,
-    prepared_batches: list[list[PromptRecord]] | None = None,
+    base_url: str,
+    prepared_batches: list[list[PromptRecord]],
 ) -> tuple[list[RequestMetric], float]:
-    batches = prepared_batches if prepared_batches is not None else build_mrc_batches(args, tokenizer, source_texts)
+    batches = prepared_batches
     results = []
     start = time.perf_counter()
     for batch in batches:
         metrics, _ = run_prompt_batch(args=args, scenario=scenario, engine=engine,
             phase=phase, iteration=iteration, prompts=batch, base_url=base_url,
-            tokenizer=tokenizer, max_tokens_override=max_tokens_override)
+        )
         offset = len(results)
         for metric in metrics:
             metric.request_index += offset
         results.extend(metrics)
+        if any(metric.input_validation_error for metric in metrics):
+            break
     return results, (time.perf_counter() - start) * 1000
 
 
@@ -2518,7 +2535,6 @@ def run_warmup_prompts(
     iteration: int,
     prompts: Sequence[PromptRecord],
     base_url: str,
-    tokenizer: Any,
 ) -> None:
     """Send warmup prompts one at a time, matching official bench dispatch order."""
     if not prompts:
@@ -2539,10 +2555,11 @@ def run_warmup_prompts(
             temperature=args.temperature,
             timeout_s=args.request_timeout_s,
             stream=args.stream,
-            tokenizer=tokenizer,
         )
         if not metric.ok:
             failed.append((prompt.prompt_id, metric.error))
+            if metric.input_validation_error:
+                break
     if failed:
         preview = "; ".join(
             f"{prompt_id}: {error}" for prompt_id, error in failed[:3]
@@ -2564,12 +2581,11 @@ def run_workload_batch(
     iteration: int,
     prompts: Sequence[PromptRecord],
     base_url: str,
-    tokenizer: Any,
-    source_texts: Sequence[SourceText],
-    max_tokens_override: int | None = None,
     prepared_mrc_batches: list[list[PromptRecord]] | None = None,
 ) -> tuple[list[RequestMetric], float]:
     if args.workload == "multi-round-chat":
+        if prepared_mrc_batches is None:
+            raise ValueError("MRC requests must be prepared and certified before measurement")
         return run_multi_round_chat_batch(
             args=args,
             scenario=scenario,
@@ -2577,9 +2593,6 @@ def run_workload_batch(
             phase=phase,
             iteration=iteration,
             base_url=base_url,
-            tokenizer=tokenizer,
-            source_texts=source_texts,
-            max_tokens_override=max_tokens_override,
             prepared_batches=prepared_mrc_batches,
         )
     return run_prompt_batch(
@@ -2590,8 +2603,6 @@ def run_workload_batch(
         iteration=iteration,
         prompts=prompts,
         base_url=base_url,
-        tokenizer=tokenizer,
-        max_tokens_override=max_tokens_override,
     )
 
 
@@ -2604,10 +2615,8 @@ def run_prompt_batch(
     iteration: int,
     prompts: Sequence[PromptRecord],
     base_url: str,
-    tokenizer: Any,
-    max_tokens_override: int | None = None,
 ) -> tuple[list[RequestMetric], float]:
-    max_tokens = args.max_tokens if max_tokens_override is None else max_tokens_override
+    max_tokens = args.max_tokens
     t0 = time.perf_counter()
     results: list[RequestMetric] = []
     if args.request_concurrency == 1:
@@ -2626,13 +2635,22 @@ def run_prompt_batch(
                 temperature=args.temperature,
                 timeout_s=args.request_timeout_s,
                 stream=args.stream,
-                tokenizer=tokenizer,
             )
             results.append(metric)
+            if metric.input_validation_error:
+                break
     else:
         with ThreadPoolExecutor(max_workers=args.request_concurrency) as pool:
-            futures = [
-                pool.submit(
+            queue = iter(enumerate(prompts))
+            futures = set()
+            stopped = False
+
+            def submit_next() -> bool:
+                try:
+                    idx, prompt = next(queue)
+                except StopIteration:
+                    return False
+                futures.add(pool.submit(
                     run_one_request,
                     args=args,
                     scenario=scenario,
@@ -2647,13 +2665,21 @@ def run_prompt_batch(
                     temperature=args.temperature,
                     timeout_s=args.request_timeout_s,
                     stream=args.stream,
-                    tokenizer=tokenizer,
-                )
-                for idx, prompt in enumerate(prompts)
-            ]
-            for future in as_completed(futures):
-                metric, _ = future.result()
-                results.append(metric)
+                ))
+                return True
+
+            for _ in range(args.request_concurrency):
+                if not submit_next():
+                    break
+            while futures:
+                completed, futures = wait(futures, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    metric, _ = future.result()
+                    results.append(metric)
+                    stopped = stopped or metric.input_validation_error
+                while not stopped and len(futures) < args.request_concurrency:
+                    if not submit_next():
+                        break
         results.sort(key=lambda item: item.request_index)
     return results, (time.perf_counter() - t0) * 1000.0
 
@@ -3216,18 +3242,171 @@ def clear_vllm_warmup_cache(args: argparse.Namespace) -> dict[str, Any]:
     raise RuntimeError("vLLM could not release warmup prefix-cache entries")
 
 
+def input_reference_path(args: argparse.Namespace, output_dir: Path) -> Path:
+    return (resolve_workspace_path(args.input_tokenization_reference)
+            if args.input_tokenization_reference else
+            output_dir / f"{args.token_pair_label}.input-tokenization.json")
+
+
+def input_preparation_signature(args: argparse.Namespace) -> dict[str, Any]:
+    names = {"engine", "model_name", "served_model_name", "model_dir", "dataset_root", "dataset_repo",
+             "dataset_split", "dataset_path", "dataset_config", "disable_dataset_shuffle",
+             "data_source", "workload", "seed", "sample_limit",
+             "max_input_tokens", "min_input_tokens", "max_tokens", "max_model_len",
+             "context_window_limit", "chat_template_margin_tokens", "request_concurrency",
+             "trust_remote_code", "source_manifest"}
+    return {key: manifest_arg_value(value) for key, value in vars(args).items()
+            if key in names or key.startswith(("ldqa_", "mrc_", "scbench_", "sharegpt_", "longbench_"))}
+
+
+def prepared_trace(args: argparse.Namespace, candidate: tuple) -> dict[str, Any]:
+    prompts, fill, batches, sources = candidate
+    return {"signature": args.preparation_signature,
+            "local_prepared_peak_tokens": args.prepared_input_peak_tokens,
+            "max_model_len": args.max_model_len,
+            "prompts": [prompt_record_for_trace(p) for p in prompts],
+            "fill": [prompt_record_for_trace(p) for p in fill],
+            "batches": None if batches is None else [
+                [prompt_record_for_trace(p) for p in batch] for batch in batches],
+            "sources": [asdict(source) for source in sources]}
+
+
+def load_prepared_trace(trace: dict, args: argparse.Namespace) -> tuple:
+    if trace["signature"] != args.preparation_signature:
+        raise PromptTokenMismatch("Prepared input settings changed; use a new run ID")
+    return ([PromptRecord(**p) for p in trace["prompts"]],
+            [PromptRecord(**p) for p in trace["fill"]],
+            None if trace["batches"] is None else [
+                [PromptRecord(**p) for p in batch] for batch in trace["batches"]],
+            [SourceText(**source) for source in trace["sources"]])
+
+
+def calibrate_engine_inputs(
+    args: argparse.Namespace, engine: Engine, local_tokenizer: Any,
+    binding: dict[str, Any], diagnostics_path: Path,
+    reference_path: Path,
+) -> tuple[list[PromptRecord], list[PromptRecord], list[list[PromptRecord]] | None,
+           list[SourceText], list[PromptRecord]]:
+    """Certify final local drafts once per server; refit only overflowing groups."""
+    server = ServerChatPreflight(
+        local_tokenizer, engine=engine, base_url=f"http://{args.host}:{args.port}",
+        model=args.served_model_name, request_json=http_request_json,
+        timeout_s=min(60.0, args.request_timeout_s),
+    )
+    report: dict[str, Any] = {"endpoint": server.url, "outcome": "preparing", "records": []}
+    prompts, fill, batches, prepared_sources = binding["prepared"]
+    records = prompts + fill + [p for batch in (batches or []) for p in batch]
+    groups: dict[str, list[PromptRecord]] = {}
+    for record in records:
+        groups.setdefault(record.input_group_id, []).append(record)
+    source_indices = {source.source_id: i for i, source in enumerate(prepared_sources)}
+    replacements: dict[str, PromptRecord] = {}
+    prepared_sources = list(prepared_sources)
+
+    def certify_group(group: list[PromptRecord], *, warmup: bool = False) -> list[PromptRecord]:
+        # Each attempt verifies every final turn/question, not just an assumed
+        # longest one. Fitting never calls this server through a tokenizer proxy.
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            observations = [server.inspect(record) for record in group]
+            window = min(args.max_model_len, server.max_model_len or args.max_model_len)
+            output = 1 if warmup else args.max_tokens
+            ceiling = min(args.lmcache_chunk_size - 1 if warmup else args.selection_input_cap_tokens,
+                          window - output)
+            minimum = 0 if warmup else args.min_input_tokens
+            for observation in observations:
+                report["records"].append({**observation.diagnostics, "attempt": attempt,
+                                          "accepted_input_ceiling": ceiling})
+            if any(len(observation.ids) < minimum for observation in observations):
+                raise ValueError("Selected request is below the server-tokenized minimum")
+            excess = max(len(observation.ids) - ceiling for observation in observations)
+            if excess <= 0:
+                result = []
+                previous: list[int] | None = None
+                for record, observation in zip(group, observations, strict=True):
+                    shared = None
+                    if not warmup and args.workload == "multi-round-chat" and previous is not None:
+                        shared = next((i for i, (a, b) in enumerate(zip(previous, observation.ids)) if a != b),
+                                      min(len(previous), len(observation.ids)))
+                    ready = observation.prepare(max_tokens=output, temperature=args.temperature,
+                                                stream=args.stream, seed=args.seed)
+                    result.append(replace(
+                        record, messages=observation.payload["messages"],
+                        input_tokens=ready.input_tokens, local_input_tokens=observation.local_count,
+                        request_sha256=ready.request_sha256, server_token_sha256=ready.server_token_sha256,
+                        prepared_request=ready, previous_request_shared_tokens=shared,
+                        chunk_aligned_shared_tokens=None if shared is None else
+                        shared // args.lmcache_chunk_size * args.lmcache_chunk_size,
+                    ))
+                    previous = observation.ids
+                return result
+            if attempt + 1 == max_attempts or (binding.get("certified", False) and not warmup):
+                raise ValueError("Server-tokenized request exceeds the paired input budget/window")
+            local_cap = max(observation.local_count for observation in observations) - excess
+            if local_cap <= 0:
+                raise ValueError("Serving window cannot fit the preserved request structure")
+            if warmup:
+                fitted, count = fit_messages_to_max_input(local_tokenizer, group[0].messages, local_cap)
+                group = [replace(group[0], messages=fitted, prompt=messages_to_text(fitted), input_tokens=count)]
+                continue
+            index = source_indices[group[0].input_group_id]
+            source = prepared_sources[index]
+            fitting_args = argparse.Namespace(**vars(args))
+            fitting_args.max_input_tokens = min(args.selection_input_cap_tokens, local_cap)
+            if args.workload == "multi-round-chat":
+                if args.data_source != "synthetic":
+                    raise ValueError("Selected real conversation exceeds the serving budget; no cropping allowed")
+                fitted = prepare_mrc_session(fitting_args, local_tokenizer, source, index)
+                group = [replace(new, prompt_id=old.prompt_id)
+                         for old, new in zip(group, fitted, strict=True)]
+            else:
+                if args.data_source not in {"synthetic", "scbench"}:
+                    raise ValueError("Selected original document exceeds the serving budget; no cropping allowed")
+                fitted_source = prepare_ldqa_source(fitting_args, local_tokenizer, source)
+                if fitted_source is None:
+                    raise ValueError("Selected document cannot meet the serving input budget")
+                fitted_source = replace(fitted_source, original_text_tokens=source.original_text_tokens)
+                prepared_sources[index] = fitted_source
+                fitted = make_long_doc_qa_prompt_records(fitting_args, local_tokenizer, [fitted_source])
+                fitted += make_ldqa_fill_prompt_records(fitting_args, local_tokenizer, [fitted_source])
+                by_id = {record.prompt_id: record for record in fitted}
+                group = [by_id[record.prompt_id] for record in group]
+        raise AssertionError("Unreachable calibration state")
+
+    try:
+        for group in groups.values():
+            replacements.update((record.prompt_id, record) for record in certify_group(group))
+        prompts = [replacements[p.prompt_id] for p in prompts]
+        fill = [replacements[p.prompt_id] for p in fill]
+        batches = None if batches is None else [[replacements[p.prompt_id] for p in batch] for batch in batches]
+        candidate = (prompts, fill, batches, prepared_sources)
+        records = prompts + fill + [p for batch in (batches or []) for p in batch]
+        args.actual_input_peak_tokens = max(p.input_tokens for p in records)
+        warmup = [certify_group([record], warmup=True)[0]
+                  for record in make_engine_warmup_prompt_records(args, local_tokenizer)]
+        verify_input_reference(reference_path, records, prepared_trace(args, candidate))
+        binding.update(prepared=candidate, certified=True)
+        report.update(outcome="ready", actual_input_peak_tokens=args.actual_input_peak_tokens,
+                      selection_input_cap_tokens=args.selection_input_cap_tokens,
+                      max_model_len=args.max_model_len)
+        return prompts, fill, batches, prepared_sources, warmup
+    except BaseException as error:
+        report.update(outcome="failed", error_type=type(error).__name__, error=str(error))
+        raise
+    finally:
+        report["http_calls"] = server.http_calls
+        write_json(diagnostics_path, report)
+
+
 def run_engine_scenario(
     args: argparse.Namespace,
     *,
     engine: Engine,
     scenario: Scenario,
     model_dir: Path,
-    prompts: Sequence[PromptRecord],
-    fill_prompts: Sequence[PromptRecord],
-    source_texts: Sequence[SourceText],
     output_dir: Path,
     tokenizer: Any,
-    prepared_mrc_batches: list[list[PromptRecord]] | None = None,
+    input_binding: dict[str, Any],
 ) -> tuple[list[IterationMetric], list[RequestMetric], dict[str, Any]]:
     tlrc_enabled = scenario == "tlrc"
     scenario_dir = output_dir / args.token_pair_label / scenario
@@ -3253,8 +3432,16 @@ def run_engine_scenario(
         settle_options = {"process": lmcache_proc,
                           "diagnostics_path": scenario_dir / "storage_status.jsonl"}
 
+        progress["stage"] = "input_tokenization"
+        prompts, fill_prompts, prepared_mrc_batches, _sources, engine_warmup_prompts = (
+            calibrate_engine_inputs(
+                args, engine, tokenizer, input_binding,
+                scenario_dir / "input_tokenization.json",
+                input_reference_path(args, output_dir),
+            )
+        )
+
         progress["stage"] = "engine_warmup"
-        engine_warmup_prompts = make_engine_warmup_prompt_records(args, tokenizer)
         run_warmup_prompts(
             args=args,
             scenario=scenario,
@@ -3262,7 +3449,6 @@ def run_engine_scenario(
             iteration=0,
             prompts=engine_warmup_prompts,
             base_url=f"http://{args.host}:{args.port}",
-            tokenizer=tokenizer,
         )
         progress["stage"] = "warmup_storage_settle"
         settle_lmcache_storage(args, **settle_options)
@@ -3330,8 +3516,6 @@ def run_engine_scenario(
                 iteration=iteration,
                 prompts=pass_prompts,
                 base_url=f"http://{args.host}:{args.port}",
-                tokenizer=tokenizer,
-                source_texts=source_texts,
                 prepared_mrc_batches=mrc_batches,
             )
             post_request_started = time.perf_counter()
@@ -3346,6 +3530,12 @@ def run_engine_scenario(
             progress.update(pass_requests_persisted=True,
                             persisted_request_count=len(all_req),
                             pass_request_count=len(req_metrics), foreground_wall_ms=wall_ms)
+            if any(metric.input_validation_error for metric in req_metrics):
+                progress["stage"] = "input_validation_failed"
+                raise PromptTokenMismatch(
+                    "Measured tokenization differs from preflight; requests persisted, "
+                    "stopping further passes"
+                )
             ok_request_count = sum(item.ok for item in req_metrics)
             expected_engine_requests += ok_request_count
             progress["stage"] = "storage_settle"
@@ -3509,6 +3699,8 @@ def run_engine_scenario(
         scenario_manifest = {
             "startup": startup,
             "engine_cache_policy": "native_cooperation",
+            "input_tokenization": path_for_record(scenario_dir / "input_tokenization.json"),
+            "actual_input_peak_tokens": args.actual_input_peak_tokens,
             "engine_warmup_cache_cleanup": engine_warmup_cleanup,
             "lmcache_chunk_size": args.lmcache_chunk_size,
             "engine_kv_capacity": engine_kv_capacity,
@@ -3573,6 +3765,8 @@ def add_common_args(
     tp_flag = "--tensor-parallel-size" if engine == "vllm" else "--tp-size"
     hidden = {"help": argparse.SUPPRESS}
     parser.add_argument("--model-name", type=str, default=DEFAULT_MODEL_NAME)
+    parser.add_argument("--input-tokenization-reference", type=str, default=None,
+                        help="Shared immutable input fingerprints for paired serving runs")
     parser.add_argument("--model-dir", type=str, default="model", **hidden)
     parser.add_argument("--dataset-root", type=str, default="dataset", **hidden)
     parser.add_argument("--dataset-repo", type=str, default=None, **hidden)
@@ -3843,19 +4037,25 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
 
     for token_pair in args.token_pairs:
         runtime_args = make_token_pair_args(args, token_pair)
-        source_texts = load_source_texts(runtime_args, tokenizer)
-        prompts = load_prompt_records(runtime_args, model_dir, tokenizer, source_texts)
-        fill_prompts = (
-            make_ldqa_fill_prompt_records(runtime_args, tokenizer, source_texts)
-            if runtime_args.workload == "long-doc-qa"
-            else []
-        )
-        mrc_batches = build_mrc_batches(runtime_args, tokenizer, source_texts) if runtime_args.workload == "multi-round-chat" else None
-        for prompt in prompts + fill_prompts:
-            if count_messages_tokens(tokenizer, prompt.messages) != prompt.input_tokens:
-                raise ValueError("Prepared request token count changed before execution")
-        prepared_records = prompts + fill_prompts + [r for batch in (mrc_batches or []) for r in batch]
-        resolve_prepared_length_budget(runtime_args, model_dir, prepared_records)
+        runtime_args.preparation_signature = input_preparation_signature(runtime_args)
+        reference = read_input_reference(input_reference_path(runtime_args, output_dir))
+        if reference is None:
+            source_texts = load_source_texts(runtime_args, tokenizer)
+            prompts = load_prompt_records(runtime_args, model_dir, tokenizer, source_texts)
+            fill_prompts = (make_ldqa_fill_prompt_records(runtime_args, tokenizer, source_texts)
+                            if runtime_args.workload == "long-doc-qa" else [])
+            mrc_batches = (build_mrc_batches(runtime_args, tokenizer, source_texts)
+                           if runtime_args.workload == "multi-round-chat" else None)
+            prepared_records = prompts + fill_prompts + [p for batch in (mrc_batches or []) for p in batch]
+            resolve_prepared_length_budget(runtime_args, model_dir, prepared_records)
+        else:
+            prompts, fill_prompts, mrc_batches, source_texts = load_prepared_trace(reference["trace"], runtime_args)
+            runtime_args.selection_input_cap_tokens = runtime_args.max_input_tokens
+            runtime_args.prepared_input_peak_tokens = reference["trace"]["local_prepared_peak_tokens"]
+            runtime_args.max_model_len = reference["trace"]["max_model_len"]
+            resolve_model_length_budget(runtime_args, model_dir)
+        input_binding = {"prepared": (prompts, fill_prompts, mrc_batches, source_texts),
+                         "certified": reference is not None}
         prompt_sets.append(
             {
                 "workload": runtime_args.workload,
@@ -3879,7 +4079,7 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
                 ],
                 "prompts": [prompt_record_for_manifest(prompt) for prompt in prompts],
                 "mrc_prompts": [prompt_record_for_manifest(prompt) for batch in (mrc_batches or []) for prompt in batch],
-                "input_preparation_version": 2,
+                "input_preparation_version": 4,
                 "length_policy": ("longest complete record; last measured turns" if runtime_args.data_source == "sharegpt" else
                                   "synthetic budget fitting" if runtime_args.data_source == "synthetic" else
                                   "shortest/fixed original record; prefix-crop only overflow" if runtime_args.data_source == "scbench" else
@@ -3893,12 +4093,17 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
                 engine=engine,
                 scenario=scenario,
                 model_dir=model_dir,
-                prompts=prompts,
-                fill_prompts=fill_prompts,
-                source_texts=source_texts,
                 output_dir=output_dir,
                 tokenizer=tokenizer,
-                prepared_mrc_batches=mrc_batches,
+                input_binding=input_binding,
+            )
+            prompts, fill_prompts, mrc_batches, source_texts = input_binding["prepared"]
+            prompt_sets[-1].update(
+                actual_input_peak_tokens=runtime_args.actual_input_peak_tokens,
+                prompts=[prompt_record_for_manifest(p) for p in prompts],
+                fill_prompts=[prompt_record_for_manifest(p) for p in fill_prompts],
+                mrc_prompts=[prompt_record_for_manifest(p) for b in (mrc_batches or []) for p in b],
+                sources=[asdict(source) | {"text": ""} for source in source_texts],
             )
             all_iterations.extend(iteration_metrics)
             all_requests.extend(request_metrics)

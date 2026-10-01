@@ -18,6 +18,14 @@ from lmcache.v1.distributed.internal_api import (
 from lmcache.v1.mp_coordinator.persistence.durable_component import PersistenceType
 
 
+def validate_candidate_limit(max_candidates: int | None) -> None:
+    """The optional scan bound counts visited keys, including filtered ones."""
+    if max_candidates is not None and (
+        type(max_candidates) is not int or max_candidates <= 0
+    ):
+        raise ValueError("max_candidates must be a positive integer or None")
+
+
 class EvictionPolicy:
     """
     Pure abstract base class for eviction policies.
@@ -126,9 +134,14 @@ class EvictionPolicy:
         expected_ratio: float,
         key_eligible_filter: Callable[[ObjectKey], bool] | None = None,
         cache_salt: str | None = None,
+        *, max_candidates: int | None = None,
     ) -> list[EvictionAction]:
         """
         Get the eviction actions to evict objects from cache.
+
+        max_candidates optionally bounds visited keys before eligibility filtering.
+        None retains the policy's ordinary ratio-based traversal. Destination,
+        ordering and isolation remain policy-owned.
 
         Args:
             expected_ratio (float): A hint indicating approximately what

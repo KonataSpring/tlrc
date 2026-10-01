@@ -21,6 +21,16 @@ execution to `common/run_matrix.py`. It uses the same workloads, service launch,
 warmup, cache handling, metrics, error checks, GPU monitoring and result format.
 It does not implement another inference or cache path.
 
+The diagnostic shares formal E2E server-tokenizer preflight, paired input
+prepared traces, fail-fast request handling and service/L2 cleanup. Request
+bodies and fingerprints are prepared before measurement. Each new serving
+instance checks final inputs; only overflowing groups are refitted locally. Its
+`input_tokenization.json` records local/server differences before measurement.
+Use a new run ID for existing results without server-tokenized references;
+`--resume` requires schema-2 prepared-trace references for completed cases. CPU-only sample
+preparation remains an initial selection step; serving preflight checks the
+actual renderer and context window without replacing selected real-data IDs.
+
 The default selection is **4 models x 5 workloads x 2 pressure levels = 40
 conditions**. Each condition runs both raw baseline and TLRC, so there are
 **80 E2E cases**, each retaining the configured three passes. Only independent

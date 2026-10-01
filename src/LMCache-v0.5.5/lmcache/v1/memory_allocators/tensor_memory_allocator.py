@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Standard
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import List, Optional, Union
 
 # Third Party
@@ -11,6 +14,7 @@ from lmcache.observability import LMCStatsMonitor
 from lmcache.utils import _lmcache_nvtx_annotate, get_size_bytes
 from lmcache.v1.memory_management import (
     AddressManager,
+    AddressRecoveryPlan,
     MemoryAllocatorInterface,
     MemoryFormat,
     MemoryObj,
@@ -18,6 +22,30 @@ from lmcache.v1.memory_management import (
     TensorMemoryObj,
     logger,
 )
+
+
+AllocationLayouts = list[tuple[list[torch.Size], list[torch.dtype]]]
+
+
+@dataclass
+class PreparedAllocationReplacement:
+    """Views have no ownership until the address transaction commits."""
+
+    plan: AddressRecoveryPlan
+    objects: list[TensorMemoryObj]
+    victims: list[MemoryObj]
+    allocator: "TensorMemoryAllocator"
+    parent: MemoryAllocatorInterface
+
+    def commit(self) -> None:
+        self.plan.commit()
+        # These are local metadata updates, not ordinary frees: the address
+        # plan has already returned and reused the victims' physical ranges.
+        for obj in self.victims:
+            obj.invalidate()
+        for obj in self.objects:
+            obj.parent_allocator = self.parent
+        self.allocator.num_active_allocations += len(self.objects) - len(self.victims)
 
 
 class TensorMemoryAllocator(MemoryAllocatorInterface):
@@ -228,6 +256,65 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
         )
         self.stats_monitor.update_active_memory_objs_count(self.num_active_allocations)
         return objects
+
+    @contextmanager
+    def prepare_replacement(
+        self, sizes: list[int], layouts: AllocationLayouts | None,
+        candidates: list[MemoryObj], *, deadline: float,
+        parent: MemoryAllocatorInterface, raw_format: MemoryFormat,
+    ) -> Iterator[PreparedAllocationReplacement]:
+        if layouts is not None and len(layouts) != len(sizes):
+            raise ValueError("Recovery layout count must match sizes")
+        if any(not obj.is_valid() or obj.parent_allocator is not parent
+               for obj in candidates):
+            raise ValueError("Recovery candidates must belong to this live allocator")
+        ranges = [(obj.meta.address, obj.meta.phy_size) for obj in candidates]
+        with self.address_manager.recovery_plan(
+            sizes, ranges, deadline=deadline
+        ) as plan:
+            objects: list[TensorMemoryObj] = []
+            victims = [candidates[i] for i in plan.victim_indices] if plan.ready else []
+            transaction = PreparedAllocationReplacement(
+                plan, objects, victims, self, parent
+            )
+            try:
+                if plan.ready:
+                    for i, (address, physical_size) in enumerate(plan.addresses):
+                        if layouts is None:
+                            shapes, dtypes = [torch.Size([sizes[i]])], [torch.uint8]
+                            fmt = MemoryFormat.KV_2LTD
+                        else:
+                            shapes, dtypes = layouts[i]
+                            shapes, dtypes = self._adapt_shapes_and_dtypes(
+                                shapes, dtypes
+                            )
+                            fmt = raw_format
+                            if get_size_bytes(shapes, dtypes) != sizes[i]:
+                                raise ValueError("Recovery layout and byte size differ")
+                        objects.append(TensorMemoryObj(
+                            raw_data=self._get_buffer_slice(address, sizes[i]),
+                            metadata=MemoryObjMetadata(
+                                shapes[0], dtypes[0], address, physical_size,
+                                1, 0, fmt, shapes=shapes, dtypes=dtypes,
+                            ),
+                            parent_allocator=None,
+                        ))
+                yield transaction
+            finally:
+                if not plan.committed:
+                    for obj in objects:
+                        obj.invalidate()
+                else:
+                    # Metrics do not own the committed allocation lifetime.
+                    try:
+                        self.stats_monitor.update_local_cache_usage(
+                            self.address_manager.total_allocated_size
+                        )
+                        self.stats_monitor.update_active_memory_objs_count(
+                            self.num_active_allocations
+                        )
+                    except Exception:
+                        logger.exception("Failed to report recovered allocation usage")
 
     @_lmcache_nvtx_annotate
     def free(self, memory_obj: MemoryObj, allocator_type: Optional[str] = None) -> None:

@@ -12,7 +12,7 @@ from collections.abc import Callable
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.distributed.eviction import EvictionPolicy
+from lmcache.v1.distributed.eviction import EvictionPolicy, validate_candidate_limit
 from lmcache.v1.distributed.internal_api import (
     EvictionAction,
     EvictionDestination,
@@ -46,5 +46,7 @@ class NoOpEvictionPolicy(EvictionPolicy):
         expected_ratio: float,
         key_eligible_filter: Callable[[ObjectKey], bool] | None = None,
         cache_salt: str | None = None,
+        *, max_candidates: int | None = None,
     ) -> list[EvictionAction]:
+        validate_candidate_limit(max_candidates)
         return []

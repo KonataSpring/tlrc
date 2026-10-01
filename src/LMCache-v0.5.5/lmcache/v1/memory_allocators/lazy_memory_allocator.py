@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import List, Optional, Union
 import ctypes
 import threading
@@ -10,7 +12,11 @@ import torch
 # First Party
 from lmcache import device_ops, torch_dev, torch_device_type
 from lmcache.logging import init_logger
-from lmcache.v1.memory_allocators.tensor_memory_allocator import TensorMemoryAllocator
+from lmcache.v1.memory_allocators.tensor_memory_allocator import (
+    AllocationLayouts,
+    PreparedAllocationReplacement,
+    TensorMemoryAllocator,
+)
 from lmcache.v1.memory_management import (
     AddressManager,
     MemoryAllocatorInterface,
@@ -234,6 +240,18 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
             for obj in objects:
                 obj.parent_allocator = self
         return objects
+
+    @contextmanager
+    def prepare_replacement(
+        self, sizes: list[int], layouts: AllocationLayouts | None,
+        candidates: list[MemoryObj], *, deadline: float,
+    ) -> Iterator[PreparedAllocationReplacement | None]:
+        # AddressManager's transaction lock also excludes background sbrk.
+        with self._allocator.prepare_replacement(
+            sizes, layouts, candidates, deadline=deadline,
+            parent=self, raw_format=MemoryFormat.UNDEFINED,
+        ) as prepared:
+            yield prepared
 
     def free(
         self,

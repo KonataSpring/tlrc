@@ -22,6 +22,7 @@ from LMCache_e2e.engine_configuration import (
     workload_request_concurrency,
 )
 from LMCache_e2e.lookup_metrics import DEFAULT_LOOKUP_METRICS_TIMEOUT_S, lookup_metrics_timeout
+from LMCache_e2e.request_tokens import read_input_reference
 
 GROUPS = ("weight", "kv", "kv-context", "kv-chunk", "e2e",
           "e2e-retention")
@@ -166,6 +167,12 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
     return list(cases.values())
 
 
+def e2e_input_reference(root: Path, case: dict) -> Path:
+    paired = {k: v for k, v in case.items()
+              if k not in ("scenario", "case_id", "groups")}
+    return root / "input_tokenization" / f"{case_id(paired)}.json"
+
+
 def e2e_command(case: dict, directory: Path, python: str, *,
                 lookup_metrics_timeout_s: float = DEFAULT_LOOKUP_METRICS_TIMEOUT_S) -> list[str]:
     command = [python, str(ROOT / f"benchmarks/LMCache_e2e/benchmark_{case['engine']}_lmcache_tlrc.py"),
@@ -177,6 +184,8 @@ def e2e_command(case: dict, directory: Path, python: str, *,
                "--l2-prefetch-policy", "retain" if case["retain"] else "default"]
     command += ["--codec-chunk-size", "65536"]
     command += ["--lookup-metrics-timeout-s", str(lookup_metrics_timeout_s)]
+    reference = e2e_input_reference(directory.parent.parent, case)
+    command += ["--input-tokenization-reference", str(reference)]
     command += ["--min-input-tokens", str(case["min_input_tokens"])]
     command += ["--context-window-limit", str(case["context_window_limit"])]
     if case["document_target_tokens"] is not None:
@@ -319,6 +328,13 @@ def main() -> int:
         if (args.resume and status.exists() and json.loads(status.read_text())["status"] == "complete"
                 and (directory / "runs.csv").exists()
                 and (case["kind"] != "e2e" or (directory / "requests.jsonl").exists())):
+            if case["kind"] == "e2e":
+                reference = e2e_input_reference(root, case)
+                try:
+                    if read_input_reference(reference) is None:
+                        raise ValueError("Completed E2E case lacks a prepared-input reference")
+                except (ValueError, RuntimeError) as error:
+                    parser.error(f"{error}; use a new run-id instead of mixing preparation versions")
             continue
         directory.mkdir(parents=True, exist_ok=True)
         write_json(directory / "config.json", case)

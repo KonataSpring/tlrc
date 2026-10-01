@@ -25,7 +25,7 @@ from lmcache.v1.distributed.memory_manager import (
 from lmcache.v1.distributed.memory_manager.devdax_l1_memory_manager import (
     DevDaxL1MemoryManager,
 )
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.memory_management import AddressManager, MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
@@ -643,70 +643,113 @@ class L1Manager:
                   metadata={"keys": keys, "meta": meta})
         )
 
-    def reclaim_for_allocation(
-        self,
-        candidates: list[ObjectKey],
-        sizes: list[int],
-        *,
-        deadline: float,
+    def recover_write_reservation(
+        self, candidates: list[ObjectKey], keys: list[ObjectKey],
+        sizes: list[int], temporary: list[bool],
+        layouts: list[MemoryLayoutDesc] | None, *, deadline: float,
         protected_keys: Callable[[], set[ObjectKey]],
-    ) -> int | None:
-        """Reclaim one bounded LRU prefix for a failed CPU allocation.
-
-        Called after reservation has released the L1 lock. The controller owns
-        candidate ordering; this method owns the eligibility recheck and deletion.
-        The protection snapshot is taken under the L1 lock, in the same lock order
-        as write-completion notification. It must not call back into L1.
-        Return reclaimed bytes (zero permits a retry after concurrent freeing),
-        or None if recovery cannot proceed. The allocator still checks geometry.
-        """
+        cancelled: Callable[[], bool],
+    ) -> tuple[dict[ObjectKey, L1OperationResult] | None, dict]:
+        """Commit eviction and reservation together; rejected plans change nothing."""
+        if (len(keys) != len(sizes) or len(keys) != len(temporary)
+                or len(set(keys)) != len(keys)
+                or (layouts is not None and len(layouts) != len(keys))):
+            raise ValueError("Recovery descriptors must match unique keys")
         if not isinstance(self._memory_manager, L1MemoryManager):
-            return None
-        required = self._memory_manager.allocation_bytes(sizes)
+            return None, {"reason": "unsupported_backend"}
         remaining = deadline - time.monotonic()
-        if required == 0 or remaining <= 0 or not self._lock.acquire(timeout=remaining):
-            return None
+        if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+            return None, {"reason": "timeout"}
         try:
-            used, total = self._memory_manager.get_memory_usage()
-            if required > total:
-                return None  # Cannot admit this batch even in an empty arena.
-            deficit = max(0, required - (total - used))
-            if deficit == 0:
-                # Another operation may have released memory since the failure.
-                # Retry the actual allocator once; do not evict more objects on
-                # a guess about fragmentation or treat free bytes as admission.
-                return 0
+            if cancelled():
+                return None, {"reason": "cancelled"}
+            if any(key in self._objects for key in keys):
+                return None, {"reason": "key_conflict"}
             protected = protected_keys()
-            keys: list[ObjectKey] = []
-            objects: list[MemoryObj] = []
-            selected_bytes = 0
+            eligible_keys: list[ObjectKey] = []
+            eligible: list[MemoryObj] = []
             seen: set[ObjectKey] = set()
             for key in candidates:
-                if time.monotonic() >= deadline:
-                    return None
+                if time.monotonic() >= deadline or cancelled():
+                    return None, {"reason": "timeout_or_cancelled"}
                 if key in seen or key in protected:
                     continue
                 seen.add(key)
                 entry = self._objects.get(key)
-                if (entry is None or entry.is_temporary or entry.read_lock.is_locked()
-                        or entry.write_lock.is_locked()):
+                if (entry is None or entry.is_temporary
+                        or entry.read_lock.is_locked() or entry.write_lock.is_locked()):
                     continue
-                size = entry.memory_obj.get_physical_size()
-                # Bound total reclamation by this batch's physical demand. Do
-                # not evict a huge cached object for a much smaller allocation.
-                if size <= 0 or selected_bytes + size > required:
-                    continue
-                keys.append(key)
-                objects.append(entry.memory_obj)
-                selected_bytes += size
-                if selected_bytes >= deficit:
+                eligible_keys.append(key)
+                eligible.append(entry.memory_obj)
+                if len(eligible) >= AddressManager.RECOVERY_CANDIDATE_LIMIT:
                     break
-            if selected_bytes < deficit or time.monotonic() >= deadline:
-                return None  # No partial eviction when the deficit cannot be met.
-            for key in keys:
-                del self._objects[key]
-            self._free_deleted_objects(keys, objects)
-            return selected_bytes
+            with self._memory_manager.prepare_replacement(
+                sizes, layouts, eligible, deadline=deadline
+            ) as prepared:
+                if prepared is None:
+                    return None, {"reason": "timeout"}
+                plan = prepared.plan
+                plan.diagnostics["eligible_candidates"] = len(eligible)
+                if not plan.ready:
+                    return None, plan.diagnostics
+                removed = [eligible_keys[i] for i in plan.victim_indices]
+                removed_meta = [self._object_meta(obj) for obj in prepared.victims]
+                states = {}
+                for key, temp, obj in zip(
+                    keys, temporary, prepared.objects, strict=True
+                ):
+                    state = L1ObjectState(
+                        memory_obj=obj, write_lock=TTLLock(self._write_ttl_seconds),
+                        read_lock=TTLLock(self._read_ttl_seconds), is_temporary=temp,
+                    )
+                    state.write_lock.lock()
+                    states[key] = state
+                result = {key: (L1Error.SUCCESS, state.memory_obj)
+                          for key, state in states.items()}
+                if time.monotonic() >= deadline or cancelled():
+                    return None, {**plan.diagnostics, "reason": "timeout_or_cancelled"}
+                # Insert while locked, before releasing old ownership. A dict
+                # resize may fail; rollback only new keys and keep every victim.
+                # No observer or listener sees these uncommitted entries.
+                try:
+                    for key, state in states.items():
+                        self._objects[key] = state
+                    if time.monotonic() >= deadline or cancelled():
+                        return None, {
+                            **plan.diagnostics, "reason": "timeout_or_cancelled"
+                        }
+                    if set(removed) & protected_keys():
+                        return None, {**plan.diagnostics, "reason": "protected"}
+                    prepared.commit()
+                finally:
+                    if plan.committed:
+                        for key in removed:
+                            del self._objects[key]
+                    else:
+                        for key in states:
+                            self._objects.pop(key, None)
+                diagnostics = plan.diagnostics
+            try:
+                for listener in self._registered_listeners:
+                    listener.on_l1_keys_deleted_by_manager(removed)
+                self._event_bus.publish(Event(
+                    event_type=EventType.L1_KEYS_EVICTED,
+                    metadata={"keys": removed, "meta": removed_meta},
+                ))
+                for listener in self._registered_listeners:
+                    listener.on_l1_keys_reserved_write(keys)
+                self._event_bus.publish(Event(
+                    event_type=EventType.L1_WRITE_RESERVED, metadata={"keys": keys},
+                ))
+            except BaseException:
+                # Old objects have been normally evicted at the commit point.
+                # Abort only the new unpublished reservations; never double-free
+                # victim addresses now owned by the replacement objects.
+                self._abort_write(
+                    {key: state.memory_obj for key, state in states.items()}
+                )
+                raise
+            return result, diagnostics
         finally:
             self._lock.release()
 

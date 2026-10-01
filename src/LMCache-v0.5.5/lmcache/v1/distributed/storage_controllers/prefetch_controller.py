@@ -1149,23 +1149,32 @@ class PrefetchController(StorageControllerInterface):
                 and all(write_results[key][0] == L1Error.OUT_OF_MEMORY for key in failed)):
             if self._object_codec is not None:
                 sizes = [request.load_object_sizes[key] for key in failed]
+                recovery_layouts = None
             else:
                 # One byte-size calculation per group, only on the OOM path.
                 group_bytes = {keys[0].object_group_id: get_size_bytes(layout.shapes, layout.dtypes)
                                for keys, layout in raw_groups}
                 sizes = [group_bytes[key.object_group_id] for key in failed]
+                layouts_by_group = {keys[0].object_group_id: layout
+                                    for keys, layout in raw_groups}
+                recovery_layouts = [
+                    layouts_by_group[key.object_group_id] for key in failed
+                ]
             # Reservation returned and released L1's lock. Reclamation invokes
             # the same host policy for raw and TLRC, with no sleep or DMA wait.
-            reclaimed = self._eviction_controller.reclaim_for_allocation(sizes)
-            if reclaimed is not None:
-                self._allocation_retries += 1
-                retry_results = reserve(failed)
+            self._allocation_retries += 1
+            retry_results = self._eviction_controller.recover_write_reservation(
+                failed, sizes, [not retention_map[key] for key in failed],
+                recovery_layouts,
+            )
+            if retry_results is not None:
+                remember(retry_results)
                 write_results.update(retry_results)
                 if all(err == L1Error.SUCCESS for err, _ in retry_results.values()):
                     self._allocation_retry_successes += 1
                 logger.info(
-                    "Prefetch request %d: reclaimed %d L1 bytes; retried %d keys once",
-                    request.request_id, reclaimed, len(failed),
+                    "Prefetch request %d: recovered write reservations for %d keys",
+                    request.request_id, len(failed),
                 )
 
         reserved: set[ObjectKey] = set()

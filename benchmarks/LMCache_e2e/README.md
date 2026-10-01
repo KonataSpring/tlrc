@@ -162,14 +162,37 @@ Request rows and manifests record input_preparation, source_text_tokens,
 retained_text_tokens and actual full input_tokens. For documents, text tokens
 refer to the original/retained body; for synthetic chat they refer to its initial
 history. previous_request_shared_tokens and chunk_aligned_shared_tokens measure
-within-session prefix overlap, not cache hits. Server prompt_tokens must match
-the locally tokenized request; missing/mismatched values fail the request.
-Template tokenization explicitly returns token IDs, not a BatchEncoding field
-count. Before startup, max_model_len is derived from the largest actual prepared
-request + 256 output tokens + 16 safety tokens, bounded by 131,072. All paired
-variants/capacities use the same prepared requests and window; 128K is a ceiling,
-not a forced allocation for a short corpus. Chat rows also record history_turns
-and source_round_index.
+within-session prefix overlap, not cache hits. After startup, `request_tokens.py`
+uses the engine's chat tokenize endpoint (vLLM `/tokenize`, SGLang `/v1/tokenize`)
+with the same model, messages and rendering options as completion. This preflight
+is outside measured requests. Local preparation fits complete traces once. Each
+server checks every final question/turn; only an overflowing document/session is
+refitted locally and checked again, with at most three candidate rounds. The
+server is not called inside the local binary-search fitting loop. Synthetic
+histories preserve questions and replayed history across rounds; real data obeys
+the existing crop rules and selected IDs are never silently replaced.
+
+`input_tokenization.json` records local/server counts, token hashes and the first
+token difference, together with calibration attempts. Final IDs establish length,
+prefix overlap and fingerprints in one pass; they are not retained in a global
+token cache. Certified requests contain immutable, pre-serialized HTTP bodies.
+The measured loop performs no message hashing, tokenization or input fitting;
+it checks serving parameters and sends only those certified bytes. Runtime `prompt_tokens` must match preflight; missing or mismatched counts fail
+the request. A mismatch stops further submissions, drains in-flight requests and
+persists their rows before cleanup. No fixed token-count correction is applied.
+
+The declared input budget and result path stay fixed; manifests separately record
+`actual_input_peak_tokens`. The initial engine window uses the locally prepared
+peak + output budget + safety margin, bounded by 131,072. Server preflight checks
+each final request against that window. Baseline/TLRC workers share a schema-2
+prepared trace with message/token fingerprints under the run's
+`input_tokenization/` directory. Separate workers reuse the trace and initial
+engine window rather than rebuilding inputs. Each new serving instance still
+certifies all final requests before measurement. References include the full
+local input trace and its checksum, but not HTTP bodies or full token-ID arrays.
+Use a new run ID when changing inputs/settings or when results lack a supported
+reference; resume validates references before skipping completed cases. All
+paired variants use identical final requests. Chat rows also record history_turns and source_round_index.
 
 The default shell entrypoint selects e2e + e2e-retention: 1,140 unique runs and
 3,420 pass-level rows if all runs complete. Main contributes 1,080 retain-off

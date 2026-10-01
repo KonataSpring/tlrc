@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cache, wraps
@@ -8,6 +10,7 @@ import abc
 import ctypes
 import os
 import threading
+import time
 
 # Third Party
 from sortedcontainers import SortedList
@@ -1315,6 +1318,31 @@ class MemoryAllocatorInterface(metaclass=abc.ABCMeta):
         return shapes, dtypes
 
 
+@dataclass
+class AddressRecoveryPlan:
+    """Detached geometry, usable only inside its allocator transaction."""
+
+    addresses: list[tuple[int, int]]
+    victim_indices: list[int]
+    diagnostics: dict[str, int | str]
+    _manager: "AddressManager"
+    _free_blocks: Any = None
+    _allocated_bytes: int = 0
+    active: bool = True
+    committed: bool = False
+
+    @property
+    def ready(self) -> bool:
+        return self._free_blocks is not None
+
+    def commit(self) -> None:
+        if not self.active or self.committed or self._free_blocks is None:
+            raise RuntimeError("Address recovery plan cannot be committed")
+        self._manager._explicit_list = self._free_blocks
+        self._manager.total_allocated_size = self._allocated_bytes
+        self.committed = True
+
+
 class AddressManager:
     """
     Manages a virtual address space starting from 0 for memory allocation.
@@ -1334,6 +1362,160 @@ class AddressManager:
     """
 
     ALIGN_BYTES = 4096
+    RECOVERY_CANDIDATE_LIMIT = 4096
+    RECOVERY_CHECK_INTERVAL = 16
+
+    @staticmethod
+    def _plan_sizes(
+        blocks: Sequence[FreeBlock], aligned_sizes: Iterable[int],
+        deadline: float | None = None,
+    ) -> tuple[list[tuple[int, int]] | None, list[FreeBlock] | None, int | None, bool]:
+        """The same first-fit mechanism serves normal and recovery admission."""
+        # Borrow descriptors until a placement changes one. Most fragmented
+        # ranges are never touched by this batch; do not clone all of them.
+        scratch = list(blocks)
+        owned: set[int] = set()
+        cursors: dict[int, int] = {}
+        result = []
+        steps = 0
+        for position, size in enumerate(aligned_sizes):
+            index = cursors.get(size, 0)
+            while index < len(scratch) and scratch[index].size < size:
+                index += 1
+                steps += 1
+                if deadline is not None and steps % 256 == 0:
+                    if time.monotonic() >= deadline:
+                        return None, None, position, True
+            if deadline is not None and time.monotonic() >= deadline:
+                return None, None, position, True
+            if index == len(scratch):
+                return None, None, position, False
+            block = scratch[index]
+            if index not in owned:
+                block = FreeBlock(start=block.start, size=block.size)
+                scratch[index] = block
+                owned.add(index)
+            result.append((block.start, size))
+            block.start += size
+            block.size -= size
+            cursors[size] = index
+        return result, scratch, None, False
+
+    @contextmanager
+    def recovery_plan(
+        self, sizes: list[int], candidates: list[tuple[int, int]], *, deadline: float,
+    ) -> Iterator[AddressRecoveryPlan]:
+        """Preview legal releases, holding the address lock through commit.
+
+        Candidates are address/physical-size pairs in caller policy order.
+        No live allocation or payload is modified until explicit commit.
+        """
+        if any(type(size) is not int or size <= 0 for size in sizes):
+            raise ValueError("Allocation sizes must be positive integers")
+        plan = AddressRecoveryPlan([], [], {"reason": "timeout"}, self)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+            plan.active = False
+            yield plan
+            return
+        try:
+            aligned = [self.compute_aligned_size(n) for n in sizes]
+            required = sum(aligned)
+            blocks = SortedList(
+                (FreeBlock(start=b.start, size=b.size) for b in self._explicit_list),
+                key=lambda b: b.start,
+            )
+            free = sum(b.size for b in blocks)
+            largest = max((b.size for b in blocks), default=0)
+            largest_request = max(aligned, default=0)
+            plan.diagnostics["reason"] = "protected_or_budget"
+            plan.diagnostics.update(
+                requested_bytes=required, free_bytes=free,
+                largest_free_extent=largest,
+                free_extent_count=len(blocks), planned_reclaimed_bytes=0,
+            )
+            def check() -> bool:
+                # Necessary conditions only; first-fit remains authoritative.
+                if free < required or largest < largest_request:
+                    plan.diagnostics["reason"] = (
+                        "fragmentation" if free >= required else "protected_or_budget"
+                    )
+                    return False
+                addresses, remaining_blocks, failed, timed_out = self._plan_sizes(
+                    blocks, aligned, deadline
+                )
+                if addresses is None:
+                    plan.diagnostics["reason"] = (
+                        "timeout" if timed_out else "fragmentation"
+                    )
+                    if failed is not None:
+                        plan.diagnostics["failed_index"] = failed
+                        plan.diagnostics["failed_size"] = aligned[failed]
+                    return False
+                plan.addresses = addresses
+                plan._free_blocks = SortedList(
+                    (b for b in remaining_blocks if b.size), key=lambda b: b.start
+                )
+                plan._allocated_bytes = (
+                    self.total_allocated_size
+                    - plan.diagnostics["planned_reclaimed_bytes"] + required
+                )
+                plan.diagnostics["reason"] = "ready"
+                return True
+
+            if required > self._size:
+                plan.diagnostics["reason"] = "capacity"
+            elif free >= required and check():
+                pass
+            else:
+                next_check = 0
+                dirty = False
+                for i, (address, size) in enumerate(candidates):
+                    if i >= self.RECOVERY_CANDIDATE_LIMIT:
+                        plan.diagnostics["reason"] = "candidate_budget"
+                        break
+                    if time.monotonic() >= deadline:
+                        plan.diagnostics["reason"] = "timeout"
+                        break
+                    reclaimed = plan.diagnostics["planned_reclaimed_bytes"]
+                    if size <= 0 or reclaimed + size > required:
+                        continue
+                    if (address < 0 or address + size > self._size
+                            or address % self._align or size % self._align):
+                        raise ValueError(
+                            "Recovery candidate is outside or misaligned in the arena"
+                        )
+                    index = blocks.bisect_key_left(address)
+                    before = blocks[index - 1] if index else None
+                    after = blocks[index] if index < len(blocks) else None
+                    if ((before is not None and before.start + before.size > address)
+                            or (after is not None and address + size > after.start)):
+                        raise ValueError("Recovery candidate overlaps free memory")
+                    start, length = address, size
+                    if before is not None and before.start + before.size == start:
+                        start = before.start
+                        length += before.size
+                        blocks.remove(before)
+                    if after is not None and start + length == after.start:
+                        length += after.size
+                        blocks.remove(after)
+                    blocks.add(FreeBlock(start=start, size=length))
+                    largest = max(largest, length)
+                    plan.victim_indices.append(i)
+                    plan.diagnostics["planned_reclaimed_bytes"] = reclaimed + size
+                    free += size
+                    dirty = True
+                    if free >= required and i >= next_check:
+                        dirty = False
+                        if check():
+                            break
+                        next_check = i + self.RECOVERY_CHECK_INTERVAL
+                if dirty and time.monotonic() < deadline:
+                    check()
+            yield plan
+        finally:
+            plan.active = False
+            self._lock.release()
 
     def __init__(self, size: int, align_bytes: int = ALIGN_BYTES):
         """
@@ -1570,27 +1752,17 @@ class AddressManager:
             raise ValueError("Allocation sizes must be positive integers")
         if not sizes:
             return []
-        blocks = [FreeBlock(start=b.start, size=b.size) for b in self._explicit_list]
-        cursors: dict[int, int] = {}
         aligned_sizes = {size: self.compute_aligned_size(size) for size in set(sizes)}
-        results: list[tuple[int, int]] = []
-        for size in sizes:
-            aligned = aligned_sizes[size]
-            index = cursors.get(aligned, 0)
-            while index < len(blocks) and blocks[index].size < aligned:
-                index += 1
-            if index == len(blocks):
-                logger.warning(
-                    "Cannot reserve %d variable-size objects (%d aligned bytes): "
-                    "capacity or fragmentation prevents a complete reservation",
-                    len(sizes), sum(aligned_sizes[n] for n in sizes),
-                )
-                return None
-            block = blocks[index]
-            results.append((block.start, aligned))
-            block.start += aligned
-            block.size -= aligned
-            cursors[aligned] = index
+        results, blocks, _, _ = self._plan_sizes(
+            self._explicit_list, (aligned_sizes[n] for n in sizes)
+        )
+        if results is None:
+            logger.warning(
+                "Cannot reserve %d variable-size objects (%d aligned bytes): "
+                "capacity or fragmentation prevents a complete reservation",
+                len(sizes), sum(aligned_sizes[n] for n in sizes),
+            )
+            return None
         free_list = SortedList((b for b in blocks if b.size), key=lambda b: b.start)
         allocated_size = self.total_allocated_size + sum(n for _, n in results)
         self._explicit_list = free_list

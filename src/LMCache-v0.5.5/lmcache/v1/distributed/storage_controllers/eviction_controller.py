@@ -13,7 +13,7 @@ import time
 
 # First Party
 from lmcache.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.eviction import L1EvictionPolicy, L2EvictionPolicy
 from lmcache.v1.distributed.eviction_policy import CreateEvictionPolicy
@@ -21,9 +21,10 @@ from lmcache.v1.distributed.internal_api import (
     EvictionAction,
     EvictionDestination,
 )
-from lmcache.v1.distributed.l1_manager import L1Manager
+from lmcache.v1.distributed.l1_manager import L1Manager, L1OperationResult
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
+from lmcache.v1.memory_management import AddressManager
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 
@@ -119,10 +120,12 @@ class L1EvictionController(EvictionController):
             allocation_reclaim_attempts=0, allocation_reclaimed_bytes=0,
             allocation_reclaim_no_progress=0, allocation_reclaim_busy=0,
         )
+        self._last_allocation_diagnostics: dict = {}
 
     def report_status(self) -> dict:
         with self._stats_lock:
             allocation_stats = dict(self._allocation_stats)
+            last_allocation = dict(self._last_allocation_diagnostics)
         return {
             "is_healthy": self._thread.is_alive(),
             "thread_alive": self._thread.is_alive(),
@@ -131,16 +134,20 @@ class L1EvictionController(EvictionController):
             "eviction_ratio": self._eviction_config.eviction_ratio,
             "allocation_reclaim_timeout_seconds": L1_ALLOCATION_RECLAIM_TIMEOUT_S,
             **allocation_stats,
+            "last_allocation_recovery": last_allocation,
         }
 
-    def reclaim_for_allocation(self, sizes: list[int]) -> int | None:
-        """Ask the configured policy for candidates after a failed reservation.
+    def recover_write_reservation(
+        self, keys: list[ObjectKey], sizes: list[int], temporary: list[bool],
+        layouts: list[MemoryLayoutDesc] | None = None,
+    ) -> dict[ObjectKey, L1OperationResult] | None:
+        """Use policy candidates in one geometry-checked reservation transaction.
 
         Serialize against periodic eviction without queueing behind another
         reclaim. No L1 lock is held while consulting the policy, and no CUDA,
-        disk I/O or sleeps are introduced. The caller may retry allocation once
-        after recovery (including concurrent frees); None means no retry.
-        This function does not reserve objects.
+        disk I/O or sleeps are introduced. Rejected previews leave live objects
+        intact. A successful result already owns its write reservations;
+        the caller must not issue another allocation.
         """
         if self._stop_flag.is_set() or not sizes:
             return None
@@ -149,25 +156,49 @@ class L1EvictionController(EvictionController):
                 self._allocation_stats["allocation_reclaim_busy"] += 1
             return None
         deadline = time.monotonic() + L1_ALLOCATION_RECLAIM_TIMEOUT_S
-        reclaimed = None
+        result = None
+        diagnostics = {"reason": "cancelled"}
         try:
-            actions = self._eviction_policy.get_eviction_actions(1.0)
+            cache_salt = None
+            if self._eviction_policy.support_isolation:
+                salts = {key.cache_salt for key in keys}
+                if len(salts) != 1:
+                    diagnostics = {"reason": "mixed_isolation"}
+                    return None
+                cache_salt = salts.pop()
+            actions = self._eviction_policy.get_eviction_actions(
+                1.0, cache_salt=cache_salt,
+                max_candidates=AddressManager.RECOVERY_CANDIDATE_LIMIT,
+            )
             # Preserve policy order and destination. Demand reclaim must never
             # turn a migration action into an unconditional discard.
             candidates = [key for action in actions
                           if action.destination == EvictionDestination.DISCARD
                           for key in action.keys]
             if not self._stop_flag.is_set():
-                reclaimed = self._l1_manager.reclaim_for_allocation(
-                    candidates, sizes, deadline=deadline,
+                result, diagnostics = self._l1_manager.recover_write_reservation(
+                    candidates, keys, sizes, temporary, layouts, deadline=deadline,
                     protected_keys=self._pending_store_keys,
+                    cancelled=self._stop_flag.is_set,
                 )
-            return reclaimed
+            diagnostics.update(
+                candidate_count=len(candidates),
+                candidate_scan_limit=AddressManager.RECOVERY_CANDIDATE_LIMIT,
+            )
+            logger.info("L1 allocation recovery: %s", diagnostics)
+            return result
         finally:
             with self._stats_lock:
                 self._allocation_stats["allocation_reclaim_attempts"] += 1
-                self._allocation_stats["allocation_reclaimed_bytes"] += reclaimed or 0
-                self._allocation_stats["allocation_reclaim_no_progress"] += reclaimed is None
+                if result is not None:
+                    reclaimed = diagnostics.get("planned_reclaimed_bytes", 0)
+                    self._allocation_stats["allocation_reclaimed_bytes"] += reclaimed
+                self._allocation_stats["allocation_reclaim_no_progress"] += (
+                    result is None
+                )
+                outcome_key = "allocation_recovery_" + diagnostics["reason"]
+                self._allocation_stats[outcome_key] += 1
+                self._last_allocation_diagnostics = diagnostics
             self._reclaim_lock.release()
 
     def _publish_skipped(self, usage: float, watermark: float) -> None:

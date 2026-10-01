@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Standard
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from typing import List, Optional, Union
 import threading
+import time
 
 # Third Party
 import torch
@@ -15,7 +17,11 @@ from lmcache.v1.memory_allocators.buffer_allocator import BufferAllocator
 from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
     PagedTensorMemoryAllocator,
 )
-from lmcache.v1.memory_allocators.tensor_memory_allocator import TensorMemoryAllocator
+from lmcache.v1.memory_allocators.tensor_memory_allocator import (
+    AllocationLayouts,
+    PreparedAllocationReplacement,
+    TensorMemoryAllocator,
+)
 from lmcache.v1.memory_management import (
     AddressManager,
     MemoryAllocatorInterface,
@@ -186,6 +192,26 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
                 for obj in objects:
                     obj.parent_allocator = self
             return objects
+
+    @contextmanager
+    def prepare_replacement(
+        self, sizes: list[int], layouts: AllocationLayouts | None,
+        candidates: list[MemoryObj], *, deadline: float,
+    ) -> Iterator[PreparedAllocationReplacement | None]:
+        if not isinstance(self.pin_allocator, TensorMemoryAllocator):
+            raise ValueError("Recovery requires a tensor-backed pinned arena")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self.host_mem_lock.acquire(timeout=remaining):
+            yield None
+            return
+        try:
+            with self.pin_allocator.prepare_replacement(
+                sizes, layouts, candidates, deadline=deadline,
+                parent=self, raw_format=MemoryFormat.KV_2LTD,
+            ) as prepared:
+                yield prepared
+        finally:
+            self.host_mem_lock.release()
 
     @_lmcache_nvtx_annotate
     def free(self, memory_obj: MemoryObj, allocator_type: Optional[str] = None) -> None:

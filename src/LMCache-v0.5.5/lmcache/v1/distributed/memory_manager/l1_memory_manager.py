@@ -2,6 +2,7 @@
 """CPU pinned-DRAM L1 memory manager."""
 
 # Standard
+from contextlib import AbstractContextManager
 from multiprocessing import shared_memory
 from typing import cast
 
@@ -13,6 +14,9 @@ from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
+from lmcache.v1.memory_allocators.tensor_memory_allocator import (
+    PreparedAllocationReplacement,
+)
 from lmcache.v1.memory_management import (
     AddressManager,
     MemoryAllocatorInterface,
@@ -141,6 +145,21 @@ class L1MemoryManager:
             return L1Error.OUT_OF_MEMORY, []
         return L1Error.SUCCESS, cast(list[MemoryObj], objects)
 
+    def prepare_replacement(
+        self, sizes: list[int], layouts: list[MemoryLayoutDesc] | None,
+        candidates: list[MemoryObj], *, deadline: float,
+    ) -> AbstractContextManager[PreparedAllocationReplacement | None]:
+        """Delegate address geometry; this layer translates logical layouts."""
+        if not isinstance(self._allocator, (MixedMemoryAllocator, LazyMemoryAllocator)):
+            raise ValueError("Recovery requires a tensor-backed CPU L1")
+        raw_layouts = (
+            None if layouts is None
+            else [(layout.shapes, layout.dtypes) for layout in layouts]
+        )
+        return self._allocator.prepare_replacement(
+            sizes, raw_layouts, candidates, deadline=deadline
+        )
+
     def free(self, mem_objs: list[MemoryObj]) -> L1Error:
         """
         Free the provided memory objects.
@@ -189,15 +208,6 @@ class L1MemoryManager:
         total_size = address_manager.get_heap_size()
         used_size = total_size - free_size
         return used_size, total_size
-
-    def allocation_bytes(self, sizes: list[int]) -> int:
-        """Return physical batch bytes using the allocator's alignment rule."""
-        if any(type(size) is not int or size <= 0 for size in sizes):
-            raise ValueError("Allocation sizes must be positive integers")
-        address_manager = self._get_address_manager()
-        aligned = {size: address_manager.compute_aligned_size(size)
-                   for size in set(sizes)}
-        return sum(aligned[size] for size in sizes)
 
     def _get_address_manager(self) -> AddressManager:
         if isinstance(self._allocator, MixedMemoryAllocator):

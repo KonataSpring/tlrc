@@ -5,12 +5,13 @@ LRU (Least Recently Used) eviction policy implementation
 
 # Standard
 from collections import OrderedDict
+from itertools import islice
 from collections.abc import Callable
 import threading
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.distributed.eviction import EvictionPolicy
+from lmcache.v1.distributed.eviction import EvictionPolicy, validate_candidate_limit
 from lmcache.v1.distributed.internal_api import (
     EvictionAction,
     EvictionDestination,
@@ -130,6 +131,7 @@ class LRUEvictionPolicy(EvictionPolicy):
         expected_ratio: float,
         key_eligible_filter: Callable[[ObjectKey], bool] | None = None,
         cache_salt: str | None = None,
+        *, max_candidates: int | None = None,
     ) -> list[EvictionAction]:
         """
         Get the eviction actions to evict objects from L1 cache.
@@ -157,6 +159,7 @@ class LRUEvictionPolicy(EvictionPolicy):
             it should use `on_keys_deleted` to know when the objects are actually
             deleted.
         """
+        validate_candidate_limit(max_candidates)
         with self._lock:
             if not self._order:
                 return []
@@ -178,7 +181,9 @@ class LRUEvictionPolicy(EvictionPolicy):
             # skipping keys that fail the filter (e.g. locked keys).
             keys_to_evict: list[ObjectKey] = []
 
-            for key in self._order:
+            candidates = (self._order if max_candidates is None
+                          else islice(self._order, max_candidates))
+            for key in candidates:
                 if key_eligible_filter is not None and not key_eligible_filter(key):
                     # Skip keys that are not eligible for eviction
                     # (e.g. currently locked by read/write operations)
