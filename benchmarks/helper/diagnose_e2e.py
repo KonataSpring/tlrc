@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run E2E endpoint conditions, optionally starting at a configured model."""
+"""Compare both E2E policies at capacity endpoints for Qwen 9B and Gemma E4B."""
 from __future__ import annotations
 
 import argparse
@@ -17,12 +17,18 @@ from common.experiment_utils import ROOT, workspace_path, write_json
 from common.run_matrix import expand
 from LMCache_e2e.lookup_metrics import DEFAULT_LOOKUP_METRICS_TIMEOUT_S, lookup_metrics_timeout
 
+DIAGNOSTIC_MODELS = ("Qwen/Qwen3.5-9B", "google/gemma-4-E4B-it")
+
 
 def diagnostic_config(config: dict, *, engine: str | None, gpu: int) -> dict:
     """Take one existing repeat, one chat schedule and both L1 capacity ends."""
-    models = config["models"]
-    if len(models) != 4 or len({model["id"] for model in models}) != 4:
-        raise ValueError("The diagnostic requires four distinct configured models")
+    models = {model["id"]: model for model in config["models"]}
+    if len(models) != len(config["models"]):
+        raise ValueError("Configured model IDs must be distinct")
+    missing = set(DIAGNOSTIC_MODELS) - models.keys()
+    if missing:
+        raise ValueError(f"Missing diagnostic models: {sorted(missing)}")
+    config["models"] = [models[name] for name in DIAGNOSTIC_MODELS]
     e2e = config["e2e"]
     capacities = e2e["capacity_gib"]
     if not capacities or any(
@@ -43,6 +49,8 @@ def diagnostic_config(config: dict, *, engine: str | None, gpu: int) -> dict:
     e2e["capacity_gib"] = [low, high]
     e2e["run_repeats"] = 1
     e2e["schedules"] = ["round_robin"]
+    # The diagnostic always sweeps both values through the shared matrix runner.
+    e2e["policy_optimizations"] = False
     return config
 
 
@@ -52,10 +60,6 @@ def main() -> int:
     parser.add_argument("--engine", choices=("vllm", "sglang"))
     parser.add_argument("--lookup-metrics-timeout-s", type=lookup_metrics_timeout,
                         help="LMCache metrics stabilization budget; defaults to 60 seconds")
-    parser.add_argument(
-        "--start-model",
-        help="Run this model and subsequent models in configuration order",
-    )
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--python", default=os.environ.get("PYTHON_BIN", sys.executable))
     parser.add_argument("--run-id")
@@ -80,31 +84,24 @@ def main() -> int:
             config["e2e"]["lookup_metrics_timeout_s"] = args.lookup_metrics_timeout_s
         metrics_timeout = lookup_metrics_timeout(
             config["e2e"].get("lookup_metrics_timeout_s", DEFAULT_LOOKUP_METRICS_TIMEOUT_S))
-        cases = expand(config, ["e2e"], None)
+        cases = expand(config, ["e2e"], None, policy_ablation=True)
     except (OSError, ValueError, KeyError, TypeError, argparse.ArgumentTypeError) as error:
         parser.error(str(error))
     conditions = Counter(
-        (case["model"], case["source"], case["workload"], case["l1_size_gib"])
+        (case["model"], case["source"], case["workload"], case["l1_size_gib"],
+         case["policy_optimizations"])
         for case in cases)
     if (len(cases) != 80 or len(conditions) != 40
             or any(count != 2 for count in conditions.values())
             or Counter(case["scenario"] for case in cases) != {"baseline": 40, "tlrc": 40}):
         parser.error("The E2E matrix must provide 40 conditions, each with raw and TLRC")
     selected_models = [model["id"] for model in config["models"]]
-    if args.start_model is not None:
-        if args.start_model not in selected_models:
-            parser.error("--start-model must name a model in the configured matrix")
-        selected_models = selected_models[selected_models.index(args.start_model):]
-        cases = [case for case in cases if case["model"] in selected_models]
-        conditions = Counter(
-            (case["model"], case["source"], case["workload"], case["l1_size_gib"])
-            for case in cases
-        )
     summary = {
         "conditions": len(conditions), "e2e_cases": len(cases),
-        "models": selected_models, "start_model": args.start_model,
+        "models": selected_models,
         "lookup_metrics_timeout_s": metrics_timeout,
         "engine": config["e2e"]["engine"],
+        "policy_optimizations": [False, True],
         "pressure": {"high_l1_gib": config["e2e"]["capacity_gib"][0],
                      "low_l1_gib": config["e2e"]["capacity_gib"][1]},
         "chat_schedule": "round_robin", "independent_repeats": 1,
@@ -133,9 +130,8 @@ def main() -> int:
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     command = [sys.executable, str(BENCHMARKS / "common/run_matrix.py"),
                "--config", str(config_path), "--groups", "e2e",
-               "--gpu", str(args.gpu), "--python", args.python, "--run-id", run_id]
-    if args.start_model is not None:
-        command.extend(["--models", *selected_models])
+               "--policy-ablation", "--gpu", str(args.gpu),
+               "--python", args.python, "--run-id", run_id]
     if args.resume:
         command.append("--resume")
     if args.continue_on_error:

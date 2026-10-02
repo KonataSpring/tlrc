@@ -15,7 +15,12 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from common.experiment_utils import MATRIX_MANIFEST_SCHEMA_VERSION, validate_matrix_manifest, ROOT, append_jsonl, case_id, cool_gpu, device_monitor, fatal_gpu_error, runtime_info, snapshot_is_complete, workspace_path, write_json
+from common.experiment_utils import (
+    MATRIX_MANIFEST_SCHEMA_VERSION, ROOT, append_jsonl, case_id, cool_gpu,
+    device_monitor, fatal_gpu_error, probe_worker_runtime, runtime_info,
+    snapshot_is_complete, source_identity, validate_completion_receipt,
+    validate_matrix_manifest, workspace_path, write_completion_receipt, write_json,
+)
 from common.experiment_utils import REPRESENTATION_CHOICES
 from LMCache_e2e.engine_configuration import (
     chunk_size_argument, engine_option_arguments, matrix_engine_options, select_engine_devices,
@@ -26,6 +31,28 @@ from LMCache_e2e.request_tokens import read_input_reference
 
 GROUPS = ("weight", "kv", "kv-context", "kv-chunk", "e2e",
           "e2e-retention")
+
+
+def worker_key(case: dict) -> str:
+    return case["engine"] if case["kind"] == "e2e" else "python_api"
+
+
+def execution_identity(cases: list[dict], python: str) -> dict:
+    """Resolve and probe each selected interpreter once, before GPU preparation."""
+    selected = {}
+    requirements: dict[str, set[str]] = {}
+    for case in cases:
+        key = worker_key(case)
+        interpreter = os.environ.get(f"{key.upper()}_PYTHON", python) if case["kind"] == "e2e" else python
+        selected[key] = interpreter
+        required = requirements.setdefault(interpreter, {"torch", "transformers", "tlrc"})
+        if case["kind"] == "e2e":
+            required.update(("lmcache", case["engine"]))
+    probed = {interpreter: probe_worker_runtime(interpreter, tuple(sorted(required)))
+              for interpreter, required in requirements.items()}
+    return {"source": source_identity(), "workers": {
+        key: {"requested_interpreter": interpreter, "runtime": probed[interpreter]}
+        for key, interpreter in sorted(selected.items())}}
 
 
 def snapshot_source_case(case: dict, spec: dict) -> bool:
@@ -63,9 +90,13 @@ def input_inventory(cases: list[dict]) -> list[dict]:
 
 
 def expand(config: dict, groups: list[str], models: list[str] | None,
-           engine_overrides: dict | None = None) -> list[dict]:
+           engine_overrides: dict | None = None, *,
+           policy_ablation: bool = False) -> list[dict]:
     cases: dict[str, dict] = {}
     micro, e2e = config["micro"], config["e2e"]
+    policy_optimizations = e2e.get("policy_optimizations", False)
+    if type(policy_optimizations) is not bool:
+        raise ValueError("e2e.policy_optimizations must be a boolean")
     if not micro["representations"] or any(
         value not in REPRESENTATION_CHOICES for value in micro["representations"]
     ):
@@ -139,31 +170,33 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
                                     variants = ["baseline", "tlrc"]
                                     if repeat % 2:
                                         variants.reverse()
-                                    for variant in variants:
-                                        add(group, {"kind": "e2e", "model": name, "engine": e2e["engine"],
-                                            "source": source, "workload": workload, "scenario": variant,
-                                            "retain": retain, "context_tokens": context, "output_tokens": e2e["output_tokens"],
-                                            "concurrency": concurrency, "l1_size_gib": budget, "repeat": repeat + 1,
-                                            "context_window_limit": context_limit,
-                                            "gpu_kv_budget_policy": gpu_policy,
-                                            "engine_cache_policy": "native_cooperation",
-                                            "tlrc_transport": "lmcache",
-                                            "engine_options": engine_options,
-                                            "passes": e2e["passes"],
-                                            "sample_limit": (len(e2e["scbench_tasks"]) * e2e["scbench_samples_per_config"]
-                                                             if source == "scbench" else e2e["sample_limit"]),
-                                            "source_manifest": (str(Path(e2e["source_manifest_root"]) / name / f"{source}.json").replace("\\", "/")
-                                                                if source != "synthetic" else None),
-                                            "min_input_tokens": e2e["synthetic_min_input_tokens"] if source == "synthetic" else 0,
-                                            "document_target_tokens": e2e["longbench_target_tokens"] if source == "longbench" else None,
-                                            "scbench_tasks": e2e["scbench_tasks"] if source == "scbench" else None,
-                                            "scbench_samples_per_config": e2e["scbench_samples_per_config"] if source == "scbench" else None,
-                                            "scbench_source_ids": e2e["scbench_source_ids"] if source == "scbench" else None,
-                                            "scbench_overflow_body_tokens": e2e["scbench_overflow_body_tokens"] if source == "scbench" else None,
-                                            "queries_per_document": e2e["queries_per_document"],
-                                            "max_queries_per_document": e2e["max_queries_per_document"],
-                                            "mrc_rounds": e2e["mrc_rounds"],
-                                            "schedule": schedule})
+                                    for enabled in ([False, True] if policy_ablation else [policy_optimizations]):
+                                        for variant in variants:
+                                            add(group, {"kind": "e2e", "model": name, "engine": e2e["engine"],
+                                                "source": source, "workload": workload, "scenario": variant,
+                                                "retain": retain, "policy_optimizations": enabled,
+                                                "context_tokens": context, "output_tokens": e2e["output_tokens"],
+                                                "concurrency": concurrency, "l1_size_gib": budget, "repeat": repeat + 1,
+                                                "context_window_limit": context_limit,
+                                                "gpu_kv_budget_policy": gpu_policy,
+                                                "engine_cache_policy": "native_cooperation",
+                                                "tlrc_transport": "lmcache",
+                                                "engine_options": engine_options,
+                                                "passes": e2e["passes"],
+                                                "sample_limit": (len(e2e["scbench_tasks"]) * e2e["scbench_samples_per_config"]
+                                                                 if source == "scbench" else e2e["sample_limit"]),
+                                                "source_manifest": (str(Path(e2e["source_manifest_root"]) / name / f"{source}.json").replace("\\", "/")
+                                                                    if source != "synthetic" else None),
+                                                "min_input_tokens": e2e["synthetic_min_input_tokens"] if source == "synthetic" else 0,
+                                                "document_target_tokens": e2e["longbench_target_tokens"] if source == "longbench" else None,
+                                                "scbench_tasks": e2e["scbench_tasks"] if source == "scbench" else None,
+                                                "scbench_samples_per_config": e2e["scbench_samples_per_config"] if source == "scbench" else None,
+                                                "scbench_source_ids": e2e["scbench_source_ids"] if source == "scbench" else None,
+                                                "scbench_overflow_body_tokens": e2e["scbench_overflow_body_tokens"] if source == "scbench" else None,
+                                                "queries_per_document": e2e["queries_per_document"],
+                                                "max_queries_per_document": e2e["max_queries_per_document"],
+                                                "mrc_rounds": e2e["mrc_rounds"],
+                                                "schedule": schedule})
     return list(cases.values())
 
 
@@ -182,6 +215,7 @@ def e2e_command(case: dict, directory: Path, python: str, *,
                "--iters", str(case["passes"]), "--l1-size-gb", str(case["l1_size_gib"]),
                "--seed", str(case["seed"]), "--output-dir", str(directory), "--run-id", case["case_id"],
                "--l2-prefetch-policy", "retain" if case["retain"] else "default"]
+    command += ["--policy-optimizations" if case["policy_optimizations"] else "--no-policy-optimizations"]
     command += ["--codec-chunk-size", "65536"]
     command += ["--lookup-metrics-timeout-s", str(lookup_metrics_timeout_s)]
     reference = e2e_input_reference(directory.parent.parent, case)
@@ -227,6 +261,11 @@ def main() -> int:
                         help="CPU L1 capacities for every selected E2E group; one value runs one capacity")
     parser.add_argument("--python", default=os.environ.get("PYTHON_BIN", sys.executable))
     parser.add_argument("--engine", choices=("vllm", "sglang"))
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--policy-ablation", action="store_true",
+                        help="Run both native and optimized policies for each E2E condition")
+    policy.add_argument("--policy-optimizations", action=argparse.BooleanOptionalAction,
+                        default=None, help="Override the E2E project-policy ablation switch")
     parser.add_argument("--lookup-metrics-timeout-s", type=lookup_metrics_timeout,
                         help="LMCache metrics stabilization budget; defaults to 60 seconds")
     parser.allow_abbrev = False
@@ -259,6 +298,8 @@ def main() -> int:
         config["e2e"]["run_repeats"] = args.run_repeats
     if args.l1_budgets_gib:
         config["e2e"]["capacity_gib"] = args.l1_budgets_gib
+    if args.policy_optimizations is not None:
+        config["e2e"]["policy_optimizations"] = args.policy_optimizations
     if config["micro"]["iters"] < 1 or config["e2e"]["run_repeats"] < 1 or args.gpu < 0:
         parser.error("Iterations, repeats and GPU index are invalid")
     if not config["e2e"]["capacity_gib"] or any(
@@ -275,7 +316,8 @@ def main() -> int:
         "tensor_parallel_size", "tp_size", "gpu_memory_utilization", "kv_cache_memory_bytes", "chunk_size",
         "mem_fraction_static", "page_size", "l1_read_ttl_seconds", "l1_write_ttl_seconds")
         if getattr(args, name) is not None}
-    cases = expand(config, list(dict.fromkeys(args.groups)), args.models, engine_overrides)
+    cases = expand(config, list(dict.fromkeys(args.groups)), args.models, engine_overrides,
+                   policy_ablation=args.policy_ablation)
     if args.sources:
         cases = [case for case in cases if case.get("source") in args.sources]
     if not cases:
@@ -306,9 +348,13 @@ def main() -> int:
     root = (result_base / run_id).resolve()
     if root == result_base or root.parent != result_base:
         parser.error("run-id must resolve to a direct child of BM_results")
+    try:
+        identity = execution_identity(cases, args.python)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.error(f"Cannot establish benchmark execution identity: {error}")
     manifest = {"schema_version": MATRIX_MANIFEST_SCHEMA_VERSION, "config": config, "cases": cases, "python": args.python,
                 "input_file_metadata": input_inventory(cases),
-                "snapshot_export": snapshot_spec}
+                "snapshot_export": snapshot_spec, "execution_identity": identity}
     if root.exists():
         if not args.resume or not (root / "manifest.json").exists():
             parser.error("Run directory already exists; choose a new run-id or --resume")
@@ -318,16 +364,18 @@ def main() -> int:
         except ValueError as exc:
             parser.error(str(exc))
         if previous_manifest != manifest:
-            parser.error("Resume requires the same complete manifest; use a new run-id after changing settings")
+            parser.error("Resume requires the same settings, input files, source content and selected worker runtime; use a new run-id after changing code or environment")
     else:
         write_json(root / "manifest.json", manifest)
     pending = []
     for case in cases:
         directory = root / "cases" / case["case_id"]
         status = directory / "status.json"
-        if (args.resume and status.exists() and json.loads(status.read_text())["status"] == "complete"
-                and (directory / "runs.csv").exists()
-                and (case["kind"] != "e2e" or (directory / "requests.jsonl").exists())):
+        if args.resume and status.exists() and json.loads(status.read_text())["status"] == "complete":
+            try:
+                validate_completion_receipt(directory, case, identity)
+            except (OSError, ValueError, TypeError) as error:
+                parser.error(f"Cannot safely skip completed case: {error}")
             if case["kind"] == "e2e":
                 reference = e2e_input_reference(root, case)
                 try:
@@ -370,8 +418,10 @@ def main() -> int:
         for case in bundle:
             write_json(root / "cases" / case["case_id"] / "logs" / "worker.json",
                        {"log": str(log), "device_samples": str(log.with_suffix(".gpu.csv"))})
+            write_json(root / "cases" / case["case_id"] / "worker_identity.json",
+                       identity["workers"][worker_key(case)])
         if first["kind"] == "e2e":
-            interpreter = os.environ.get(f"{first['engine'].upper()}_PYTHON", args.python)
+            interpreter = identity["workers"][worker_key(first)]["requested_interpreter"]
             command = e2e_command(first, root / "cases" / first["case_id"], interpreter,
                                   lookup_metrics_timeout_s=metrics_timeout)
             write_json(root / "cases" / first["case_id"] / "engine_launch.json",
@@ -405,6 +455,16 @@ def main() -> int:
             write_json(directory / "boundary_telemetry.json", telemetry)
             write_json(directory / "launcher_runtime.json", runtime_info())
             write_json(directory / "status.json", {"status": "complete" if code == 0 else "failed", "returncode": code})
+        for case in bundle:
+            directory = root / "cases" / case["case_id"]
+            status_path = directory / "status.json"
+            if status_path.exists() and json.loads(status_path.read_text())["status"] == "complete":
+                try:
+                    write_completion_receipt(directory, case, identity)
+                except (OSError, ValueError, TypeError) as error:
+                    write_json(status_path, {"status": "failed", "error": str(error)})
+                    print(f"[failed] invalid completion for {case['case_id']}: {error}", file=sys.stderr, flush=True)
+                    code = code or 1
         if code:
             print(f"[failed] worker returncode={code}; log={log}", file=sys.stderr, flush=True)
             failures += 1

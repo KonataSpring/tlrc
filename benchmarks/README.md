@@ -16,6 +16,7 @@ benchmarks/
   common/
     __init__.py
     experiment_utils.py
+    record_io.py
     run_matrix.py
     summarize_results.py
   configs/
@@ -50,6 +51,16 @@ By default:
 - standalone E2E outputs use `<workspace>/BM_results/LMCache_e2e/...`
 
 Matrix scripts create a separate timestamped run directory, or use `--run-id`.
+The matrix uses manifest schema 3 to bind source content and the actual selected
+worker runtime. Completed-case receipts protect output integrity during resume;
+changed code, runtime or input settings require a new run ID. E2E prepared-input
+references use schema 3 and include full request fingerprints. Paired E2E summaries
+report GPU-capacity and generated-work differences alongside observed timings;
+those differences do not themselves stop an experiment. E2E defaults to native
+decision policies; `--policy-optimizations` selects the separately identified
+project-policy ablation for both baseline and TLRC without expanding the sweep.
+The matrix's `--policy-ablation` instead runs both policies. The helper diagnostic
+uses both policies for Qwen 9B and Gemma E4B, totaling 80 baseline/TLRC cases.
 The matrix root stays inside the workspace's `BM_results`. Direct PythonAPI
 entrypoints can override their destination with `--results-dir`; direct E2E
 entrypoints use `--output-dir`.

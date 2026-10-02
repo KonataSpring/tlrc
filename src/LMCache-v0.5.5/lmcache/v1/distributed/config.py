@@ -319,6 +319,9 @@ class StorageManagerConfig:
     tlrc_mode: dict[str, object] | None = None
     """Optional GPU codec parameters; no storage or scheduling policy."""
 
+    policy_optimizations: bool = False
+    """Opt into project policy ablations; independent of the selected codec."""
+
     prefetch_policy: str = "default"
     """ The L2 prefetch policy name. """
 
@@ -368,6 +371,8 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
         ValueError: If mutually exclusive L1 tiers are both configured, or
             hybrid L1 is paired with incompatible L2 adapters.
     """
+    if type(config.policy_optimizations) is not bool:
+        raise ValueError("policy_optimizations must be a boolean")
     if config.tlrc_mode is not None:
         if config.l1_manager_config.gds_l1_config is not None:
             raise ValueError("TLRC requires tensor-backed L1 storage")
@@ -573,6 +578,12 @@ def add_storage_manager_args(
     )
     import lmcache.v1.distributed.storage_controllers  # noqa: F401
 
+    parser.add_argument(
+        "--policy-optimizations", action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable project demand-recovery and store-capacity ablations; "
+        "default uses native admission. Independent of --tlrc-mode.",
+    )
     parser.add_argument("--tlrc-mode", type=_parse_tlrc_options, default=None,
                         help="GPU TLRC codec JSON; storage/transfer policies are unchanged")
     policy_group = parser.add_argument_group(
@@ -696,6 +707,7 @@ def parse_args_to_config(
         l2_adapter_config=l2_adapter_config,
         store_policy=args.l2_store_policy,
         tlrc_mode=getattr(args, "tlrc_mode", None),
+        policy_optimizations=args.policy_optimizations,
         prefetch_policy=args.l2_prefetch_policy,
         prefetch_max_in_flight=args.l2_prefetch_max_in_flight,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,

@@ -160,9 +160,9 @@ def validate_server_extra_args(extra: list[str]) -> None:
         raise ValueError("server_extra_args must be a list of argument strings")
     if any(value.split("=", 1)[0] == "--no-enable-prefix-caching" for value in extra):
         raise ValueError("E2E measures native cache cooperation; prefix caching must remain enabled")
-    owned = set(_FLAGS.values()) | {"--tp-size", "--page-size", "--max-model-len", "--context-length"}
+    owned = set(_FLAGS.values()) | {"--tp-size", "--page-size", "--max-model-len", "--context-length", "--kv-transfer-config", "--lmcache-config-file"}
     if any(value.split("=", 1)[0] in owned for value in extra):
-        raise ValueError("Use the benchmark's typed resource/chunk options instead of overriding them in server_extra_args")
+        raise ValueError("Use benchmark options for resources, connectors and cache settings instead of server_extra_args")
 
 
 def select_engine_devices(gpu: int, count: int, visible: str | None) -> list[str]:

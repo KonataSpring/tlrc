@@ -184,12 +184,18 @@ persists their rows before cleanup. No fixed token-count correction is applied.
 The declared input budget and result path stay fixed; manifests separately record
 `actual_input_peak_tokens`. The initial engine window uses the locally prepared
 peak + output budget + safety margin, bounded by 131,072. Server preflight checks
-each final request against that window. Baseline/TLRC workers share a schema-2
-prepared trace with message/token fingerprints under the run's
+each final request against that window. Baseline/TLRC workers share a schema-3
+prepared trace with message/token fingerprints and a complete HTTP-body fingerprint under the run's
 `input_tokenization/` directory. Separate workers reuse the trace and initial
 engine window rather than rebuilding inputs. Each new serving instance still
 certifies all final requests before measurement. References include the full
 local input trace and its checksum, but not HTTP bodies or full token-ID arrays.
+Selection offsets and generation parameters (temperature, streaming, seed and
+output budget) participate in input identity. References use UTF-8 indented JSON
+with a trailing newline. Atomic publication uses ordinary file creation mode
+restricted by the process umask (typically 0644 with umask 022); existing references
+are compared, never overwritten. Previously created files keep their existing
+ownership and permissions.
 Use a new run ID when changing inputs/settings or when results lack a supported
 reference; resume validates references before skipping completed cases. All
 paired variants use identical final requests. Chat rows also record history_turns and source_round_index.
@@ -215,6 +221,9 @@ Explicit utilization overrides are available on the direct and matrix runners;
 `--kv-cache-memory-bytes` selects an explicit GPU KV budget. Startup
 engine_kv_capacity.json records available cache-config metrics (blocks, token
 capacity and concurrency); unavailable exact allocation bytes remain null.
+Actual baseline/TLRC GPU capacity differences are recorded for interpretation;
+they do not fail a case, stop a comparison or trigger automatic budget changes.
+The paired summary retains observed timings and marks this confounding factor.
 When a fixed KV budget is selected, vLLM uses its explicit-budget behavior rather
 than automatic KV sizing from the utilization fraction.
 No automatic shortening, precision change, or concurrency reduction occurs on OOM.
@@ -222,6 +231,48 @@ Text-only serving uses --language-model-only. Full-checkpoint weight benchmarks
 are a different scope and include all supported checkpoint tensors.
 
 ## Model and Server Configuration
+
+The main comparison defaults to `--no-policy-optimizations`: native full-prefix
+lookup and native L1-allocation-failure fallback, with the required TLRC data
+adaptation and correctness fixes. The optional `--policy-optimizations` switch
+selects one project-policy ablation bundle: demand allocation recovery, vLLM
+GPU-prefix-aware lookup, and capacity-based early termination of TLRC encoding
+within a store batch. Native `default`/`retain` selection, locks, TTL and payload
+transport remain unchanged. Existing-key checks and session hash reuse are
+mechanisms shared by both modes, not extra retention policies.
+
+The direct runners and matrix accept the same switch. Matrix JSON
+uses `e2e.policy_optimizations` (boolean, default false); an explicit CLI flag wins.
+The runner forwards it to the LMCache server and vLLM connector, and checks the
+server-reported value before measurement. SGLang uses the server-side parts of
+the bundle while keeping its native connector lookup scheduling. The same value
+applies to baseline and TLRC and participates in case IDs, manifests and pairing;
+request/iteration records and pair summaries retain it. The switch selects a
+mode without doubling the sweep. The matrix also accepts `--policy-ablation`
+to run both modes; it is mutually exclusive with the single-policy switch.
+The helper diagnostic always uses both modes for Qwen 9B and Gemma E4B (80 cases
+total). For separate formal runs, use separate run IDs for the two modes:
+
+```bash
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --run-id serving_native --no-policy-optimizations
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --run-id serving_policy_ablation --policy-optimizations
+```
+
+Deploy the matching project LMCache source with these benchmark scripts; the
+server flag is a project extension, not an upstream v0.5.5 option. A different
+lookup range changes the lookup counter denominator, so cross-mode attribution
+must include requested/hit token counts, output work and observed GPU capacity.
+
+Each scenario starts with separate empty compilation-cache directories for Torch
+Inductor and Triton; vLLM also receives a private `VLLM_CACHE_ROOT` for compiled
+AOT artifacts and startup plans. Existing model/assets caches stay at their
+original locations. Both engine and cache service receive the recorded cache
+environment, so a later variant does not inherit the first variant's AOT state.
+This preparation is outside measured requests. Only the documented chunk-alignment
+retry reuses that scenario's compilation cache. Each scenario negotiates its own
+auto chunk, including standalone runs containing both variants. The temporary
+compiler cache is removed after the owned processes stop. This protocol does not
+guarantee identical profiling outcomes; actual GPU KV geometry is still recorded.
 
 vLLM prefix caching remains enabled so GPU-local cache and LMCache cooperate.
 After engine warmup, GPU-local entries are cleared once through the native reset
@@ -395,6 +446,19 @@ in requests.jsonl; they do not establish a valid committed storage window.
 Per-scenario failure.json records the stage, pass, original error/cause and
 whether that pass's requests were persisted.
 
+`validity.json` records captured runtime errors and completion/cleanup evidence.
+Only active ready-attempt logs are scanned: startup negotiation failures from
+previous attempts are not measurement errors. Pre-measurement errors prevent
+measurement; ERROR/CRITICAL/FATAL records or unhandled tracebacks during a
+measurement invalidate the case even if HTTP requests succeeded. Existing QA
+commit boundaries and the final continuous-chat boundary are used; no per-request
+or intermediate-chat polling barrier is added. Shutdown log errors are recorded
+separately from measurement errors, while unsuccessful process cleanup still
+fails the case. Existing runtime health flags are checked before treating empty
+queues as idle. A service log identifies where an error surfaced, not whether
+its cause belongs to upstream code, a project hook or workload preparation.
+This audit cannot certify the absence of errors that services never log.
+
 Storage settling retries connection/read failures and transient HTTP responses
 (408, 429 and 5xx) within --request-timeout-s, checking LMCache process liveness
 between attempts. Each HTTP attempt sets a connection/read timeout of 10 seconds,
@@ -455,9 +519,27 @@ An incomplete cleanup stops the matrix even with `--continue-on-error`, and fail
 cases are excluded from completed-case summaries. The diagnostic helper inherits
 this same lifecycle.
 
-Resume skips only complete cases whose manifest configuration, cases, interpreter,
-snapshot settings and input-file metadata match. It does not hash benchmark source
-or large input payloads.
+Matrix manifest schema 3 binds configuration, input-file metadata, production
+source content/revision and the selected worker interpreter/runtime identity.
+Dependency records and live TLRC/LMCache source/extensions are fingerprinted
+without importing serving packages. Unavailable Git revision and container image
+digest remain explicit; the identity does not certify every operating-system
+library. A changed code/runtime identity requires a new run ID.
+
+`worker_identity.json` describes the actual selected worker environment;
+`launcher_runtime.json` remains launcher information. `completion.json` seals
+completed output content, including requests, validity and GPU-capacity evidence.
+Resume checks this receipt and the prepared-input reference before skipping a
+case; truncated or changed output is not silently reused.
+
+`summary/e2e_pairs.json` and `.csv` compare complete case configurations, request
+identities, input/body fingerprints, output-token counts, finish reasons and
+actual GPU KV geometry. Natural EOS and unequal output work are recorded as
+confounding factors, not inference failures or evidence of codec corruption.
+GPU-capacity differences also retain the observed performance comparison.
+Observed committed times include the declared storage-drain scope; their ratio
+is not an isolated codec speedup. Invalid runtime evidence, mismatched inputs and
+missing evidence remain distinct from descriptive performance differences.
 
 Model/connector support still requires server-side verification. The benchmark
 does not claim that mixed recurrent/attention state is fully supported merely

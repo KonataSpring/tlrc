@@ -29,6 +29,7 @@ from lmcache.v1.distributed.config import (
     EvictionConfig,
     StorageManagerConfig,
     get_configured_capacity_bytes,
+    validate_storage_manager_config,
 )
 from lmcache.v1.distributed.error import L1Error, strerror
 from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2AdapterListener
@@ -74,12 +75,14 @@ logger = init_logger(__name__)
 
 class StorageManager:
     def __init__(self, config: StorageManagerConfig):
+        validate_storage_manager_config(config)
+        self.policy_optimizations = config.policy_optimizations
         self.tlrc = None
         if config.tlrc_mode is not None:
-            from lmcache.v1.distributed.config import validate_storage_manager_config
             from lmcache.v1.distributed.tlrc import TlrcBridge
-            validate_storage_manager_config(config)
-            self.tlrc = TlrcBridge(config.tlrc_mode)
+            self.tlrc = TlrcBridge(
+                config.tlrc_mode, policy_optimizations=config.policy_optimizations
+            )
         self._l1_manager = L1Manager(config.l1_manager_config)
         # Retained for the L1 half of the capacity report; L1's configured
         # size is a pure function of it.
@@ -165,7 +168,8 @@ class StorageManager:
 
         # Prefetch controller
         self._prefetch_controller = PrefetchController(
-            eviction_controller=self._eviction_controller,
+            eviction_controller=(self._eviction_controller
+                                 if config.policy_optimizations else None),
             object_codec=self.tlrc,
             l1_manager=self._l1_manager,
             l2_adapters=list(self._l2_adapters.values()),
@@ -1169,6 +1173,7 @@ class StorageManager:
             "store_controller": store,
             "prefetch_controller": prefetch,
             "tlrc": None if self.tlrc is None else self.tlrc.report_status(),
+            "policy_optimizations": self.policy_optimizations,
             "l1_eviction_controller": l1_eviction,
             "l2_eviction_controller": l2_eviction,
             "l2_adapters": adapters,

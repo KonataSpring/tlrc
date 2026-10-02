@@ -10,8 +10,10 @@ and Apache-2.0 `LICENSE` describe the upstream project.
 LMCache owns keys, requests, worker routing, batches, the ordinary GPU staging
 buffer, L1 allocation, CPU/GPU payload transfers, L2 storage, locks, eviction,
 prefetch and completion callbacks. TLRC is an optional GPU codec at that boundary.
-Disabling `tlrc_mode` selects the raw transfer path. Both variants share the
-GPU-prefix-aware lookup described below.
+Disabling `tlrc_mode` selects the raw transfer path. Both variants use the same
+selected host policies. `policy_optimizations` defaults to false: lookup and
+allocation-failure decisions follow the native v0.5.5 path with the necessary
+layout/codec adaptations and correctness checks.
 
 Store follows the upstream one-object batch: gather into the normal staging
 views, encode on GPU, reserve an ordinary byte MemoryObj using the actual encoded
@@ -19,7 +21,9 @@ length, and call LMCache's `lmcache_memcpy_async_d2h`. Its existing finish-write
 callback controls visibility. Objects larger than their original representation
 remain eligible under the ordinary allocator/quota rules.
 Existing L1 keys are skipped before gather/encode; the actual reservation still
-arbitrates concurrent writers. A real capacity failure stops further encoding in
+arbitrates concurrent writers. By default, a capacity failure rejects that object
+and subsequent objects may still be encoded and admitted. With
+`--policy-optimizations`, the first capacity failure stops further encoding in
 that store batch, across object groups, while already submitted objects complete
 normally. Key conflicts do not stop the batch, and later stores can retry. The
 first rejected object's encoding cost is unavoidable without predicting its size;
@@ -85,28 +89,44 @@ adaptation. Cache namespaces must match their registered layouts.
 
 ## GPU prefix and lookup lifecycle
 
-The current vLLM MP connector submits lookup after the scheduler supplies the
-GPU-resident prefix. The existing IPC key carries the full token sequence for
-hashing and an aligned `[start, end)` range for lookup. Windowed groups retain
-the boundary overlap needed for restoration. Fully GPU-covered complete chunks
-do not trigger L2 loads. Lookup results are absolute token/chunk endpoints for
-the engine, while LMCache hit counters count only the range actually looked up;
-GPU-resident tokens are not reported as external hits. Other clients requesting
-`start=0` retain full-prefix lookup.
+The default vLLM MP connector requests the native full-prefix lookup. It preserves
+upstream `lmcache.mp.eager_prefetch` behavior (false by default): if enabled,
+lookup may start when a request enters the waiting queue. GPU-local coverage
+still determines which matched tokens need actual restoration.
+
+When project `policy_optimizations` is enabled, lookup instead waits until the
+scheduler supplies GPU coverage and requests the missing aligned suffix. The
+existing IPC key carries the full token sequence for hashing and an aligned
+`[start, end)` range. Windowed groups retain the overlap needed for restoration.
+Fully GPU-covered complete chunks do not trigger L2 loads. Results remain
+absolute token/chunk endpoints, while LMCache lookup counters count only the
+range actually queried. Native full-prefix and optimized suffix lookup therefore
+have different query populations; compare their counts as well as hit rates.
+SGLang retains its native connector lookup scheduling in either mode.
 
 Lookup, lock cleanup and transfer share session-owned incremental hashes.
 Token replacement and hash access are atomic, and only hashes whose full token
 prefix still matches can be reused. Empty lookup ranges return before hashing;
 session-end touching consumes only hashes already used by lookup or transfer.
 Hash caches end with their sessions rather than accumulating across requests.
+Lock release normalizes token ranges at the shared lookup boundary: it includes
+the chunk containing the start, excludes an incomplete end chunk and intersects
+the result with the recorded lookup and per-group lock windows. This protects
+the partially GPU-covered chunk still needed by retrieve. Session hash queries
+retain their strict alignment checks; raw and TLRC share this release path.
 
 ## L1 admission recovery
 
-Raw and TLRC CPU-L1 prefetches share one allocation-recovery path. After an
-allocation failure, the prefetch controller asks the existing eviction controller
-for one recovery of failed reservations. Key conflicts do not trigger recovery.
-Layouts, object grouping, retention decisions and successful reservations are
-reused across the attempt.
+By default, a failed L1 reservation abandons the L2 load plan and falls back to
+the already available L1 prefix or a miss. Periodic eviction remains active;
+there is no demand-driven reclaim/retry on that path.
+
+With `--policy-optimizations`, raw and TLRC CPU-L1 prefetches share one bounded
+allocation-recovery path. The prefetch controller asks the existing eviction
+controller to recover failed reservations once. Key conflicts do not trigger
+recovery. Layouts, object grouping, retention decisions and successful
+reservations are reused across the attempt. The following preview and commit
+rules describe this opt-in path.
 
 The configured policy supplies a bounded candidate snapshot in its normal order,
 without constructing a full-cache list. Destination and salt isolation remain
@@ -178,6 +198,16 @@ The codec uses the host's external CUDA stream and normal TLRC device-operation
 defaults. No cache batching or host DMA controls are accepted in the codec JSON.
 INT8 is a genuine tensor type for DIRECT; EXP/SM/BOTH require floating-point types.
 Quantization scales and zero points remain caller-owned.
+
+The independent host switch is `--policy-optimizations` (off by default;
+`--no-policy-optimizations` explicitly selects the native decision path).
+Programmatic configuration uses `StorageManagerConfig.policy_optimizations`.
+vLLM connector configuration uses the same boolean under
+`lmcache.mp.policy_optimizations`; set it together with the server flag. The
+benchmark forwards its single switch to both endpoints and checks the server's
+reported setting. It does not belong in the codec-only `--tlrc-mode` JSON.
+The server status exposes `storage_manager.policy_optimizations` for raw and TLRC.
+For SGLang the switch enables server-side recovery/store ablations only.
 
 Use upstream options for storage policy, retention, concurrency and TTL. The
 project benchmark sets read/write TTL to 1200 seconds for both variants, while

@@ -25,6 +25,7 @@
     "generate_report": 0
   },
   "e2e": {
+    "policy_optimizations": false,
     "engine": "vllm",
     "engine_options": {
       "vllm": {"chunk_size": "auto"},

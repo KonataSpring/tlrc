@@ -44,6 +44,10 @@ from LMCache_e2e.request_tokens import (
     PreparedChatRequest, PromptTokenMismatch, ServerChatPreflight,
     read_input_reference, verify_input_reference,
 )
+from LMCache_e2e.validity import (
+    BenchmarkValidityError, RuntimeLogAudit, validate_runtime_health,
+)
+
 
 DEFAULT_MODEL_DIR = PROJECT_ROOT / "model"
 DEFAULT_DATASET_ROOT = PROJECT_ROOT / "dataset"
@@ -142,6 +146,7 @@ class PromptRecord:
     local_input_tokens: int | None = None
     request_sha256: str = ""
     server_token_sha256: str = ""
+    request_body_sha256: str = ""
     input_group_id: str = ""
     prepared_request: PreparedChatRequest | None = None
 
@@ -221,6 +226,9 @@ class RequestMetric:
     local_input_tokens: int | None = None
     request_sha256: str = ""
     server_token_sha256: str = ""
+    request_body_sha256: str = ""
+
+    policy_optimizations: bool = False
 
 
 @dataclass
@@ -319,6 +327,8 @@ class IterationMetric:
     lookup_l1_hit_tokens_delta: float | None = None
     lookup_l2_hit_tokens_delta: float | None = None
     lookup_token_hit_rate: float | None = None
+
+    policy_optimizations: bool = False
 
 
 class ManagedProcess:
@@ -1848,7 +1858,8 @@ def http_request_body(
 
 
 def lmcache_storage_idle(status: Any) -> bool:
-    """Return whether LMCache has no pending store or prefetch work."""
+    """Return whether healthy LMCache controllers have no pending work."""
+    validate_runtime_health(status)
     if not isinstance(status, dict):
         raise ValueError("status response must be a JSON object")
     sm = status.get("storage_manager")
@@ -2004,6 +2015,7 @@ def validate_lmcache_metrics_available(
     *, engine: Engine, scenario: Scenario, phase: str, iteration: int,
     status: Any | None,
 ) -> None:
+    validate_runtime_health(status)
     metrics = extract_lmcache_status(status)
     location = f"{engine}/{scenario}/{phase}/{iteration}"
     for name in ("lmcache_l1_used_bytes", "lmcache_l1_total_bytes", "lmcache_l1_object_count"):
@@ -2121,7 +2133,7 @@ def chat_completion(
 def request_input_metadata(prompt: PromptRecord, chunk_tokens: int | None = None) -> dict[str, Any]:
     result = {name: getattr(prompt, name) for name in (
         "input_preparation", "source_text_tokens", "retained_text_tokens",
-        "previous_request_shared_tokens", "chunk_aligned_shared_tokens", "history_turns", "source_round_index", "local_input_tokens", "request_sha256", "server_token_sha256")}
+        "previous_request_shared_tokens", "chunk_aligned_shared_tokens", "history_turns", "source_round_index", "local_input_tokens", "request_sha256", "server_token_sha256", "request_body_sha256")}
     if chunk_tokens is not None and result["previous_request_shared_tokens"] is not None:
         shared = result["previous_request_shared_tokens"]
         result["chunk_aligned_shared_tokens"] = shared // chunk_tokens * chunk_tokens
@@ -2182,6 +2194,7 @@ def run_one_request(
             tpot_ms=completion.tpot_ms,
             visible_ttft_ms=completion.visible_ttft_ms,
             engine_prompt_tokens=completion.prompt_tokens,
+            policy_optimizations=args.policy_optimizations,
             completion_tokens_source="engine_usage" if output_tokens is not None else "unavailable",
             finish_reason=completion.finish_reason,
             input_trace_sha256=prepared.input_trace_sha256,
@@ -2214,6 +2227,7 @@ def run_one_request(
             finished_at_unix_ns=time.time_ns(),
             engine_prompt_tokens=None if completion is None else completion.prompt_tokens,
             input_validation_error=isinstance(exc, PromptTokenMismatch),
+            policy_optimizations=args.policy_optimizations,
             **request_input_metadata(prompt, args.lmcache_chunk_size),
         ), ""
 
@@ -2734,6 +2748,7 @@ def aggregate_iteration(
         engine=engine,
         workload=args.workload,
         data_source=args.data_source,
+        policy_optimizations=args.policy_optimizations,
         tlrc_enabled=1 if tlrc_enabled else 0,
         token_pair_label=args.token_pair_label,
         max_input_tokens=args.max_input_tokens,
@@ -2895,6 +2910,7 @@ def cleanup_lmcache_l2_fs(path: Path, *, scenario_dir: Path) -> bool:
 def cleanup_engine_scenario(
     processes: Sequence[tuple[str, ManagedProcess | None]],
     *, scenario_dir: Path, l2_path: Path, keep_l2: bool,
+    compiler_cache: Path | None = None,
 ) -> dict[str, Any]:
     report = stop_serving_processes(processes)
     report["recorded_at_unix_ns"] = time.time_ns()
@@ -2914,6 +2930,18 @@ def cleanup_engine_scenario(
         except Exception as error:
             report["l2_status"] = "failed"
             report["errors"].append(f"L2 cleanup: {error}")
+    if compiler_cache is not None:
+        expected = scenario_dir.resolve() / "tmp" / "compiler_cache"
+        if compiler_cache.is_symlink() or compiler_cache.resolve() != expected:
+            report["errors"].append("Refusing unexpected compiler-cache cleanup path")
+        elif not report["processes_stopped"]:
+            report["compiler_cache_status"] = "kept_processes_active"
+        else:
+            try:
+                _robust_rmtree(compiler_cache)
+                report["compiler_cache_status"] = "removed"
+            except OSError as error:
+                report["errors"].append(f"Compiler cache cleanup: {error}")
     report["complete"] = not report["errors"]
     try:
         write_json(scenario_dir / "cleanup.json", report)
@@ -2998,6 +3026,7 @@ def build_lmcache_mp_command(
         "--l2-adapter",
         json.dumps(l2_adapter, separators=(",", ":")),
     ]
+    cmd.append("--policy-optimizations" if args.policy_optimizations else "--no-policy-optimizations")
     if tlrc_enabled:
         cmd.extend(["--tlrc-mode", tlrc_mode_json(args)])
     if args.disable_lmcache_prometheus_observability:
@@ -3017,6 +3046,7 @@ def build_vllm_command(args: argparse.Namespace, model_dir: Path) -> list[str]:
             "lmcache.mp.host": f"tcp://{args.lmcache_connect_host}",
             "lmcache.mp.port": args.lmcache_mp_port,
             "lmcache.mp.mq_timeout": args.lmcache_mq_timeout_s,
+            "lmcache.mp.policy_optimizations": args.policy_optimizations,
         },
     }
     cmd = [
@@ -3146,14 +3176,42 @@ def load_tokenizer_for_counting(model_dir: Path, trust_remote_code: bool) -> Any
     )
 
 
+def compiler_cache_environment(env: dict[str, str], cache_root: Path, engine: str) -> dict[str, str]:
+    """Each scenario starts with empty compiler caches, including AOT/startup plans."""
+    cache_root.mkdir(parents=True, exist_ok=True)
+    controls = {
+        "TORCHINDUCTOR_CACHE_DIR": str(cache_root / "inductor"),
+        "TRITON_CACHE_DIR": str(cache_root / "triton"),
+    }
+    if engine == "vllm":
+        previous_root = Path(env.get("VLLM_CACHE_ROOT", str(
+            Path(env.get("XDG_CACHE_HOME", "~/.cache")).expanduser() / "vllm"))).expanduser()
+        # Model/assets caches are not compilation state; keep their existing location.
+        controls["VLLM_ASSETS_CACHE"] = env.get("VLLM_ASSETS_CACHE", str(previous_root / "assets"))
+        controls["VLLM_CACHE_ROOT"] = str(cache_root / "vllm")
+    for key, value in controls.items():
+        if key != "VLLM_ASSETS_CACHE":
+            Path(value).mkdir(parents=True, exist_ok=True)
+    return controls
+
+
 def start_engine_services(
     args: argparse.Namespace, *, engine: Engine, scenario: Scenario,
     model_dir: Path, scenario_dir: Path, logs_dir: Path, tmp_dir: Path, l2_path: Path,
     owned_processes: list[tuple[str, ManagedProcess | None]] | None = None,
 ) -> tuple[ManagedProcess, ManagedProcess, dict[str, Any]]:
     """Start one pair, with at most one explicit auto-chunk alignment restart."""
+    # Each scenario negotiates independently; paired standalone runs must not
+    # give only the second variant a pre-resolved chunk and a different startup.
+    args.lmcache_chunk_size = (256 if args.requested_lmcache_chunk_size == "auto"
+                              else args.requested_lmcache_chunk_size)
+    args._chunk_negotiated = False
+    cache_controls = compiler_cache_environment(os.environ, tmp_dir / "compiler_cache", engine)
     startup: dict[str, Any] = {
         "cache_policy": "native_cooperation",
+        "policy_optimizations": args.policy_optimizations,
+        "compiler_cache_policy": "isolated_empty_per_scenario",
+        "compiler_cache_environment": cache_controls,
         "model_profile": model_profile(model_dir),
         "requested_lmcache_chunk_size": args.requested_lmcache_chunk_size,
         "attempts": [],
@@ -3166,6 +3224,7 @@ def start_engine_services(
         startup["attempts"].append(record)
         try:
             env = os.environ.copy()
+            env.update(cache_controls)
             env.setdefault("PYTHONHASHSEED", "0")
             if args.cuda_visible_devices:
                 env["CUDA_VISIBLE_DEVICES"] = args.cuda_visible_devices
@@ -3173,6 +3232,7 @@ def start_engine_services(
                 # Used once after warmup, never to clear cache during measurement.
                 env["VLLM_SERVER_DEV_MODE"] = "1"
             lmcache_env = make_lmcache_env(args, tmp_dir / f"attempt-{attempt + 1}")
+            lmcache_env.update(cache_controls)
             if args.cuda_visible_devices:
                 lmcache_env["CUDA_VISIBLE_DEVICES"] = args.cuda_visible_devices
             lmcache_cmd = build_lmcache_mp_command(
@@ -3251,7 +3311,8 @@ def input_reference_path(args: argparse.Namespace, output_dir: Path) -> Path:
 def input_preparation_signature(args: argparse.Namespace) -> dict[str, Any]:
     names = {"engine", "model_name", "served_model_name", "model_dir", "dataset_root", "dataset_repo",
              "dataset_split", "dataset_path", "dataset_config", "disable_dataset_shuffle",
-             "data_source", "workload", "seed", "sample_limit",
+             "data_source", "workload", "seed", "sample_limit", "row_offset", "temperature", "stream",
+             "server_extra_args", "tensor_parallel_size", "enforce_eager",
              "max_input_tokens", "min_input_tokens", "max_tokens", "max_model_len",
              "context_window_limit", "chat_template_margin_tokens", "request_concurrency",
              "trust_remote_code", "source_manifest"}
@@ -3334,7 +3395,7 @@ def calibrate_engine_inputs(
                         record, messages=observation.payload["messages"],
                         input_tokens=ready.input_tokens, local_input_tokens=observation.local_count,
                         request_sha256=ready.request_sha256, server_token_sha256=ready.server_token_sha256,
-                        prepared_request=ready, previous_request_shared_tokens=shared,
+                        request_body_sha256=ready.request_body_sha256, prepared_request=ready, previous_request_shared_tokens=shared,
                         chunk_aligned_shared_tokens=None if shared is None else
                         shared // args.lmcache_chunk_size * args.lmcache_chunk_size,
                     ))
@@ -3423,12 +3484,20 @@ def run_engine_scenario(
     scenario_manifest: dict[str, Any] | None = None
     owned_processes: list[tuple[str, ManagedProcess | None]] = []
     progress: dict[str, Any] = {"stage": "startup", "persisted_request_count": 0}
+    audit: RuntimeLogAudit | None = None
+    measurement_started = False
+    validity: dict[str, Any] = {
+        "schema_version": 1, "valid": False, "measurement_complete": False,
+        "measurement_runtime_error_count": 0, "errors": [],
+    }
 
     try:
         lmcache_proc, engine_proc, startup = start_engine_services(
             args, engine=engine, scenario=scenario, model_dir=model_dir,
             scenario_dir=scenario_dir, logs_dir=logs_dir, tmp_dir=tmp_dir, l2_path=l2_path,
             owned_processes=owned_processes)
+        audit = RuntimeLogAudit({"lmcache": lmcache_proc.log_path, engine: engine_proc.log_path})
+        audit.check("premeasurement")
         settle_options = {"process": lmcache_proc,
                           "diagnostics_path": scenario_dir / "storage_status.jsonl"}
 
@@ -3458,6 +3527,8 @@ def run_engine_scenario(
         write_json(scenario_dir / "engine_warmup_cache.json", engine_warmup_cleanup)
         engine_kv_capacity = read_engine_kv_capacity(args, engine)
         write_json(scenario_dir / "engine_kv_capacity.json", engine_kv_capacity)
+        # Capacity is evidence for interpretation, never a pass/fail condition.
+        validity["gpu_capacity_record"] = "engine_kv_capacity.json"
 
         all_iter: list[IterationMetric] = []
         all_req: list[RequestMetric] = []
@@ -3468,6 +3539,9 @@ def run_engine_scenario(
             iteration=0,
             status=warmup_cleanup.status,
         )
+        observed_policy = warmup_cleanup.status.get("storage_manager", {}).get("policy_optimizations")
+        if type(observed_policy) is not bool or observed_policy != args.policy_optimizations:
+            raise BenchmarkValidityError("LMCache policy_optimizations does not match the benchmark configuration")
         validate_cold_storage_baseline(warmup_cleanup.status)
         previous_lmcache_status = warmup_cleanup.status
         lookup_metrics_path = scenario_dir / "lookup_metrics.jsonl"
@@ -3650,7 +3724,11 @@ def run_engine_scenario(
                                              "recorded_at_unix_ns": time.time_ns(),
                                              "status": status}, ensure_ascii=False) + "\n")
                 previous_lmcache_status = status
+            if settle_after:
+                audit.check("measurement")
 
+        audit.check("premeasurement")
+        measurement_started = True
         if args.workload == "long-doc-qa":
             if not fill_prompts:
                 raise RuntimeError(
@@ -3693,12 +3771,15 @@ def run_engine_scenario(
         else:  # pragma: no cover
             raise ValueError(f"Unsupported workload: {args.workload}")
 
+        audit.check("measurement")
+        validity["measurement_complete"] = True
         storage_mode: StorageMode = (
             "quiescent" if args.workload == "long-doc-qa" else "continuous"
         )
         scenario_manifest = {
             "startup": startup,
             "engine_cache_policy": "native_cooperation",
+            "policy_optimizations": args.policy_optimizations,
             "input_tokenization": path_for_record(scenario_dir / "input_tokenization.json"),
             "actual_input_peak_tokens": args.actual_input_peak_tokens,
             "engine_warmup_cache_cleanup": engine_warmup_cleanup,
@@ -3722,15 +3803,16 @@ def run_engine_scenario(
             "engine_warmup_below_lmcache_chunk": True,
             "engine_warmup_l1_cleared": True,
             "fill_prompt_count": len(fill_prompts),
-            "lmcache_log": path_for_record(logs_dir / "lmcache.log")
+            "lmcache_log": path_for_record(lmcache_proc.log_path)
             if lmcache_proc is not None
             else None,
-            "engine_log": path_for_record(logs_dir / f"{engine}.log"),
+            "engine_log": path_for_record(engine_proc.log_path),
             "l2_path": path_for_record(l2_path),
             "l2_fs_cleaned": False,
         }
         return all_iter, all_req, scenario_manifest
     except BaseException as error:
+        validity["errors"].append({"stage": progress["stage"], "source": "benchmark", "message": str(error)})
         failure = {"scenario": scenario, "engine": engine,
                    "token_pair_label": args.token_pair_label,
                    "recorded_at_unix_ns": time.time_ns(), **progress,
@@ -3744,16 +3826,38 @@ def run_engine_scenario(
                   file=sys.stderr)
         raise
     finally:
+        if audit is not None:
+            try:
+                audit.scan("measurement" if measurement_started else "premeasurement", final=True)
+            except Exception as error:
+                validity["errors"].append({"stage": "log_validation", "source": "benchmark", "message": str(error)})
         # The registry also retains handles from partially failed startup attempts.
         owned_processes.extend([("lmcache", lmcache_proc), (engine, engine_proc)])
         cleanup = cleanup_engine_scenario(
             owned_processes, scenario_dir=scenario_dir, l2_path=l2_path,
-            keep_l2=args.keep_lmcache_l2_fs)
+            keep_l2=args.keep_lmcache_l2_fs, compiler_cache=tmp_dir / "compiler_cache")
+        if audit is not None:
+            try:
+                audit.scan("shutdown", final=True)
+            except Exception as error:
+                validity["shutdown_log_error"] = str(error)
+            validity["errors"].extend(e for e in audit.errors if e["stage"] != "shutdown")
+            validity["shutdown_errors"] = [e for e in audit.errors if e["stage"] == "shutdown"]
+            validity["measurement_runtime_error_count"] = sum(e["stage"] == "measurement" for e in audit.errors)
+        validity["cleanup_complete"] = cleanup["complete"]
+        validity["valid"] = (validity["measurement_complete"] and cleanup["complete"] and not validity["errors"])
+        write_json(scenario_dir / "validity.json", validity)
         if scenario_manifest is not None:
+            scenario_manifest["validity"] = validity
             scenario_manifest["cleanup"] = cleanup
             scenario_manifest["l2_fs_cleaned"] = cleanup["l2_status"] == "removed"
             if not cleanup["complete"]:
                 scenario_manifest["l2_fs_cleanup_error"] = "; ".join(cleanup["errors"])
+            if validity["errors"]:
+                failure = {"scenario": scenario, "engine": engine, "stage": "final_validation",
+                           "error": validity["errors"][0]["message"], "committed_window_valid": False}
+                write_json(scenario_dir / "failure.json", failure)
+                raise BenchmarkValidityError(failure["error"])
 
 
 def add_common_args(
@@ -3764,6 +3868,8 @@ def add_common_args(
     context_flag = "--max-model-len" if engine == "vllm" else "--context-length"
     tp_flag = "--tensor-parallel-size" if engine == "vllm" else "--tp-size"
     hidden = {"help": argparse.SUPPRESS}
+    parser.add_argument("--policy-optimizations", action=argparse.BooleanOptionalAction,
+                        default=False, help="Opt into project policy ablations for both raw and TLRC")
     parser.add_argument("--model-name", type=str, default=DEFAULT_MODEL_NAME)
     parser.add_argument("--input-tokenization-reference", type=str, default=None,
                         help="Shared immutable input fingerprints for paired serving runs")
@@ -4079,7 +4185,7 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
                 ],
                 "prompts": [prompt_record_for_manifest(prompt) for prompt in prompts],
                 "mrc_prompts": [prompt_record_for_manifest(prompt) for batch in (mrc_batches or []) for prompt in batch],
-                "input_preparation_version": 4,
+                "input_preparation_version": 5,
                 "length_policy": ("longest complete record; last measured turns" if runtime_args.data_source == "sharegpt" else
                                   "synthetic budget fitting" if runtime_args.data_source == "synthetic" else
                                   "shortest/fixed original record; prefix-crop only overflow" if runtime_args.data_source == "scbench" else

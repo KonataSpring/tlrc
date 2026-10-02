@@ -4,10 +4,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 from pathlib import Path
-import tempfile
 from typing import Any, Callable, Sequence
+
+from common.record_io import publish_json_once
 
 
 class PromptTokenMismatch(RuntimeError):
@@ -25,50 +25,53 @@ def json_hash(value: Any) -> str:
     ).encode("utf-8")).hexdigest()
 
 
-def read_input_reference(path: Path) -> dict | None:
-    if not path.exists():
-        return None
-    reference = json.loads(path.read_text(encoding="utf-8"))
-    if (reference.get("schema") != 2 or not isinstance(reference.get("trace"), dict)
+def _validate_input_reference(reference: Any, path: Path) -> dict:
+    if (not isinstance(reference, dict) or reference.get("schema") != 3
+            or not isinstance(reference.get("requests"), list)
+            or any(not isinstance(request, dict)
+                   or not isinstance(request.get("request_body_sha256"), str)
+                   or len(request["request_body_sha256"]) != 64
+                   or any(c not in "0123456789abcdef" for c in request["request_body_sha256"])
+                   for request in reference["requests"])
+            or not isinstance(reference.get("trace"), dict)
             or reference.get("trace_sha256") != json_hash(reference["trace"])):
         raise PromptTokenMismatch(f"Invalid prepared-input reference: {path}; use a new run ID")
     return reference
+
+
+def read_input_reference(path: Path) -> dict | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+        return _validate_input_reference(json.loads(text), path)
+    except FileNotFoundError:
+        return None
+    except ValueError as error:
+        raise PromptTokenMismatch(
+            f"Invalid prepared-input reference: {path}; use a new run ID"
+        ) from error
 
 
 def verify_input_reference(path: Path, records: Sequence[Any], trace: dict) -> None:
     """Publish a prepared trace once; paired workers validate final fingerprints."""
     requests = [
         {"prompt_id": p.prompt_id, "request_sha256": p.request_sha256,
+         "request_body_sha256": p.request_body_sha256,
          "token_sha256": p.server_token_sha256, "input_tokens": p.input_tokens}
         for p in records
     ]
 
     def compare(reference: dict) -> None:
-        if reference["requests"] != requests:
+        if _validate_input_reference(reference, path)["requests"] != requests:
             raise PromptTokenMismatch(f"Paired benchmark inputs differ from {path}")
 
-    existing = read_input_reference(path)
-    if existing is not None:
-        compare(existing)
-        return
-    expected = {"schema": 2, "requests": requests, "trace": trace,
+    expected = {"schema": 3, "requests": requests, "trace": trace,
                 "trace_sha256": json_hash(trace)}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-                                         dir=path.parent, delete=False) as handle:
-            temporary = Path(handle.name)
-            json.dump(expected, handle, ensure_ascii=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
-            compare(read_input_reference(path))
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        publish_json_once(path, expected, compare)
+    except ValueError as error:
+        raise PromptTokenMismatch(
+            f"Invalid prepared-input reference: {path}; use a new run ID"
+        ) from error
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,7 @@ class PreparedChatRequest:
     parameters: tuple[str, int, float, bool, int]
     input_tokens: int
     request_sha256: str
+    request_body_sha256: str
     server_token_sha256: str
     input_trace_sha256: str
 
@@ -96,11 +100,13 @@ class TokenObservation:
                    "stream": stream, "seed": seed}
         if stream:
             payload["stream_options"] = {"include_usage": True}
+        body = json.dumps(payload).encode("utf-8")
         return PreparedChatRequest(
-            body=json.dumps(payload).encode("utf-8"),
+            body=body,
             parameters=(payload["model"], max_tokens, temperature, stream, seed),
             input_tokens=len(self.ids),
             request_sha256=self.diagnostics["request_sha256"],
+            request_body_sha256=hashlib.sha256(body).hexdigest(),
             server_token_sha256=self.diagnostics["server_token_sha256"],
             input_trace_sha256=hashlib.sha256(
                 json.dumps(payload["messages"], sort_keys=True).encode()

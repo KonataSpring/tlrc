@@ -26,17 +26,32 @@ prepared traces, fail-fast request handling and service/L2 cleanup. Request
 bodies and fingerprints are prepared before measurement. Each new serving
 instance checks final inputs; only overflowing groups are refitted locally. Its
 `input_tokenization.json` records local/server differences before measurement.
-Use a new run ID for existing results without server-tokenized references;
-`--resume` requires schema-2 prepared-trace references for completed cases. CPU-only sample
+The runner isolates per-scenario compiler caches and records actual GPU KV
+capacity; unequal capacity does not stop either variant. The paired summary
+retains timings and reports capacity/output-work differences. `validity.json`
+separates measurement errors from startup negotiation and shutdown diagnostics.
+Use a new run ID for existing results without supported server-tokenized references;
+`--resume` requires schema-3 prepared-trace references for completed cases. CPU-only sample
 preparation remains an initial selection step; serving preflight checks the
 actual renderer and context window without replacing selected real-data IDs.
 
-The default selection is **4 models x 5 workloads x 2 pressure levels = 40
+The diagnostic always compares **native decisions and project-policy
+optimizations**, regardless of the matrix's single-policy default. Baseline and
+TLRC receive the same setting within each pair. Policy values participate in
+case IDs, result records and paired summaries, so the two policies cannot be
+mixed during aggregation or resume. The helper delegates this expansion through
+the shared runner's `--policy-ablation` option.
+
+The selection is **2 models x 5 workloads x 2 pressure levels x 2 policies = 40
 conditions**. Each condition runs both raw baseline and TLRC, so there are
 **80 E2E cases**, each retaining the configured three passes. Only independent
 repeat 1 is selected. The five workloads are synthetic long-document QA,
 synthetic multi-round chat, SCBench QA, LongBench QA and ShareGPT chat.
-All four models come from `benchmarks/configs/matrix_config.json`.
+The models are `Qwen/Qwen3.5-9B`, then `google/gemma-4-E4B-it`, using their
+profiles from `benchmarks/configs/matrix_config.json`. Within each model, cases
+follow capacity, workload and policy order (native, optimized); each policy
+runs baseline followed by TLRC. Each model has 40 cases. Single-policy checks
+or other model selections use the formal matrix runner.
 
 Pressure means **CPU L1 capacity pressure**: the smallest configured capacity
 (16 GiB by default) is the high-pressure endpoint, and the largest (80 GiB) is
@@ -62,7 +77,7 @@ Changing concurrency changes case identities; use a new run ID rather than
 resuming a run with different settings. The selection remains 40 conditions /
 80 paired cases.
 
-Prepare all four local models, datasets and fixed sample manifests as described
+Prepare these two local models, datasets and fixed sample manifests as described
 below. Select the installed serving environment; the default engine is vLLM.
 From the workspace root:
 
@@ -79,14 +94,6 @@ export PYTHON_BIN=/opt/venvs/vllm/bin/python
 # After resolving a failure, resume with the same settings and input files.
 "$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py --run-id e2e_diagnostic --resume
 
-# Start at Qwen 9B and include subsequent models in matrix configuration order.
-# Use a separate result directory when evaluating updated code or an image.
-"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py \
-  --start-model Qwen/Qwen3.5-9B --run-id e2e_diagnostic_from_9b
-
-# Resume that selection with the same code/image, settings and input files.
-"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py \
-  --start-model Qwen/Qwen3.5-9B --run-id e2e_diagnostic_from_9b --resume
 ```
 
 For native installation, replace `PYTHON_BIN` with the Python executable from
@@ -97,8 +104,8 @@ one invocation runs one engine. `VLLM_PYTHON` / `SGLANG_PYTHON`, when set, selec
 the worker interpreter as in the main runner.
 
 Use `--config` for per-model engine settings, including native TP and GPU memory
-options, and `--gpu` to select the first logical GPU. The helper requires four
-distinct models and two distinct capacity endpoints. It does not reduce prompt
+options, and `--gpu` to select the first logical GPU. The helper requires both
+named models and two distinct capacity endpoints. It does not reduce prompt
 length or concurrency after a failure. `--continue-on-error` continues ordinary
 case failures; fatal GPU errors still stop through the main runner's checks.
 Incomplete service or cache cleanup also stops the sweep, even with
@@ -112,22 +119,17 @@ E2E runners accept the same option. Collection is outside the measured window.
 Per-scenario `lookup_metrics.jsonl` records each attempt and its failure reason;
 `lookup_metrics-<capture_id>.prom` retains the last available response. Missing
 counts remain unavailable and fail acceptance; completed requests and cleanup
-records are still preserved. Resume requires unchanged recorded settings.
+records are still preserved. Resume requires matching settings, source/runtime
+identity, supported input references and intact completion receipts.
 
-`--start-model` selects a suffix of the configured model order without changing
-the full diagnostic definition. With the supplied matrix, starting at
-`Qwen/Qwen3.5-9B` runs Qwen 9B, Gemma E4B and Gemma 12B: **30 conditions / 60
-baseline-and-TLRC cases**. Each model keeps all five workloads, both L1 capacity
-endpoints and three passes. Qwen 4B is skipped only for that invocation. Resume
-requires the same model selection; use a new run ID after changing code or the
+Resume requires the same selection; use a new run ID after changing code or the
 container image so completed results from another version are not silently reused.
 
 The selected configuration is saved as
 `BM_results/<run_id>.diagnostic.json`; cases, service logs, request records,
 telemetry and summaries are under `BM_results/<run_id>/`. The default stops at
 the first failed case and returns the main runner's exit status. All selected
-cases must complete before treating that selection as passed (80 by default,
-60 when starting at Qwen 9B); completed requests alone
+80 cases must complete before treating the diagnostic as passed; completed requests alone
 do not establish that compressed restores occurred. Inspect the TLRC decode
 counters and GPU/LMCache hit counters to identify the exercised paths. Passing
 this subset does not establish acceptance of the remaining full-sweep cases.

@@ -494,6 +494,20 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         assert vllm_config.kv_transfer_config is not None
 
+        self._policy_optimizations = (
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "lmcache.mp.policy_optimizations", False
+            )
+        )
+        if type(self._policy_optimizations) is not bool:
+            raise ValueError("lmcache.mp.policy_optimizations must be a boolean")
+        self._eager_prefetch = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "lmcache.mp.eager_prefetch", False
+            )
+        )
+        logger.info("Project policy optimizations: %s", self._policy_optimizations)
+
         # Multi-server: prefer lmcache.mp.server_urls (list or comma-separated
         # string) over the single-server lmcache.mp.host / lmcache.mp.port.
         server_urls_cfg = vllm_config.kv_transfer_config.get_from_extra_config(
@@ -1046,11 +1060,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             tracker.state = LMCacheMPRequestState.BYPASS_LMCACHE
             return 0, False
 
-        lookup_alignment = math.lcm(
-            self._hit_alignment_tokens,
-            self.scheduler_adapter.lmcache_tokens_per_chunk,
-        )
-        gpu_prefix = num_computed_tokens // lookup_alignment * lookup_alignment
+        gpu_prefix = 0
+        if self._policy_optimizations:
+            lookup_alignment = math.lcm(
+                self._hit_alignment_tokens,
+                self.scheduler_adapter.lmcache_tokens_per_chunk,
+            )
+            gpu_prefix = num_computed_tokens // lookup_alignment * lookup_alignment
         # Preserve engine-hit reporting even when no external chunk is needed.
         tracker.num_vllm_hit_tokens = (
             num_computed_tokens
@@ -1110,6 +1126,18 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             "vLLM hit is: %d, Need to load is %d", num_computed_tokens, need_to_load
         )
         return need_to_load, need_to_load > 0
+
+    def on_new_request(self, request: "Request") -> None:
+        """Honor native eager lookup; optimized lookup waits for GPU coverage."""
+        if self._policy_optimizations or self.role != KVConnectorRole.SCHEDULER:
+            return
+        if not self._eager_prefetch or request.resumable:
+            return
+        tracker = self._get_or_create_request_tracker(request)
+        self.scheduler_adapter.maybe_submit_lookup_request(
+            request.request_id, token_ids=tracker.get_token_ids(),
+            cache_salt=tracker.cache_salt, request_configs=tracker.request_configs,
+        )
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int

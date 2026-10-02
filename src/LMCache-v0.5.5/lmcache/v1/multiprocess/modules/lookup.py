@@ -39,6 +39,8 @@ def resolve_prefetched_obj_keys(
     ``key.worker_id=None`` resolves every KV rank for scheduler-owned cleanup.
     A worker-specific key resolves only that worker's shard (or one MLA reader
     share), which is required for per-instance RETRIEVE failure cleanup.
+    Release includes the chunk containing ``start`` but excludes an incomplete
+    chunk at ``end``, intersected with the actual lookup's lock domain.
     """
     session = ctx.session_manager.get(key.request_id)
     if session is None:
@@ -46,12 +48,19 @@ def resolve_prefetched_obj_keys(
     lookup_key = session.lookup_ipc_key
     if lookup_key is None:
         return []
-    key = replace(
-        key, start=max(key.start, lookup_key.start),
-        end=min(key.end, lookup_key.end),
-    )
-    if key.start >= key.end:
+    if key.start < 0 or key.end < key.start:
+        raise ValueError("Release range must satisfy 0 <= start <= end")
+    if key.start == key.end:
         return []
+    chunk_size = ctx.chunk_size
+    start = max(key.start - key.start % chunk_size, lookup_key.start)
+    end = min(key.end, lookup_key.end, len(key.token_ids))
+    # A GPU-covered prefix can end inside a cache chunk. That chunk is still
+    # needed by RETRIEVE; never round its end up or relax Session's hash checks.
+    end -= end % chunk_size
+    if start >= end:
+        return []
+    key = replace(key, start=start, end=end)
     chunk_hashes = [
         TokenHasher.hash_to_bytes(h)
         for h in session.get_hashes(key.start, key.end, token_ids=key.token_ids)
@@ -505,8 +514,9 @@ class LookupModule:
 
         Hashes are computed only for chunks in ``[start, end)`` to avoid
         unnecessary work on tokens outside that range.
-        ``start`` and ``end`` must be aligned to ``chunk_size``; it is the
-        caller's responsibility to align the boundaries as desired.
+        The chunk containing ``start`` is included; an incomplete chunk at
+        ``end`` is retained for retrieve. Resolution intersects those boundaries
+        with the recorded lookup before using the strict session hash interface.
 
         Only the keys the prefetch actually read-locked are released.
 

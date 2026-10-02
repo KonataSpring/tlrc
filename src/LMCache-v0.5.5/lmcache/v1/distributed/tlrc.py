@@ -36,7 +36,12 @@ class StoreBatchState:
 
 class TlrcBridge:
     """One object per codec call, using the host's current CUDA stream."""
-    def __init__(self, options: dict[str, object]) -> None:
+    def __init__(
+        self, options: dict[str, object], *, policy_optimizations: bool = False,
+    ) -> None:
+        if type(policy_optimizations) is not bool:
+            raise ValueError("policy_optimizations must be a boolean")
+        self._policy_optimizations = policy_optimizations
         module = import_module("tlrc.integrations.lmcache.codec")
         self._codec = module.create_tlrc_blob_codec(options)
         self._lock = threading.Lock()
@@ -64,7 +69,7 @@ class TlrcBridge:
 
     def should_encode(self, key: Any, manager: Any, batch: StoreBatchState) -> bool:
         """Check before gather/encode; actual reservation still arbitrates races."""
-        if batch.capacity_exhausted:
+        if self._policy_optimizations and batch.capacity_exhausted:
             batch.skipped_capacity += 1
             return False
         if not manager.is_new_write_candidate(key):
