@@ -33,7 +33,14 @@
     },
     "run_repeats": 3,
     "passes": 3,
-    "sample_limit": 8,
+    "workset_profiles": {
+      "Qwen/Qwen3.5-4B": {"sample_limit": 18, "workset_min_tokens": 1760000, "hot_source_count": 2},
+      "Qwen/Qwen3.5-9B": {"sample_limit": 14, "workset_min_tokens": 1310000, "hot_source_count": 1},
+      "google/gemma-4-E4B-it": {"sample_limit": 22, "workset_min_tokens": 2170000, "hot_source_count": 2},
+      "google/gemma-4-12B-it": {"sample_limit": 10, "workset_min_tokens": 960000, "hot_source_count": 1}
+    },
+    "workset_max_sources": 4096,
+    "cold_requests_per_hot": 3,
     "synthetic_input_tokens": 102400,
     "synthetic_min_input_tokens": 100352,
     "longbench_target_tokens": 102400,
@@ -43,10 +50,10 @@
       "scbench_qa_eng", "scbench_qa_chn", "scbench_choice_eng", "scbench_many_shot",
       "scbench_summary", "scbench_mf", "scbench_summary_with_needles", "scbench_repoqa_and_kv"
     ],
-    "scbench_samples_per_config": 1,
+    "scbench_samples_per_config": 2,
     "scbench_overflow_body_tokens": 102400,
     "scbench_source_ids": [],
-    "source_manifest_root": "BM_results/e2e_inputs_long",
+    "source_manifest_root": "BM_results/e2e_inputs_workset",
     "queries_per_document": 2,
     "max_queries_per_document": 4,
     "mrc_rounds": 3,

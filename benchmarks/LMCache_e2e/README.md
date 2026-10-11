@@ -25,6 +25,10 @@ cd <workspace>
 # Preview only: no CUDA, model imports, servers, or result directories.
 bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "${ENGINE:-vllm}" --dry-run
 
+# Coverage diagnostic: all four models, five workloads, native decisions, 40 cases.
+"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py --engine "${ENGINE:-vllm}" \
+  --run-id serving_workset_diagnostic
+
 # First paired SCBench run: one model/capacity, one clean restart per variant.
 "$PYTHON_BIN" benchmarks/common/run_matrix.py --engine "${ENGINE:-vllm}" --groups e2e --sources scbench \
   --models Qwen/Qwen3.5-4B --l1-budgets-gib 16 --run-repeats 1 --run-id scbench_initial
@@ -33,10 +37,12 @@ bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "${ENGINE:-vllm}" --dry-r
 bash benchmarks/LMCache_e2e/run_synthetic.sh --engine "${ENGINE:-vllm}" --run-id synthetic_main
 
 # Default: main + retention, deduplicated (1,140 runs across five capacities).
-bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "${ENGINE:-vllm}" --run-id serving_main
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "${ENGINE:-vllm}" \
+  --run-id serving_workset_main --no-policy-optimizations
 
 # Resume repeats the same run-id and configuration.
-bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "${ENGINE:-vllm}" --run-id serving_main --resume
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "${ENGINE:-vllm}" \
+  --run-id serving_workset_main --no-policy-optimizations --resume
 
 # Retention-only diagnostic; already included above, do not rerun by default.
 "$PYTHON_BIN" benchmarks/common/run_matrix.py --engine "${ENGINE:-vllm}" --groups e2e-retention \
@@ -123,17 +129,42 @@ ShareGPT remains unpadded real interaction data, with actual lengths recorded.
 
 Use [prepare_e2e_samples.py](../helper/prepare_e2e_samples.py) with local model
 tokenizers before real-data runs. The matrix reads the resulting source manifests
-from source_manifest_root (default BM_results/e2e_inputs_long); it does not resample
+from source_manifest_root (default BM_results/e2e_inputs_workset); it does not resample
 inside each baseline/TLRC/capacity run. Lists are fixed per model/tokenizer, not
 assumed identical across different tokenizers. Changed selection settings require
 a new manifest directory. Missing manifests fail before server startup.
-Source manifests require schema v3. Loading checks tokenizer class, selection
-settings, source IDs and token lengths; it does not hash tokenizer/template
+Source manifests require schema v4. Loading checks tokenizer class, selection
+settings, unique source IDs/content, token lengths and the fixed workset budget;
+it does not hash tokenizer/template
 assets. Each model has its own prepared inputs and source manifest.
 A manifest directory represents one selection configuration.
 
-SCBench covers all 12 task types, selecting the shortest original body
-from each task, for 12 records in total. Tasks have equal quotas; an absent
+The fixed model-specific worksets are:
+
+| Model | Minimum documents/sessions | Minimum reusable tokens | Hot QA documents |
+| --- | ---: | ---: | ---: |
+| Qwen3.5-4B | 18 | 1,760,000 | 2 |
+| Qwen3.5-9B | 14 | 1,310,000 | 1 |
+| Gemma E4B | 22 | 2,170,000 | 2 |
+| Gemma 12B | 10 | 960,000 | 1 |
+
+These targets describe input scale, not GPU memory reservations or guaranteed
+cache misses. QA counts distinct document-body tokens; chat counts the first
+request of each distinct session once. Offline preparation increases the selected
+source count, bounded by `workset_max_sources=4096`, until both its count floor
+and token floor are satisfied. Insufficient eligible data causes an explicit
+error. No duplicate source, padding or measured cache-feedback loop fills a deficit.
+Workset profiles live in `e2e.workset_profiles`, independently of engine settings.
+Direct runners expose `--workset-min-tokens`, `--workset-max-sources`,
+`--hot-source-count` and `--cold-requests-per-hot`; `--sample-limit` is a source
+minimum with a nonzero token target and an exact count when the target is zero.
+Hot/cold interleaving requires QA with tile ordering; chat uses zero hot sources
+and its named session scheduler. Changed selection or access settings require
+new manifests and a new run ID.
+
+SCBench covers all 12 task types, starting with two shortest original bodies
+from each task, for at least 24 records. It increases all task quotas together
+until the model's token target is met. Tasks have equal quotas; an absent
 task cannot be replaced by another task's extra record. Lengths are
 measured with each model's tokenizer, so selected IDs may differ across models.
 Only when a selected record's full request exceeds the input budget is its body
@@ -141,8 +172,9 @@ prefix shortened to at most 100K (102,400) tokens. Questions/options are preserv
 and the final full requests are checked again. Fitting records stay unchanged,
 even if their bodies exceed 100K; short records are not padded. Set
 --scbench-overflow-body-tokens to change this target, or 0 to reject overflow.
-LongBench-v2 selects eight complete document bodies nearest 100K (102,400)
-tokens, subject to every full request fitting the context ceiling. LongBench
+LongBench-v2 ranks complete document bodies nearest 100K (102,400)
+tokens and takes the smallest ranked prefix meeting both workset floors,
+subject to every full request fitting the context ceiling. LongBench
 documents are neither cropped nor padded to fill quotas.
 SCBench is a task collection containing real and synthetic tasks, not uniformly
 real-world prose. Questions/options come from task fields, never task labels or
@@ -151,12 +183,23 @@ storage-system behavior, not official full-document task accuracy.
 
 Fill and every question use the identical prepared document body. Questions,
 choices, chat template, output budget and safety margin count toward the window.
-ShareGPT selects the eight longest eligible conversations by final measured input
-length. The last three user turns are measured; all preceding original pairs form
+ShareGPT ranks eligible conversations by final measured input length and expands
+the selection until the sum of first-request lengths meets the workset token
+target and the source minimum is met. The last three user turns are measured;
+all preceding original pairs form
 the initial history. Earlier reference answers, not generated answers, are replayed
 so variants see identical requests. Over-budget conversations are excluded, not
 truncated/repeated. The downloaded split records are complete as provided, not
 reconstructed unsplit conversations. Insufficient eligible counts fail explicitly.
+
+QA fills cold documents first and hot documents last. Reuse keeps the cold
+documents in question-major round-robin order and inserts one hot request before
+every three cold requests. Hot sources and their question rotation are fixed;
+repeated visits receive distinct prompt IDs and remain measured work. This
+preserves a frequently accessed GPU-local set while increasing the cold set's
+reuse distance. GPU prefix caching stays enabled and no GPU cache is cleared
+during measurement. Chat expands the distinct session pool with the existing
+round_robin, session_burst and zipf schedules and unchanged concurrency.
 
 Request rows and manifests record input_preparation, source_text_tokens,
 retained_text_tokens and actual full input_tokens. For documents, text tokens
@@ -198,7 +241,11 @@ are compared, never overwritten. Previously created files keep their existing
 ownership and permissions.
 Use a new run ID when changing inputs/settings or when results lack a supported
 reference; resume validates references before skipping completed cases. All
-paired variants use identical final requests. Chat rows also record history_turns and source_round_index.
+paired variants use identical final requests. The certified trace is also shared
+across L1 capacities, repeats, retention and project-policy settings within a run;
+these settings do not create a separate input identity. Chat rows also record
+history_turns and source_round_index. QA rows record input_group_id, workset_role
+and source_query_index so repeated hot visits can be distinguished from cold work.
 
 The default shell entrypoint selects e2e + e2e-retention: 1,140 unique runs and
 3,420 pass-level rows if all runs complete. Main contributes 1,080 retain-off
@@ -250,8 +297,9 @@ applies to baseline and TLRC and participates in case IDs, manifests and pairing
 request/iteration records and pair summaries retain it. The switch selects a
 mode without doubling the sweep. The matrix also accepts `--policy-ablation`
 to run both modes; it is mutually exclusive with the single-policy switch.
-The helper diagnostic always uses both modes for Qwen 9B and Gemma E4B (80 cases
-total). For separate formal runs, use separate run IDs for the two modes:
+The helper diagnostic uses native decisions for all four models at the largest
+configured CPU L1 capacity, one repeat and round_robin chat (40 cases total).
+For separate formal runs, use separate run IDs for the two modes:
 
 ```bash
 bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --run-id serving_native --no-policy-optimizations
@@ -367,32 +415,35 @@ configuration and still requires its own model/connector validation.
 
 ## Sample and Request Counts
 
-The default target is 12 SCBench records (one per task), otherwise eight source
-documents/conversations per run. Three
-independent restarts repeat the same source selection and seed; they do not
-triple the number of independent documents. The table assumes all requested
-sources are usable, no prompt filtering and successful requests, and excludes warmup.
+Source counts follow the model's fixed workset profile and prepared manifest;
+SCBench additionally requires balanced task quotas. Three independent restarts
+repeat the same source selection and seed; they do not triple the number of
+independent documents. Let `N` be the selected source count, `H` the hot QA
+source count and `C` the total cold-question requests in one reuse pass. With
+the default one hot request per three cold requests, each reuse pass contains
+`C + ceil(C / 3)` requests. Counts exclude warmup and assume successful requests.
 
 | Workload | Measured protocol per restart and variant | Requests per run |
 | --- | --- | ---: |
-| Synthetic long-doc QA | Eight document fills + two reuse passes, two queries/document/pass | 40 |
-| Synthetic multi-round chat | Eight sessions x three rounds x three passes, for each schedule | 72 |
-| SCBench | Twelve record fills + two reuse passes, four queries/record/pass | 108 |
-| LongBench-v2 | Eight document fills + two reuse passes, two queries/document/pass | 40 |
-| ShareGPT | Eight sessions x three rounds x three passes, for each schedule | 72 |
-| Synthetic retention | Eight document fills + two reuse passes, two queries/document/pass | 40 |
+| Synthetic long-doc QA | `N` fills + two reuse passes; `C = 2 * (N-H)` | `N + 2 * (C + ceil(C/3))` |
+| Synthetic multi-round chat | `N` sessions x three rounds x three passes, for each schedule | `9 * N` |
+| SCBench | `N` fills + two reuse passes; cold query count follows source questions | `N + 2 * (C + ceil(C/3))` |
+| LongBench-v2 | `N` fills + two reuse passes; `C = 2 * (N-H)` | `N + 2 * (C + ceil(C/3))` |
+| ShareGPT | `N` sessions x three rounds x three passes, for each schedule | `9 * N` |
+| Synthetic retention | Same frozen synthetic QA trace | Same as synthetic QA |
 
 SCBench's query count follows available source questions, with a floor of two
-and cap of four; the selected default records all supply four measured questions.
+and cap of four; the actual prepared trace records each selected source's count.
 LongBench's follow-up re-evaluates the source question; it is
 not a newly sampled independent question. ShareGPT schedules reorder the same
 session workload. Policy variants and restarts reuse the source selection.
 Actual source/request counts live in the runner manifest and requests.jsonl;
-fixed manifests require the requested source count. Repeated passes, variants
+fixed manifests require both source-count and token floors. Repeated passes, variants
 and schedules must not be presented as independent dataset samples.
 
-Eight sources are a lightweight design for paired mechanism/system comparisons,
-not broad model-quality coverage or strong P99 evidence. With defaults, weight
+Expanded source pools measure cache working sets, not broad model-quality
+coverage or guaranteed P99 precision. Repeated hot visits do not add independent
+samples. With defaults, weight
 and KV microbenchmarks use five measurements per input, whereas E2E uses three
 independent restarts and workload-specific passes; these are different units.
 
@@ -440,6 +491,21 @@ Cases contain the exact config, runs.csv, requests.jsonl, telemetry.jsonl,
 engine_cache_counters.jsonl, per-scenario startup.json,
 native runner manifests, server logs, and status.json. Failed cases are not
 successful zero-latency rows; failures.jsonl records worker failures.
+Each scenario writes `workset.json` with its actual selected-source budget and
+access roles, and `recovery_coverage.json` with reuse-path evidence. QA coverage
+excludes fill; continuous chat uses its full committed window once. GPU/connector
+token counters remain distinct from completed MP restore-object counters and
+TLRC decode counts. Stream-completed objects establish path use; submission or
+lookup hits do not prove a completed GPU restore. Zero observed restores and
+missing/unverified evidence are coverage outcomes, separately from request,
+codec or cleanup failures. Coverage never gates a case or changes its workset.
+
+The suggested 10% restored-input-token and 20% requests-with-restore targets
+remain explicitly unverified: object counts may span multiple hybrid groups
+and workers, so they cannot identify unique restored tokens or requests.
+Inspect the diagnostic's coverage before the full matrix. If coverage is
+insufficient, revise the shared input profile offline and use new manifests/run
+IDs for both variants; do not resize either side during a measured sweep.
 Each measured pass writes its completed request records before storage settling
 and metrics validation. If either step fails, those foreground observations remain
 in requests.jsonl; they do not establish a valid committed storage window.

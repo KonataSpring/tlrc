@@ -410,6 +410,8 @@ def _completion_output_names(directory: Path, case: dict) -> list[str]:
     for label in sorted(labels):
         prefix = f"{label}/{scenario}"
         names.extend((f"{prefix}/validity.json", f"{prefix}/engine_kv_capacity.json"))
+        if "workset_min_tokens" in case:
+            names.extend((f"{prefix}/workset.json", f"{prefix}/recovery_coverage.json"))
     _require_readable_outputs(directory, names)
     for label in sorted(labels):
         prefix = f"{label}/{scenario}"

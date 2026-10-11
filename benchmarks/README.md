@@ -60,7 +60,9 @@ those differences do not themselves stop an experiment. E2E defaults to native
 decision policies; `--policy-optimizations` selects the separately identified
 project-policy ablation for both baseline and TLRC without expanding the sweep.
 The matrix's `--policy-ablation` instead runs both policies. The helper diagnostic
-uses both policies for Qwen 9B and Gemma E4B, totaling 80 baseline/TLRC cases.
+uses native decisions for all four models at the largest configured CPU L1
+capacity, totaling 40 baseline/TLRC cases. Its full-sized worksets exercise
+reuse distance without reducing GPU memory or disabling native prefix caching.
 The matrix root stays inside the workspace's `BM_results`. Direct PythonAPI
 entrypoints can override their destination with `--results-dir`; direct E2E
 entrypoints use `--output-dir`.
@@ -463,11 +465,14 @@ cd <workspace>
 ```
 
 This CPU-only step needs no model weights or GPU. It freezes source IDs and
-prepared inputs under BM_results/e2e_inputs_long/<org>/<model>/.
-SCBench selects one shortest original body per task (12 tasks/records);
-LongBench-v2 selects eight complete
-bodies nearest 100K tokens; ShareGPT selects the eight longest eligible complete
-records and measures their last three user turns with all earlier original history.
+prepared inputs under BM_results/e2e_inputs_workset/<org>/<model>/.
+Each model's fixed workset has a minimum source count and aggregate reusable-token
+target. SCBench starts with two shortest original bodies per task (24 records)
+and increases the equal per-task quota until the target is met. LongBench-v2
+ranks complete bodies nearest 100K tokens; ShareGPT ranks eligible complete
+records by final input length and measures their last three user turns with all
+earlier original history. Selection expands offline, never from measured cache
+hits, L1 capacity or TLRC compression ratios; no source is duplicated to meet a target.
 Total context is capped at 128K. Only over-budget SCBench records are prefix-cropped
 to at most 100K (102,400) body tokens, preserving questions/options. Fitting records
 are unchanged. LongBench/ShareGPT are not cropped, and real sources are not padded.
@@ -509,8 +514,8 @@ assume each selected input/case completes successfully.
 | Weight | Four complete model checkpoints, no prompt samples | 8 raw/TLR cases | Five iterations each; 40 rows |
 | KV | Three LongBench-v2 documents per model | 60 deduplicated cases across base/context/chunk groups | Three samples x five iterations each; 900 rows |
 | Ablation | One weight slice + one KV slice from Qwen3.5-4B, each at most 64 MiB | 14 per corpus; 28 total | Five iterations each; 140 rows |
-| E2E default (main + retention) | Twelve SCBench records, otherwise eight documents/sessions; 128K total context ceiling; five CPU L1 capacities | 1,140 deduplicated runs, already including three independent restarts | 3,420 pass-level rows; request counts depend on workload |
-| E2E retention (included above) | Eight synthetic documents per run; same five capacities | 120 runs in isolation, only 60 additional runs in the default | Three measured passes per run; 60 retain-off runs overlap main |
+| E2E default (main + retention) | Per-model fixed worksets; balanced SCBench task quotas; 128K per-request context ceiling; five CPU L1 capacities | 1,140 deduplicated runs, already including three independent restarts | 3,420 pass-level rows; request counts follow the frozen workload |
+| E2E retention (included above) | Same expanded synthetic QA worksets and five capacities | 120 runs in isolation, only 60 additional runs in the default | Three measured passes per run; 60 retain-off runs overlap main |
 
 Weight/KV/ablation use one discarded warmup per configuration and input.
 The full KV matrix generates 24 prefills (model x context x sample), then reuses
@@ -522,26 +527,30 @@ Dtype corpora exhaust the 256 FP8 and 65,536 FP16/BF16 bit patterns, sample
 65,536 FP32 patterns plus nine edge encodings, and add six short-tail tensors
 per dtype. This checks datatype support, not model-level compression quality.
 
-E2E sample_limit=8 means source documents/conversations, not HTTP requests.
-SCBench overrides this with 12 records, one per task. Under default settings and sufficient input:
+E2E `sample_limit` is the minimum distinct source count when a workset token
+target is present, not an HTTP request count. The matrix keeps workset sizing
+in `e2e.workset_profiles`, separately from engine memory settings:
 
-- Synthetic main long-doc QA: eight document-fill requests plus two reuse passes
-  with two queries per document = 40 measured requests per run.
-- Synthetic main multi-round chat: eight generated sessions x three rounds x
-  three passes = 72 measured requests per run and schedule.
-- SCBench: twelve record-fill requests, then two reuse passes with four queries
-  per selected record: 108 measured requests per run.
-- LongBench-v2: eight fill requests, then two reuse passes with two queries per
-  document: 40 measured requests per run.
-- ShareGPT: eight sessions x three rounds x three passes = 72 measured requests
-  per run and schedule. The same sessions are reused across schedules/restarts.
-- Synthetic retention: eight fill + two reuse passes of 16 requests = 40 per run.
+| Model | Minimum documents/sessions | Reusable-token target | Hot QA documents |
+| --- | ---: | ---: | ---: |
+| Qwen3.5-4B | 18 | 1,760,000 | 2 |
+| Qwen3.5-9B | 14 | 1,310,000 | 1 |
+| Gemma E4B | 22 | 2,170,000 | 2 |
+| Gemma 12B | 10 | 960,000 | 1 |
 
-The fixed selection must contain all requested sources; shortages fail
-before serving rather than silently reducing the sample. The manifests'
-source_count/prompt_count/fill_prompt_count and requests.jsonl are authoritative;
-repeated requests are not independent
-dataset samples. Eight-source runs do not support a strong P99 claim.
+SCBench uses its balanced minimum of 24 instead of the table's source-count
+floor. Real-data selections may contain more sources to reach the token target,
+up to 4,096. QA fills cold documents then hot documents and inserts one hot
+request before every three cold requests during reuse. With `N` documents and
+`C` cold-question requests per reuse pass, three passes issue
+`N + 2 * (C + ceil(C / 3))` requests. Chat uses the actual selected `N` sessions,
+three rounds and three passes: `9 * N` requests per schedule.
+
+The same frozen input trace is shared across baseline/TLRC, L1 capacities,
+repeats and policy settings. Shortages fail before serving rather than silently
+reducing the workset. The manifests' source_count/prompt_count/fill_prompt_count,
+`workset.json` and requests.jsonl are authoritative. Repeated hot requests,
+passes and restarts are not independent dataset samples or evidence of strong P99 coverage.
 See [E2E protocols](LMCache_e2e/README.md#sample-and-request-counts).
 
 ### Prepare the Shell
@@ -561,7 +570,7 @@ export PYTHONUNBUFFERED=1
 set -o pipefail
 
 # Keep this prefix when resuming; choose a new one for a different experiment.
-RUN=paper_run
+RUN=paper_run_workset
 mkdir -p "BM_results/${RUN}_logs"
 ```
 
@@ -648,8 +657,13 @@ retention comparison uses two representative models and is included in the
 default command below.
 
 ```bash
+# Check recovery coverage for all four models before the full sweep.
+"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py --engine "$ENGINE" \
+  --run-id "${RUN}_diagnostic"
+
+# Inspect workset.json and recovery_coverage.json before starting the full matrix.
 bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" \
-  --run-id "${RUN}_e2e"
+  --run-id "${RUN}_e2e" --no-policy-optimizations
 ```
 
 This selects e2e + e2e-retention: 1,140 unique runs after deduplication, already
@@ -675,10 +689,11 @@ giving 3,420 pass-level rows in total. Raw and TLRC are both included; the
 matching 60 retain-off conditions are shared with main, not repeated.
 For only the two synthetic main workloads, use run_synthetic.sh (480 runs).
 Synthetic QA/chat target 100K full input tokens with a 98K minimum. SCBench uses
-one shortest original body per task (prefix-cropped to 100K only on overflow),
+balanced per-task quotas of shortest original bodies (prefix-cropped to 100K only on overflow),
 and LongBench-v2 chooses original bodies nearest
 100K tokens. Synthetic chat fits the initial history once, reserving all later turns.
-ShareGPT uses the longest eight eligible complete records and replays their final
+ShareGPT expands its ranked pool of eligible complete records to the fixed token
+target and replays their final
 three user turns with all prior original pairs; generated outputs do not alter history.
 Before serving, each corpus's window is derived from its maximum actual prepared
 input + 256 output + 16 safety tokens, capped at 131,072, and shared across variants.
@@ -723,7 +738,9 @@ CUDA/model imports or output creation. Dtype/ablation have no dry-run flag.
 To resume a matrix, repeat the exact command, including the same run-id and
 snapshot-export options, and add --resume. Config, benchmark source and input
 file metadata must match. Use a new run-id after changing code, settings, inputs,
-software or hardware; installed wheel identity is not hashed by the manifest.
+software or hardware. The manifest binds production source content and the
+selected worker's distribution records and live TLRC/LMCache files; it does not
+claim to fingerprint every system library or establish a container image digest.
 Dtype/ablation do not support resume: choose a new results-dir and log name for
 a rerun, retaining the earlier evidence. There is no cross-category resume state.
 
@@ -737,7 +754,7 @@ BM_results/
   paper_run_ablation_kv/       manifest, runs.csv/jsonl, status, boundaries
   paper_run_e2e/              manifest.json, cases/, logs/
   paper_run_retention/        manifest.json, cases/, logs/
-  e2e_inputs_long/           fixed real-data sources, separate from measured runs
+  e2e_inputs_workset/         fixed real-data sources, separate from measured runs
 ```
 
 Directories are created automatically. Matrix workers keep their stdout/stderr
@@ -755,25 +772,38 @@ regenerate a completed run's summary without rerunning measurements:
 Resume requires the same configuration, case list, interpreter, input-file
 inventory and snapshot settings recorded in the run manifest.
 
+E2E scenario `workset.json` describes the actual frozen sources, token budget and
+hot/cold roles. `recovery_coverage.json` reports GPU cooperation, completed
+LMCache restore objects and codec decode evidence separately from functional
+validity. Missing evidence remains unverified; zero observed restores means the
+target path was not exercised. Lookup hits alone are not completed recovery.
+Object counts across groups/workers cannot establish the suggested 10% restored
+token or 20% restored-request fractions, so those targets stay unverified.
+The paired summaries preserve coverage alongside observed timings without
+silently dropping low-coverage cases or adapting their workload.
+
 See [Python API experiments](pythonAPI/README.md) and
 [E2E experiments](LMCache_e2e/README.md) for detailed measurement boundaries.
 
 ## Manifest contracts
 
-Matrix manifests use `schema_version=2` and accept only `schema_version`,
-`config`, `cases`, `python`, `input_file_metadata` and `snapshot_export` fields.
+Matrix manifests use `schema_version=3` and accept only `schema_version`,
+`config`, `cases`, `python`, `input_file_metadata`, `snapshot_export` and
+`execution_identity` fields.
 Resume and summarization validate this contract. Resume compares
 configuration, cases, interpreter, input-file size/mtime inventory and snapshot
-settings. Source code is not content-hashed. Configuration changes require a
+settings together with production source and worker runtime fingerprints.
+Configuration changes require a
 separate run directory. Case IDs and request/body SHA records identify measured
 cases and inputs.
 
-Source-selection manifests use schema v3. Each model has an independently
-prepared selection with tokenizer class/version, source IDs and token lengths;
+Source-selection manifests use schema v4. Each model has an independently
+prepared selection with tokenizer class/version, distinct source IDs/content,
+token lengths and its fixed workset budget;
 tokenizer and chat-template contents are not hashed. Accepted fields are
 `schema_version`, `selection_spec`, `selection_policy`, `resolved_input_tokens`,
 `resolved_max_model_len`, `sources`, `request_lengths`, `requests`,
-`tokenizer_class`, `tokenizer_versions` and `source_ids`. Both manifest readers
+`tokenizer_class`, `tokenizer_versions`, `source_ids` and `workset`. Both manifest readers
 reject fields outside their current schema.
 
 ## Logical bytes and scalar checkpoints

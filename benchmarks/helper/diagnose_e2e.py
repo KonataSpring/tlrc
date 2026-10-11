@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare both E2E policies at capacity endpoints for Qwen 9B and Gemma E4B."""
+"""Check native-cache recovery coverage for every configured E2E model."""
 from __future__ import annotations
 
 import argparse
@@ -17,18 +17,12 @@ from common.experiment_utils import ROOT, workspace_path, write_json
 from common.run_matrix import expand
 from LMCache_e2e.lookup_metrics import DEFAULT_LOOKUP_METRICS_TIMEOUT_S, lookup_metrics_timeout
 
-DIAGNOSTIC_MODELS = ("Qwen/Qwen3.5-9B", "google/gemma-4-E4B-it")
-
 
 def diagnostic_config(config: dict, *, engine: str | None, gpu: int) -> dict:
-    """Take one existing repeat, one chat schedule and both L1 capacity ends."""
+    """Use the full workset with one repeat, round-robin and the largest L1."""
     models = {model["id"]: model for model in config["models"]}
-    if len(models) != len(config["models"]):
-        raise ValueError("Configured model IDs must be distinct")
-    missing = set(DIAGNOSTIC_MODELS) - models.keys()
-    if missing:
-        raise ValueError(f"Missing diagnostic models: {sorted(missing)}")
-    config["models"] = [models[name] for name in DIAGNOSTIC_MODELS]
+    if not models or len(models) != len(config["models"]):
+        raise ValueError("Configure at least one model, with distinct model IDs")
     e2e = config["e2e"]
     capacities = e2e["capacity_gib"]
     if not capacities or any(
@@ -37,19 +31,15 @@ def diagnostic_config(config: dict, *, engine: str | None, gpu: int) -> dict:
         for value in capacities
     ):
         raise ValueError("capacity_gib must contain positive integer GiB capacities")
-    low, high = min(capacities), max(capacities)
-    if low == high:
-        raise ValueError("The diagnostic requires two distinct L1 capacity endpoints")
     if "round_robin" not in e2e["schedules"]:
         raise ValueError("The diagnostic selects the matrix's round_robin chat schedule")
     if engine is not None:
         e2e["engine"] = engine
     config["gpu"] = gpu
     e2e["cuda_visible_devices"] = os.environ.get("CUDA_VISIBLE_DEVICES")
-    e2e["capacity_gib"] = [low, high]
+    e2e["capacity_gib"] = [max(capacities)]
     e2e["run_repeats"] = 1
     e2e["schedules"] = ["round_robin"]
-    # The diagnostic always sweeps both values through the shared matrix runner.
     e2e["policy_optimizations"] = False
     return config
 
@@ -84,26 +74,28 @@ def main() -> int:
             config["e2e"]["lookup_metrics_timeout_s"] = args.lookup_metrics_timeout_s
         metrics_timeout = lookup_metrics_timeout(
             config["e2e"].get("lookup_metrics_timeout_s", DEFAULT_LOOKUP_METRICS_TIMEOUT_S))
-        cases = expand(config, ["e2e"], None, policy_ablation=True)
+        cases = expand(config, ["e2e"], None)
     except (OSError, ValueError, KeyError, TypeError, argparse.ArgumentTypeError) as error:
         parser.error(str(error))
     conditions = Counter(
         (case["model"], case["source"], case["workload"], case["l1_size_gib"],
          case["policy_optimizations"])
         for case in cases)
-    if (len(cases) != 80 or len(conditions) != 40
+    expected_conditions = len(config["models"]) * 5
+    if (len(cases) != expected_conditions * 2 or len(conditions) != expected_conditions
             or any(count != 2 for count in conditions.values())
-            or Counter(case["scenario"] for case in cases) != {"baseline": 40, "tlrc": 40}):
-        parser.error("The E2E matrix must provide 40 conditions, each with raw and TLRC")
+            or Counter(case["scenario"] for case in cases)
+            != {"baseline": expected_conditions, "tlrc": expected_conditions}):
+        parser.error("The E2E matrix must provide five workloads per model, each with raw and TLRC")
     selected_models = [model["id"] for model in config["models"]]
     summary = {
         "conditions": len(conditions), "e2e_cases": len(cases),
         "models": selected_models,
         "lookup_metrics_timeout_s": metrics_timeout,
         "engine": config["e2e"]["engine"],
-        "policy_optimizations": [False, True],
-        "pressure": {"high_l1_gib": config["e2e"]["capacity_gib"][0],
-                     "low_l1_gib": config["e2e"]["capacity_gib"][1]},
+        "policy_optimizations": False,
+        "l1_size_gib": config["e2e"]["capacity_gib"][0],
+        "workset_profiles": config["e2e"]["workset_profiles"],
         "chat_schedule": "round_robin", "independent_repeats": 1,
         "request_concurrency_by_workload": {
             case["workload"]: case["concurrency"] for case in cases
@@ -130,7 +122,7 @@ def main() -> int:
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     command = [sys.executable, str(BENCHMARKS / "common/run_matrix.py"),
                "--config", str(config_path), "--groups", "e2e",
-               "--policy-ablation", "--gpu", str(args.gpu),
+               "--no-policy-optimizations", "--gpu", str(args.gpu),
                "--python", args.python, "--run-id", run_id]
     if args.resume:
         command.append("--resume")

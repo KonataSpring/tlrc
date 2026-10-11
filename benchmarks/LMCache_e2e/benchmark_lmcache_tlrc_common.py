@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import http.client
 import json
 import os
@@ -16,6 +17,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
@@ -40,6 +42,7 @@ from LMCache_e2e.engine_metrics import cache_counter_delta, read_cache_counters
 from LMCache_e2e.lookup_metrics import (
     DEFAULT_LOOKUP_METRICS_TIMEOUT_S, lookup_metrics_timeout, read_lookup_counters,
 )
+from LMCache_e2e.recovery_coverage import build_recovery_coverage
 from LMCache_e2e.request_tokens import (
     PreparedChatRequest, PromptTokenMismatch, ServerChatPreflight,
     read_input_reference, verify_input_reference,
@@ -148,6 +151,8 @@ class PromptRecord:
     server_token_sha256: str = ""
     request_body_sha256: str = ""
     input_group_id: str = ""
+    workset_role: str = "session"
+    source_query_index: int | None = None
     prepared_request: PreparedChatRequest | None = None
 
 
@@ -229,6 +234,9 @@ class RequestMetric:
     request_body_sha256: str = ""
 
     policy_optimizations: bool = False
+    input_group_id: str = ""
+    workset_role: str = "session"
+    source_query_index: int | None = None
 
 
 @dataclass
@@ -1248,11 +1256,40 @@ def ordered_dataset_rows(args: argparse.Namespace, dataset: Any, label: str) -> 
             yield index, dict(row)
 
 
-def select_document_sources(
+def source_content_digest(args: argparse.Namespace, source: SourceText) -> str:
+    # Questions and later reference answers must not make duplicated reusable
+    # context look like additional cache pressure.
+    content = (json.dumps(sharegpt_tail_requests(args, source.conversation)[0],
+                          ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+               if args.data_source == "sharegpt" else source.text)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def select_workset_prefix(
+    args: argparse.Namespace, sources: Sequence[SourceText], minimum: int,
+    label: str,
+) -> list[SourceText]:
+    target = args.workset_min_tokens
+    total = 0
+    for count, source in enumerate(sources, 1):
+        total += int(source.retained_text_tokens or 0)
+        if count >= minimum and total >= target:
+            return list(sources[:count])
+    raise ValueError(
+        f"{label}: {len(sources)} distinct valid sources provide {total} reusable "
+        f"tokens; need at least {minimum} sources and {target} tokens within "
+        f"workset-max-sources={args.workset_max_sources}. Prepare a different "
+        "fixed workload; runtime selection does not resize it.")
+
+
+def rank_document_sources(
     args: argparse.Namespace, tokenizer: Any, candidates: Any, count: int, label: str
 ) -> list[SourceText]:
+    if count < 1:
+        raise ValueError(f"{label}: workset-max-sources does not allow a candidate for every requested task")
     selected = []
     scanned = 0
+    seen_ids, seen_content = set(), set()
     synthetic = args.data_source == "synthetic"
     shortest_per_task = args.data_source == "scbench"
     target = args.longbench_target_tokens if args.data_source == "longbench" else None
@@ -1265,6 +1302,11 @@ def select_document_sources(
         scanned += 1
         if scanned % 50 == 0:
             print(f"[selection] {label}: scanned={scanned}, candidates={len(selected)}", flush=True)
+        if source.source_id in seen_ids:
+            continue
+        digest = source_content_digest(args, source)
+        if digest in seen_content:
+            continue
         if not synthetic:
             # A bounded body encoding eliminates candidates that cannot beat
             # the current ranking; retained candidates have exact lengths.
@@ -1282,40 +1324,53 @@ def select_document_sources(
         prepared = source if shortest_per_task else prepare_ldqa_source(args, tokenizer, source)
         if prepared is None:
             continue
+        seen_ids.add(source.source_id)
+        seen_content.add(digest)
         selected.append(prepared)
         if synthetic and len(selected) == count:
             break
         selected.sort(key=order)
         del selected[count:]
-    if len(selected) != count:
-        raise RuntimeError(f"{label}: only {len(selected)}/{count} valid sources satisfy the selection policy")
     if shortest_per_task:
-        for index, source in enumerate(selected):
+        prepared_sources = []
+        retained_content = set()
+        for source in selected:
             prepared = prepare_ldqa_source(args, tokenizer, source)
             if prepared is None:
-                raise RuntimeError(
-                    f"{label}: shortest selected source {source.source_id} "
-                    f"has {source.original_text_tokens} body tokens and cannot satisfy "
-                    f"the full-request input ceiling {args.max_input_tokens}; "
-                    "check the SCBench overflow-body budget and preserved questions")
-            selected[index] = prepared
-    print(f"[selection] {label}: scanned={scanned}, ids={[s.source_id for s in selected]}, "
-          f"body_tokens={[s.retained_text_tokens for s in selected]}", flush=True)
+                continue
+            digest = source_content_digest(args, prepared)
+            if digest not in retained_content:
+                prepared_sources.append(prepared)
+                retained_content.add(digest)
+        selected = prepared_sources
+    print(f"[selection] {label}: scanned={scanned}, distinct_candidates={len(selected)}", flush=True)
     return selected
+
+
+def select_document_sources(
+    args: argparse.Namespace, tokenizer: Any, candidates: Any, count: int, label: str
+) -> list[SourceText]:
+    limit = args.workset_max_sources if args.workset_min_tokens else count
+    selected = rank_document_sources(args, tokenizer, candidates, limit, label)
+    return select_workset_prefix(args, selected, count, label)
 
 
 def load_scbench_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
     dataset_dir = resolve_dataset_dir(args.dataset_root, resolve_dataset_repo_for_source(args))
     configs = ([args.dataset_config] if args.dataset_config else
                list(dict.fromkeys(args.scbench_task_filter or DEFAULT_SCBENCH_TASKS)))
-    cap = args.scbench_samples_per_config
-    if cap and args.sample_limit > cap * len(configs):
+    quota_floor = args.scbench_samples_per_config
+    if not args.workset_min_tokens and quota_floor and args.sample_limit > quota_floor * len(configs):
         raise ValueError("sample-limit exceeds SCBench task count x samples-per-config")
     # Even allocation across explicitly selected tasks, without borrowing a
     # missing task's quota from a different task.
     quotas = {name: args.sample_limit // len(configs) + (i < args.sample_limit % len(configs))
               for i, name in enumerate(configs)}
+    if args.workset_min_tokens:
+        minimum_quota = max(1, quota_floor, (args.sample_limit + len(configs) - 1) // len(configs))
+        quotas = {name: minimum_quota for name in configs}
     texts = []
+    pools: dict[str, list[SourceText]] = {}
     for config, quota in quotas.items():
         if not quota:
             continue
@@ -1352,8 +1407,42 @@ def load_scbench_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[
                 raise ValueError(f"Missing SCBench IDs: {sorted(set(requested) - set(found))}")
             texts.extend(found[name] for name in requested)
         else:
-            texts.extend(select_document_sources(args, tokenizer, candidates(), quota, config))
-    return texts
+            limit = (args.workset_max_sources // len(configs)
+                     if args.workset_min_tokens else quota)
+            pools[config] = rank_document_sources(args, tokenizer, candidates(), limit, config)
+    if not pools:
+        return select_workset_prefix(args, texts, args.sample_limit, "SCBench fixed IDs")
+    if not args.workset_min_tokens:
+        for config, quota in quotas.items():
+            selected = pools.get(config, [])[:quota]
+            if len(selected) != quota:
+                raise ValueError(f"SCBench {config}: only {len(selected)}/{quota} distinct valid sources")
+            texts.extend(selected)
+        return texts
+    # Every task receives the same quota. Grow the frozen selection after a
+    # single ranking scan, never by inspecting measured cache hits or capacity.
+    maximum_quota = args.workset_max_sources // len(configs)
+    for quota in range(minimum_quota, maximum_quota + 1):
+        texts, identities, content = [], set(), set()
+        for config in configs:
+            selected = []
+            for source in pools.get(config, []):
+                digest = source_content_digest(args, source)
+                if source.source_id in identities or digest in content:
+                    continue
+                selected.append(source)
+                identities.add(source.source_id)
+                content.add(digest)
+                if len(selected) == quota:
+                    break
+            if len(selected) != quota:
+                raise ValueError(
+                    f"SCBench {config}: cannot supply {quota} unique sources per task; "
+                    "the frozen workset cannot meet its token target with balanced tasks")
+            texts.extend(selected)
+        if sum(int(source.retained_text_tokens or 0) for source in texts) >= args.workset_min_tokens:
+            return texts
+    raise ValueError("SCBench balanced workset cannot reach its token target within workset-max-sources")
 
 
 def sharegpt_complete_pairs(conversation: Sequence[dict[str, str]]) -> tuple[list[dict[str, str]], list[list[dict[str, str]]]]:
@@ -1380,7 +1469,9 @@ def load_sharegpt_source_texts(args: argparse.Namespace, tokenizer: Any) -> list
         raise ValueError(f"Unsupported ShareGPT JSON shape: {path}")
     needed = max(args.sharegpt_min_turns, args.mrc_min_history_turns + args.mrc_rounds)
     count = args.mrc_session_count or args.sample_limit
+    limit = args.workset_max_sources if args.workset_min_tokens else count
     ranked, pending = [], []
+    seen_ids, seen_content = set(), set()
 
     def consume() -> None:
         if not pending:
@@ -1395,16 +1486,21 @@ def load_sharegpt_source_texts(args: argparse.Namespace, tokenizer: Any) -> list
             score = len(ids)
             if not args.min_input_tokens <= score <= args.max_input_tokens:
                 continue
-            if len(ranked) == count and (-score, source.source_id) >= (-ranked[-1][0], ranked[-1][1].source_id):
+            if len(ranked) == limit and (-score, source.source_id) >= (-ranked[-1][0], ranked[-1][1].source_id):
                 continue
-            if any(existing.source_id == source.source_id for _, existing in ranked):
+            digest = source_content_digest(args, source)
+            if source.source_id in seen_ids or digest in seen_content:
                 continue
             sizes = [len(chat_token_ids(tokenizer, messages, args.max_input_tokens + 1)) for messages in requests[:-1]]
             if any(size < args.min_input_tokens or size > args.max_input_tokens for size in sizes):
                 continue
+            first_tokens = sizes[0] if sizes else score
+            source = replace(source, original_text_tokens=first_tokens, retained_text_tokens=first_tokens)
+            seen_ids.add(source.source_id)
+            seen_content.add(digest)
             ranked.append((score, source))
             ranked.sort(key=lambda item: (-item[0], item[1].source_id))
-            del ranked[count:]
+            del ranked[limit:]
         pending.clear()
 
     for scanned, (index, row) in enumerate(ordered_dataset_rows(args, payload, "sharegpt"), 1):
@@ -1425,10 +1521,10 @@ def load_sharegpt_source_texts(args: argparse.Namespace, tokenizer: Any) -> list
         if len(pending) == 32:
             consume()
     consume()
-    if len(ranked) != count:
-        raise RuntimeError("Not enough complete ShareGPT conversations fit the input ceiling and requested turns")
-    print(f"[selection] ShareGPT longest final inputs: {[(s.source_id, n) for n, s in ranked]}", flush=True)
-    return [source for _, source in ranked]
+    selected = select_workset_prefix(args, [source for _, source in ranked], count, "ShareGPT")
+    print(f"[selection] ShareGPT: selected={len(selected)}, "
+          f"first_input_tokens={sum(source.retained_text_tokens for source in selected)}", flush=True)
+    return selected
 
 
 def load_longbench_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
@@ -1472,9 +1568,15 @@ def make_synthetic_source_texts(
     return texts
 
 
-def load_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[SourceText]:
+def load_source_texts(
+    args: argparse.Namespace, tokenizer: Any, *, prepare_sources: bool = False,
+) -> list[SourceText]:
     if args.source_manifest:
         return load_selected_sources(args, tokenizer)
+    if args.workset_min_tokens and args.data_source != "synthetic" and not prepare_sources:
+        raise ValueError(
+            "A real-data workset token target requires a frozen source manifest; "
+            "run benchmarks/helper/prepare_e2e_samples.py before benchmarking")
     if args.data_source == "longbench":
         return load_longbench_source_texts(args, tokenizer)
     if args.data_source == "scbench":
@@ -1495,15 +1597,19 @@ def load_source_texts(args: argparse.Namespace, tokenizer: Any) -> list[SourceTe
 
 
 def source_selection_spec(args: argparse.Namespace) -> dict[str, Any]:
-    spec = {"version": 2, "model": args.model_name, "source": args.data_source, "workload": args.workload,
+    spec = {"version": 3, "model": args.model_name, "source": args.data_source, "workload": args.workload,
             "max_input_tokens": args.max_input_tokens, "min_input_tokens": args.min_input_tokens,
             "sample_limit": args.sample_limit, "seed": args.seed,
+            "workset_min_tokens": args.workset_min_tokens,
+            "workset_max_sources": args.workset_max_sources,
             "dataset_split": args.dataset_split, "dataset_config": args.dataset_config,
             "row_offset": args.row_offset, "shuffle": not args.disable_dataset_shuffle}
     if args.workload == "long-doc-qa":
         spec.update(queries_per_document=args.ldqa_query_per_document,
                     max_queries_per_document=args.ldqa_max_queries_per_document,
-                    document_cap=args.ldqa_document_length, question_reserve=args.ldqa_question_token_reserve)
+                    document_cap=args.ldqa_document_length, question_reserve=args.ldqa_question_token_reserve,
+                    hot_source_count=args.hot_source_count,
+                    cold_requests_per_hot=args.cold_requests_per_hot)
     else:
         spec.update(minimum_history_turns=args.mrc_min_history_turns, measured_rounds=args.mrc_rounds,
                     minimum_turns=args.sharegpt_min_turns, session_count=args.mrc_session_count)
@@ -1519,10 +1625,56 @@ def source_selection_spec(args: argparse.Namespace) -> dict[str, Any]:
     return spec
 
 
+def source_workset_evidence(
+    args: argparse.Namespace, tokenizer: Any, sources: Sequence[SourceText], *,
+    records: Sequence[PromptRecord] | None = None,
+) -> dict[str, Any]:
+    minimum = ((args.mrc_session_count or args.sample_limit)
+               if args.workload == "multi-round-chat" else args.sample_limit)
+    count = len(sources)
+    if (count < minimum or count > args.workset_max_sources
+            or (not args.workset_min_tokens and count != minimum)):
+        raise ValueError("Prepared workset source count violates its fixed selection settings")
+    first_records: dict[str, PromptRecord] = {}
+    for record in records or ():
+        first_records.setdefault(record.input_group_id, record)
+    details = []
+    identities, digests = set(), set()
+    for index, source in enumerate(sources):
+        digest = source_content_digest(args, source)
+        if source.source_id in identities or digest in digests:
+            raise ValueError("Prepared workset contains duplicated source IDs or reusable content")
+        identities.add(source.source_id)
+        digests.add(digest)
+        if args.workload == "long-doc-qa":
+            tokens = source.retained_text_tokens
+        else:
+            first = first_records.get(source.source_id)
+            if first is None:
+                first = prepare_mrc_session(args, tokenizer, source, index)[0]
+            tokens = first.input_tokens
+        if type(tokens) is not int or tokens <= 0:
+            raise ValueError(f"Prepared source has no positive reusable token budget: {source.source_id}")
+        details.append({"source_id": source.source_id, "content_sha256": digest, "tokens": tokens})
+    total = sum(item["tokens"] for item in details)
+    if total < args.workset_min_tokens:
+        raise ValueError(
+            f"Prepared workset provides {total} tokens, below the fixed target "
+            f"{args.workset_min_tokens}; prepare a larger common input manifest "
+            "before running either baseline or TLRC")
+    return {
+        "budget_kind": ("sum_distinct_document_body_tokens" if args.workload == "long-doc-qa"
+                        else "sum_distinct_first_request_input_tokens"),
+        "minimum_sources": minimum, "maximum_sources": args.workset_max_sources,
+        "minimum_tokens": args.workset_min_tokens, "source_count": count,
+        "reusable_tokens": total, "sources": details,
+    }
+
+
 _SOURCE_MANIFEST_FIELDS = frozenset({
     "schema_version", "selection_spec", "selection_policy", "resolved_input_tokens",
     "resolved_max_model_len", "sources", "request_lengths", "requests",
-    "tokenizer_class", "tokenizer_versions", "source_ids",
+    "tokenizer_class", "tokenizer_versions", "source_ids", "workset",
 })
 
 
@@ -1531,22 +1683,29 @@ def load_selected_sources(args: argparse.Namespace, tokenizer: Any) -> list[Sour
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(manifest, dict)
             or type(manifest.get("schema_version")) is not int
-            or manifest["schema_version"] != 3
+            or manifest["schema_version"] != 4
             or manifest.get("selection_spec") != source_selection_spec(args)):
-        raise ValueError(f"Source manifest requires schema v3 and matching settings: {path}; prepare a new manifest")
+        raise ValueError(f"Source manifest requires schema v4 and matching settings: {path}; prepare a new manifest")
     unknown_fields = manifest.keys() - _SOURCE_MANIFEST_FIELDS
     if unknown_fields:
         raise ValueError(f"Unsupported source manifest fields: {sorted(unknown_fields)}")
     if manifest.get("tokenizer_class") != type(tokenizer).__name__:
         raise ValueError("Tokenizer class differs from the fixed source selection")
     sources = [SourceText(**row) for row in manifest["sources"]]
-    expected = (args.mrc_session_count or args.sample_limit) if args.workload == "multi-round-chat" else args.sample_limit
-    if len(sources) != expected or len({source.source_id for source in sources}) != expected:
-        raise ValueError("Fixed selection has missing or duplicate source IDs")
+    if manifest.get("source_ids") != [source.source_id for source in sources]:
+        raise ValueError("Fixed selection source IDs differ from the manifest index")
     if args.data_source == "scbench" and args.scbench_source_ids:
         tasks = [args.dataset_config] if args.dataset_config else args.scbench_task_filter
         if len(tasks) != 1 or [s.source_id for s in sources] != [f"{tasks[0]}_{i}" for i in args.scbench_source_ids]:
             raise ValueError("Fixed SCBench manifest does not contain the requested IDs in order")
+    elif args.data_source == "scbench" and args.workset_min_tokens:
+        tasks = ([args.dataset_config] if args.dataset_config else
+                 list(dict.fromkeys(args.scbench_task_filter or DEFAULT_SCBENCH_TASKS)))
+        counts = {task: sum(source.task_config == task for source in sources) for task in tasks}
+        if (sum(counts.values()) != len(sources) or len(set(counts.values())) != 1
+                or min(counts.values(), default=0) < args.scbench_samples_per_config):
+            raise ValueError("Fixed SCBench workset must have equal positive source quotas for all requested tasks")
+    first_records = []
     for index, source in enumerate(sources):
         if args.workload == "long-doc-qa":
             actual = len(tokenizer.encode(source.text, add_special_tokens=False))
@@ -1560,7 +1719,10 @@ def load_selected_sources(args: argparse.Namespace, tokenizer: Any) -> list[Sour
             for query in range(ldqa_query_count(args, source)):
                 document_record(args, tokenizer, source, query)
         else:
-            prepare_mrc_session(args, tokenizer, source, index)
+            first_records.append(prepare_mrc_session(args, tokenizer, source, index)[0])
+    evidence = source_workset_evidence(args, tokenizer, sources, records=first_records)
+    if manifest.get("workset") != evidence:
+        raise ValueError("Prepared workset token counts or content differ from the frozen manifest")
     print(f"[selection] fixed sources loaded: {path}")
     return sources
 
@@ -1742,6 +1904,7 @@ def document_record(args: argparse.Namespace, tokenizer: Any, source: SourceText
         dataset_config=ldqa_dataset_config_label(args, source),
         dataset_split=args.dataset_split if args.data_source in {"longbench", "scbench"} else "synthetic",
         prompt=prompt, messages=messages, input_tokens=tokens, input_group_id=source.source_id,
+        source_query_index=query,
         input_preparation="document_prefix_crop" if source.original_text_tokens != source.retained_text_tokens else "document_original",
         source_text_tokens=source.original_text_tokens, retained_text_tokens=source.retained_text_tokens)
 
@@ -1753,9 +1916,31 @@ def make_long_doc_qa_prompt_records(
                 for q in range(ldqa_query_count(args, source))] for source in source_texts]
     if not per_doc or not all(per_doc):
         raise RuntimeError("No usable long-doc-qa questions were selected")
+    hot_count = args.hot_source_count
+    if hot_count:
+        if hot_count >= len(per_doc):
+            raise ValueError("hot-source-count must leave at least one cold document")
+        # Cold documents keep their full round-robin query trace. Hot requests
+        # are extra, explicitly repeated accesses; they never replace cold work.
+        hot, cold = per_doc[:hot_count], per_doc[hot_count:]
+        cold_order = [records[q] for q in range(max(map(len, cold)))
+                      for records in cold if q < len(records)]
+        ordered = []
+        hot_visits = [0] * hot_count
+        for index, record in enumerate(cold_order):
+            if index % args.cold_requests_per_hot == 0:
+                source = (index // args.cold_requests_per_hot) % hot_count
+                visit = hot_visits[source]
+                selected = hot[source][visit % len(hot[source])]
+                ordered.append(replace(selected, workset_role="hot",
+                                       prompt_id=f"{selected.prompt_id}_hot{visit:05d}"))
+                hot_visits[source] += 1
+            ordered.append(replace(record, workset_role="cold"))
+        return ordered
     if args.ldqa_shuffle_policy == "tile":
-        return [records[q] for q in range(max(map(len, per_doc))) for records in per_doc if q < len(records)]
-    records = [record for group in per_doc for record in group]
+        return [replace(records[q], workset_role="cold")
+                for q in range(max(map(len, per_doc))) for records in per_doc if q < len(records)]
+    records = [replace(record, workset_role="cold") for group in per_doc for record in group]
     if args.ldqa_shuffle_policy == "random":
         random.Random(args.seed).shuffle(records)
     return records
@@ -1765,7 +1950,14 @@ def make_ldqa_fill_prompt_records(
     args: argparse.Namespace, tokenizer: Any, source_texts: Sequence[SourceText]
 ) -> list[PromptRecord]:
     # The exact same prepared body is used by fill and every question.
-    return [document_record(args, tokenizer, source, None) for source in source_texts]
+    if args.hot_source_count >= len(source_texts):
+        raise ValueError("hot-source-count must leave at least one cold document")
+    ordered = list(enumerate(source_texts))
+    # End measured fill with the hot set so reuse starts with natural GPU hits.
+    ordered = ordered[args.hot_source_count:] + ordered[:args.hot_source_count]
+    return [replace(document_record(args, tokenizer, source, None),
+                    workset_role="hot" if index < args.hot_source_count else "cold")
+            for index, source in ordered]
 
 
 def make_engine_warmup_prompt_records(
@@ -2133,7 +2325,8 @@ def chat_completion(
 def request_input_metadata(prompt: PromptRecord, chunk_tokens: int | None = None) -> dict[str, Any]:
     result = {name: getattr(prompt, name) for name in (
         "input_preparation", "source_text_tokens", "retained_text_tokens",
-        "previous_request_shared_tokens", "chunk_aligned_shared_tokens", "history_turns", "source_round_index", "local_input_tokens", "request_sha256", "server_token_sha256", "request_body_sha256")}
+        "previous_request_shared_tokens", "chunk_aligned_shared_tokens", "history_turns", "source_round_index", "local_input_tokens", "request_sha256", "server_token_sha256", "request_body_sha256",
+        "input_group_id", "workset_role", "source_query_index")}
     if chunk_tokens is not None and result["previous_request_shared_tokens"] is not None:
         shared = result["previous_request_shared_tokens"]
         result["chunk_aligned_shared_tokens"] = shared // chunk_tokens * chunk_tokens
@@ -2498,9 +2691,12 @@ def prepare_mrc_session(
 
 
 def build_mrc_batches(args: argparse.Namespace, tokenizer: Any, source_texts: Sequence[SourceText]) -> list[list[PromptRecord]]:
-    session_count = args.mrc_session_count or args.sample_limit
-    if len(source_texts) != session_count:
-        raise ValueError("Each MRC session requires a distinct selected source; recycling is not allowed")
+    session_count = len(source_texts)
+    minimum = args.mrc_session_count or args.sample_limit
+    if (session_count < minimum or session_count > args.workset_max_sources
+            or (not args.workset_min_tokens and session_count != minimum)
+            or len({source.source_id for source in source_texts}) != session_count):
+        raise ValueError("Each MRC session requires a distinct selected source within the frozen workset")
     sessions = [prepare_mrc_session(args, tokenizer, source, index)
                 for index, source in enumerate(source_texts)]
     order = build_mrc_order(args, session_count)
@@ -3315,7 +3511,8 @@ def input_preparation_signature(args: argparse.Namespace) -> dict[str, Any]:
              "server_extra_args", "tensor_parallel_size", "enforce_eager",
              "max_input_tokens", "min_input_tokens", "max_tokens", "max_model_len",
              "context_window_limit", "chat_template_margin_tokens", "request_concurrency",
-             "trust_remote_code", "source_manifest"}
+             "trust_remote_code", "source_manifest", "workset_min_tokens", "workset_max_sources",
+             "hot_source_count", "cold_requests_per_hot"}
     return {key: manifest_arg_value(value) for key, value in vars(args).items()
             if key in names or key.startswith(("ldqa_", "mrc_", "scbench_", "sharegpt_", "longbench_"))}
 
@@ -3428,10 +3625,13 @@ def calibrate_engine_inputs(
                     raise ValueError("Selected document cannot meet the serving input budget")
                 fitted_source = replace(fitted_source, original_text_tokens=source.original_text_tokens)
                 prepared_sources[index] = fitted_source
-                fitted = make_long_doc_qa_prompt_records(fitting_args, local_tokenizer, [fitted_source])
-                fitted += make_ldqa_fill_prompt_records(fitting_args, local_tokenizer, [fitted_source])
-                by_id = {record.prompt_id: record for record in fitted}
-                group = [by_id[record.prompt_id] for record in group]
+                # Preserve the already frozen hot/cold order and repeated IDs;
+                # refit each request's body without rerunning global scheduling.
+                group = [replace(
+                    document_record(fitting_args, local_tokenizer, fitted_source,
+                                    record.source_query_index),
+                    prompt_id=record.prompt_id, workset_role=record.workset_role)
+                    for record in group]
         raise AssertionError("Unreachable calibration state")
 
     try:
@@ -3510,6 +3710,22 @@ def run_engine_scenario(
             )
         )
 
+        workset_records = fill_prompts if args.workload == "long-doc-qa" else [
+            record for batch in (prepared_mrc_batches or []) for record in batch]
+        workset = source_workset_evidence(args, tokenizer, _sources, records=workset_records)
+        workset.update(hot_source_count=args.hot_source_count,
+                       hot_source_ids=[source.source_id for source in _sources[:args.hot_source_count]],
+                       cold_source_count=(len(_sources) - args.hot_source_count
+                                          if args.workload == "long-doc-qa" else None),
+                       cold_requests_per_hot=args.cold_requests_per_hot,
+                       fill_order="cold_then_hot" if args.workload == "long-doc-qa" else None,
+                       chat_schedule=args.mrc_schedule_policy if args.workload == "multi-round-chat" else None,
+                       gpu_cache_policy="native_cooperation",
+                       request_roles=dict(Counter(record.workset_role for record in
+                           (prompts if args.workload == "long-doc-qa" else workset_records))),
+                       budget_interpretation="Token pressure proxy; shared subprefixes are not subtracted and hybrid GPU cache bytes are not inferred",
+                       selection_policy="fixed_before_measurement; no capacity or codec feedback")
+        write_json(scenario_dir / "workset.json", workset)
         progress["stage"] = "engine_warmup"
         run_warmup_prompts(
             args=args,
@@ -3772,6 +3988,10 @@ def run_engine_scenario(
             raise ValueError(f"Unsupported workload: {args.workload}")
 
         audit.check("measurement")
+        write_json(scenario_dir / "recovery_coverage.json", build_recovery_coverage(
+            scenario=scenario, workload=args.workload,
+            requests=[asdict(record) for record in all_req],
+            windows=[asdict(record) for record in all_iter], scenario_dir=scenario_dir))
         validity["measurement_complete"] = True
         storage_mode: StorageMode = (
             "quiescent" if args.workload == "long-doc-qa" else "continuous"
@@ -3781,6 +4001,8 @@ def run_engine_scenario(
             "engine_cache_policy": "native_cooperation",
             "policy_optimizations": args.policy_optimizations,
             "input_tokenization": path_for_record(scenario_dir / "input_tokenization.json"),
+            "workset": path_for_record(scenario_dir / "workset.json"),
+            "recovery_coverage": path_for_record(scenario_dir / "recovery_coverage.json"),
             "actual_input_peak_tokens": args.actual_input_peak_tokens,
             "engine_warmup_cache_cleanup": engine_warmup_cleanup,
             "lmcache_chunk_size": args.lmcache_chunk_size,
@@ -3901,7 +4123,14 @@ def add_common_args(
         ),
     )
     parser.add_argument("--sample-limit", type=positive_int, default=None,
-                        help="Source count; default one per SCBench task, otherwise eight")
+                        help="Minimum source count when a workset token floor is specified; otherwise exact count")
+    parser.add_argument("--workset-min-tokens", type=nonnegative_int, default=0,
+                        help="Frozen selection's minimum aggregate reusable input tokens; never a GPU memory limit")
+    parser.add_argument("--workset-max-sources", type=positive_int, default=4096,
+                        help="Bound offline source selection; fail if the workset target cannot be reached")
+    parser.add_argument("--hot-source-count", type=nonnegative_int, default=0,
+                        help="QA documents kept hot by repeated requests among the cold round-robin stream")
+    parser.add_argument("--cold-requests-per-hot", type=positive_int, default=3)
     parser.add_argument("--row-offset", type=nonnegative_int, default=0, **hidden)
     parser.add_argument("--seed", type=int, default=42, **hidden)
     parser.add_argument("--disable-dataset-shuffle", action="store_true", **hidden)
@@ -4091,6 +4320,13 @@ def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
         tasks = [args.dataset_config] if args.dataset_config else args.scbench_task_filter
         args.sample_limit = ((len(args.scbench_source_ids) if args.scbench_source_ids else len(tasks))
                              if args.data_source == "scbench" else 8)
+    if max(args.sample_limit, args.mrc_session_count or 0) > args.workset_max_sources:
+        raise ValueError("Minimum source count exceeds workset-max-sources")
+    if args.hot_source_count:
+        if args.workload != "long-doc-qa" or args.ldqa_shuffle_policy != "tile":
+            raise ValueError("Hot/cold interleaving requires long-doc-qa with tile ordering")
+        if args.hot_source_count >= args.sample_limit:
+            raise ValueError("hot-source-count must be smaller than the minimum source count")
     args.model_dir = resolve_workspace_path(args.model_dir)
     args.dataset_root = resolve_workspace_path(args.dataset_root)
     args.dataset_repo_explicit = args.dataset_repo is not None
@@ -4162,6 +4398,10 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
             resolve_model_length_budget(runtime_args, model_dir)
         input_binding = {"prepared": (prompts, fill_prompts, mrc_batches, source_texts),
                          "certified": reference is not None}
+        # Reject undersized frozen inputs before allocating any serving resource.
+        source_workset_evidence(runtime_args, tokenizer, source_texts,
+                               records=fill_prompts if runtime_args.workload == "long-doc-qa"
+                               else [p for batch in (mrc_batches or []) for p in batch])
         prompt_sets.append(
             {
                 "workload": runtime_args.workload,
@@ -4172,8 +4412,7 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
                 "max_tokens": runtime_args.max_tokens,
                 "max_model_len": runtime_args.max_model_len,
                 "prompt_count": (
-                    (runtime_args.mrc_session_count or runtime_args.sample_limit)
-                    * runtime_args.mrc_rounds
+                    sum(len(batch) for batch in (mrc_batches or []))
                     if runtime_args.workload == "multi-round-chat"
                     else len(prompts)
                 ),
@@ -4185,7 +4424,7 @@ def run_benchmark(args: argparse.Namespace, *, engine: Engine, scenarios: Sequen
                 ],
                 "prompts": [prompt_record_for_manifest(prompt) for prompt in prompts],
                 "mrc_prompts": [prompt_record_for_manifest(prompt) for batch in (mrc_batches or []) for prompt in batch],
-                "input_preparation_version": 5,
+                "input_preparation_version": 6,
                 "length_policy": ("longest complete record; last measured turns" if runtime_args.data_source == "sharegpt" else
                                   "synthetic budget fitting" if runtime_args.data_source == "synthetic" else
                                   "shortest/fixed original record; prefix-crop only overflow" if runtime_args.data_source == "scbench" else

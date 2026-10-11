@@ -12,7 +12,7 @@ Relative path arguments are resolved from `<workspace>/`.
 
 - `prepare_e2e_datasets.sh`: download local datasets used by the LMCache E2E benchmarks.
 - `prepare_e2e_samples.py`: CPU-only, tokenizer-aware selection of fixed E2E documents/conversations.
-- `diagnose_e2e.py`: run the two L1 capacity endpoints before the full E2E sweep.
+- `diagnose_e2e.py`: inspect native-cache recovery coverage on all models before the full E2E sweep.
 
 ## Diagnose E2E Before the Full Sweep
 
@@ -35,28 +35,21 @@ Use a new run ID for existing results without supported server-tokenized referen
 preparation remains an initial selection step; serving preflight checks the
 actual renderer and context window without replacing selected real-data IDs.
 
-The diagnostic always compares **native decisions and project-policy
-optimizations**, regardless of the matrix's single-policy default. Baseline and
-TLRC receive the same setting within each pair. Policy values participate in
-case IDs, result records and paired summaries, so the two policies cannot be
-mixed during aggregation or resume. The helper delegates this expansion through
-the shared runner's `--policy-ablation` option.
+The diagnostic uses **native decisions** for both baseline and TLRC. Project-policy
+ablation remains available through the formal matrix runner. The helper selects
+all configured models and the largest configured CPU L1 capacity (**80 GiB** by
+default), independent repeat 1 and `round_robin` chat. Each case retains the
+configured three measured passes and the full workset used by the formal sweep.
 
-The selection is **2 models x 5 workloads x 2 pressure levels x 2 policies = 40
-conditions**. Each condition runs both raw baseline and TLRC, so there are
-**80 E2E cases**, each retaining the configured three passes. Only independent
-repeat 1 is selected. The five workloads are synthetic long-document QA,
-synthetic multi-round chat, SCBench QA, LongBench QA and ShareGPT chat.
-The models are `Qwen/Qwen3.5-9B`, then `google/gemma-4-E4B-it`, using their
-profiles from `benchmarks/configs/matrix_config.json`. Within each model, cases
-follow capacity, workload and policy order (native, optimized); each policy
-runs baseline followed by TLRC. Each model has 40 cases. Single-policy checks
-or other model selections use the formal matrix runner.
+The default selection is **4 models x 5 workloads x baseline/TLRC = 40 cases**.
+Model order follows the config: Qwen3.5-4B, Qwen3.5-9B, Gemma E4B, Gemma 12B.
+The five workloads are synthetic long-document QA, synthetic multi-round chat,
+SCBench QA, LongBench QA and ShareGPT chat; each runs baseline then TLRC.
 
-Pressure means **CPU L1 capacity pressure**: the smallest configured capacity
-(16 GiB by default) is the high-pressure endpoint, and the largest (80 GiB) is
-the low-pressure endpoint. This is not a guarantee of measured cache misses or
-maximum GPU pressure. Both chat workloads use `round_robin` at both capacities.
+Cache pressure comes from a larger distinct workset and longer reuse distance.
+The helper does not cap GPU memory, disable native prefix caching or clear
+measured GPU cache entries. Large CPU L1 capacity reduces one admission constraint,
+but neither it nor the selected token target guarantees an external restore.
 Concurrency follows the main matrix's `e2e.concurrency` mapping:
 
 | Workload | Default request concurrency |
@@ -68,16 +61,16 @@ Concurrency follows the main matrix's `e2e.concurrency` mapping:
 | ShareGPT multi-round chat | Up to 4 distinct sessions |
 
 QA fill and reuse are both serial. Turns within one chat session stay ordered.
-Raw and TLRC use the same concurrency at both capacity endpoints. The helper's
+Raw and TLRC use the same concurrency. The helper's
 preview reports the selected limits; it does not maintain separate defaults.
 Input/output lengths, selected documents, codec options, native cache cooperation
 and the `default` L2 prefetch policy also follow the main E2E matrix. Retention
 sensitivity and the other chat schedules are outside this diagnostic subset.
 Changing concurrency changes case identities; use a new run ID rather than
-resuming a run with different settings. The selection remains 40 conditions /
-80 paired cases.
+resuming a run with different settings. The default selection contains 20
+conditions, each with a baseline/TLRC pair.
 
-Prepare these two local models, datasets and fixed sample manifests as described
+Prepare the four local models, datasets and fixed sample manifests as described
 below. Select the installed serving environment; the default engine is vLLM.
 From the workspace root:
 
@@ -85,14 +78,17 @@ From the workspace root:
 cd <workspace>
 export PYTHON_BIN=/opt/venvs/vllm/bin/python
 
-# Preview the 40 conditions / 80 cases; no GPU or service is started.
+# Freeze expanded real-data worksets using local tokenizers, without GPU inference.
+"$PYTHON_BIN" benchmarks/helper/prepare_e2e_samples.py
+
+# Preview 20 conditions / 40 cases; no GPU or service is started.
 "$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py --dry-run
 
 # Run the diagnostic. This starts the same services as the normal E2E runner.
-"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py --run-id e2e_diagnostic
+"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py --run-id e2e_workset_diagnostic
 
 # After resolving a failure, resume with the same settings and input files.
-"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py --run-id e2e_diagnostic --resume
+"$PYTHON_BIN" benchmarks/helper/diagnose_e2e.py --run-id e2e_workset_diagnostic --resume
 
 ```
 
@@ -103,9 +99,9 @@ run. SGLang is optional: select its environment and pass `--engine sglang`;
 one invocation runs one engine. `VLLM_PYTHON` / `SGLANG_PYTHON`, when set, select
 the worker interpreter as in the main runner.
 
-Use `--config` for per-model engine settings, including native TP and GPU memory
-options, and `--gpu` to select the first logical GPU. The helper requires both
-named models and two distinct capacity endpoints. It does not reduce prompt
+Use `--config` for model worksets and engine settings, and `--gpu` to select the
+first logical GPU. The default keeps the engine's GPU memory settings unchanged.
+Each configured model needs a workset profile. The helper does not reduce prompt
 length or concurrency after a failure. `--continue-on-error` continues ordinary
 case failures; fatal GPU errors still stop through the main runner's checks.
 Incomplete service or cache cleanup also stops the sweep, even with
@@ -129,10 +125,21 @@ The selected configuration is saved as
 `BM_results/<run_id>.diagnostic.json`; cases, service logs, request records,
 telemetry and summaries are under `BM_results/<run_id>/`. The default stops at
 the first failed case and returns the main runner's exit status. All selected
-80 cases must complete before treating the diagnostic as passed; completed requests alone
-do not establish that compressed restores occurred. Inspect the TLRC decode
-counters and GPU/LMCache hit counters to identify the exercised paths. Passing
-this subset does not establish acceptance of the remaining full-sweep cases.
+40 cases must complete before treating the execution check as passed. Recovery
+coverage is a separate result: `workset.json` records the actual selected sources,
+token budget and access roles; `recovery_coverage.json` records GPU cooperation,
+completed restore objects and TLRC decode evidence. The paired summary retains
+these reports alongside validity. A valid case can have `not_observed` restore
+coverage, while missing evidence is `unverified`; neither is a functional error.
+Lookup or connector hits alone do not establish completed GPU recovery.
+
+Completed MP restore-object counters establish that the path ran, but hybrid
+groups/workers can count multiple objects for the same logical tokens. They
+cannot certify the suggested 10% restored-input-token / 20% requests-with-restore
+targets, which remain explicitly unverified. Inspect coverage before the full
+sweep. An insufficient workset must be revised offline for both variants using
+new manifests/run IDs; the running helper never adjusts it from observed results.
+This subset does not establish acceptance of the remaining full-sweep cases.
 
 The diagnostic uses the same service lifecycle as the formal E2E runner.
 Each service has 120 seconds to exit gracefully, followed by up to 20 seconds
@@ -149,7 +156,7 @@ Run the full sweep with a separate run ID after inspecting the diagnostic:
 
 ```bash
 "$PYTHON_BIN" benchmarks/common/run_matrix.py --groups e2e e2e-retention \
-  --run-id paper_run_e2e
+  --run-id paper_run_e2e_workset --no-policy-optimizations
 ```
 
 ## Prepare E2E Datasets
@@ -194,9 +201,9 @@ Use --models and --sources to prepare a subset; --config selects another matrix.
 Fixed files are written under:
 
 ```text
-BM_results/e2e_inputs_long/<org>/<model>/scbench.json
-BM_results/e2e_inputs_long/<org>/<model>/longbench.json
-BM_results/e2e_inputs_long/<org>/<model>/sharegpt.json
+BM_results/e2e_inputs_workset/<org>/<model>/scbench.json
+BM_results/e2e_inputs_workset/<org>/<model>/longbench.json
+BM_results/e2e_inputs_workset/<org>/<model>/sharegpt.json
 ```
 
 They contain source IDs/row indices, the actual prepared text or original
@@ -207,15 +214,31 @@ selection. Copy this folder to the server along with the datasets. The default
 matrix requires these files before launching real-data experiments; direct
 runners may omit --source-manifest for an isolated diagnostic.
 
-Preparation writes schema v3. Loading checks tokenizer class, selection settings,
-source IDs and lengths, without hashing tokenizer files or chat templates.
-The accepted input contract is schema v3 with model-local selection records.
+Preparation writes schema v4. Loading checks tokenizer class, selection settings,
+unique source IDs/content, lengths and the workset evidence, without hashing
+tokenizer files or chat templates. The accepted source-selection contract is
+schema v4 with model-local selection records; serving input references remain schema 3.
 Each model prepares its own selection independently.
 
-SCBench selects one shortest original body from each of its 12 task
-types, for 12 records. Model-specific token lengths determine the ranking;
-quotas cannot be borrowed from another task. LongBench-v2 selects eight original bodies nearest 100K (102,400)
-tokens. Fill and every question must fit the total 128K (131,072) window after
+| Model | Minimum documents/sessions | Minimum reusable tokens | Hot QA documents |
+| --- | ---: | ---: | ---: |
+| Qwen3.5-4B | 18 | 1,760,000 | 2 |
+| Qwen3.5-9B | 14 | 1,310,000 | 1 |
+| Gemma E4B | 22 | 2,170,000 | 2 |
+| Gemma 12B | 10 | 960,000 | 1 |
+
+These fixed inputs are configured in `e2e.workset_profiles`, separately from
+engine settings. QA token budgets sum distinct retained document bodies; chat
+budgets sum the first input of each distinct session once. Selection grows
+offline until both floors are met, bounded by `workset_max_sources=4096`; missing
+eligible inputs fail explicitly. These targets do not reserve or cap GPU memory.
+
+SCBench starts with two shortest original bodies from each of its 12 task
+types, for at least 24 records, and increases every task's quota together to
+reach the token target. Model-specific token lengths determine the ranking;
+quotas cannot be borrowed from another task. LongBench-v2 ranks original bodies
+nearest 100K (102,400) tokens and keeps the smallest prefix meeting the model's
+source/token floors. Fill and every question must fit the total 128K (131,072) window after
 reserving 256 output and 16 safety tokens. Only an over-budget selected SCBench
 record is prefix-cropped, to at most 100K (102,400) body tokens; the questions,
 options and chat template remain intact. Ranking uses the original body length,
@@ -226,12 +249,13 @@ Cropping may remove answer evidence, so these excerpts are for storage-system
 measurements, not official full-document answer-accuracy evaluation.
 
 ShareGPT ranks eligible complete records by final measured request length and
-keeps the longest eight. Measure their last three user turns, using every
+keeps enough sources to meet both workset floors. Measure their last three user turns, using every
 preceding original user/assistant pair as history. Replay reference answers,
 not generated outputs, between turns. No record is padded, cycled or truncated;
 the downloaded split records are not reconstructed into unsplit conversations.
-Selection is fixed per tokenizer and reused across capacities, variants and
-restarts. Missing IDs or insufficient eligible records cause an error.
+Selection is fixed per tokenizer and reused across capacities, variants,
+policies and restarts. Duplicated reusable contexts are not counted as new
+sources. Missing IDs or insufficient eligible records cause an error.
 
 Manifests report all actual templated request lengths and the derived engine
 window: maximum prepared input + 256 + 16, bounded by 131,072. Identical tokenizer
@@ -240,6 +264,14 @@ assets and settings reuse the scan, but different templates are checked separate
 Synthetic workloads do not need fixed source files: their trace is generated
 deterministically from the token budget and seed before serving starts, targeting
 100K full input tokens with a 98K minimum while reserving every measured turn.
+
+QA fills cold sources then hot sources. Reuse preserves every cold question in
+round-robin order and inserts a hot visit before every three cold requests,
+rotating the fixed hot sources/questions. Repeated hot visits get distinct IDs
+and are included in measured work. Chat expands its distinct session pool and
+retains the selected scheduler; the diagnostic selects round_robin. The same
+certified trace and its server-tokenizer fingerprints are shared across the
+baseline/TLRC, capacity, repeat and policy dimensions within a run.
 
 PythonAPI KV generation remains separate: full KV safetensors are temporary;
 the explicitly requested small ablation export is retained.

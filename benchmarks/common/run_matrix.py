@@ -89,6 +89,29 @@ def input_inventory(cases: list[dict]) -> list[dict]:
     return files
 
 
+def matrix_workset_profile(config: dict, model_name: str) -> dict[str, int]:
+    """Resolve fixed workload sizing independently of engine memory settings."""
+    profiles = config.get("workset_profiles")
+    if not isinstance(profiles, dict) or model_name not in profiles:
+        raise ValueError(f"Missing e2e.workset_profiles entry for {model_name}")
+    profile = profiles[model_name]
+    required = {"sample_limit", "workset_min_tokens", "hot_source_count"}
+    if not isinstance(profile, dict) or set(profile) != required:
+        raise ValueError(f"Workset profile for {model_name} must contain {sorted(required)}")
+    resolved = {**profile,
+                "workset_max_sources": config.get("workset_max_sources", 4096),
+                "cold_requests_per_hot": config.get("cold_requests_per_hot", 3)}
+    for key, value in resolved.items():
+        minimum = 0 if key in ("workset_min_tokens", "hot_source_count") else 1
+        if type(value) is not int or value < minimum:
+            raise ValueError(f"Workset {key} for {model_name} must be an integer >= {minimum}")
+    if resolved["sample_limit"] > resolved["workset_max_sources"]:
+        raise ValueError(f"Workset sample_limit exceeds workset_max_sources for {model_name}")
+    if resolved["hot_source_count"] >= resolved["sample_limit"]:
+        raise ValueError(f"Workset hot sources must leave at least one cold source for {model_name}")
+    return resolved
+
+
 def expand(config: dict, groups: list[str], models: list[str] | None,
            engine_overrides: dict | None = None, *,
            policy_ablation: bool = False) -> list[dict]:
@@ -142,6 +165,7 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
                                                 execution_mode="multi_stream", workspace_reuse=micro["workspace_reuse"])
                                 add(group, case)
                 continue
+            workset = matrix_workset_profile(e2e, name)
             engine_options = matrix_engine_options(e2e, model, e2e["engine"])
             engine_options.update(engine_overrides or {})
             engine_option_arguments(engine_options, e2e["engine"])
@@ -184,7 +208,12 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
                                                 "engine_options": engine_options,
                                                 "passes": e2e["passes"],
                                                 "sample_limit": (len(e2e["scbench_tasks"]) * e2e["scbench_samples_per_config"]
-                                                                 if source == "scbench" else e2e["sample_limit"]),
+                                                                 if source == "scbench" else workset["sample_limit"]),
+                                                "workset_min_tokens": workset["workset_min_tokens"],
+                                                "workset_max_sources": workset["workset_max_sources"],
+                                                "hot_source_count": (workset["hot_source_count"]
+                                                                     if workload == "long-doc-qa" else 0),
+                                                "cold_requests_per_hot": workset["cold_requests_per_hot"],
                                                 "source_manifest": (str(Path(e2e["source_manifest_root"]) / name / f"{source}.json").replace("\\", "/")
                                                                     if source != "synthetic" else None),
                                                 "min_input_tokens": e2e["synthetic_min_input_tokens"] if source == "synthetic" else 0,
@@ -201,8 +230,11 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
 
 
 def e2e_input_reference(root: Path, case: dict) -> Path:
+    # Cache/storage settings and independent repetitions cannot select another
+    # request trace. Certify the same frozen inputs across the whole comparison.
     paired = {k: v for k, v in case.items()
-              if k not in ("scenario", "case_id", "groups")}
+              if k not in ("scenario", "case_id", "groups", "l1_size_gib",
+                           "repeat", "retain", "policy_optimizations", "cooldown_seconds")}
     return root / "input_tokenization" / f"{case_id(paired)}.json"
 
 
@@ -216,6 +248,10 @@ def e2e_command(case: dict, directory: Path, python: str, *,
                "--seed", str(case["seed"]), "--output-dir", str(directory), "--run-id", case["case_id"],
                "--l2-prefetch-policy", "retain" if case["retain"] else "default"]
     command += ["--policy-optimizations" if case["policy_optimizations"] else "--no-policy-optimizations"]
+    command += ["--workset-min-tokens", str(case["workset_min_tokens"]),
+                "--workset-max-sources", str(case["workset_max_sources"]),
+                "--hot-source-count", str(case["hot_source_count"]),
+                "--cold-requests-per-hot", str(case["cold_requests_per_hot"])]
     command += ["--codec-chunk-size", "65536"]
     command += ["--lookup-metrics-timeout-s", str(lookup_metrics_timeout_s)]
     reference = e2e_input_reference(directory.parent.parent, case)

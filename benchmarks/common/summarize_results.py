@@ -16,6 +16,7 @@ from common.experiment_utils import (
     case_id, validate_completion_receipt, validate_matrix_manifest, workspace_path, write_csv, write_json,
 )
 from LMCache_e2e.validity import normalize_kv_capacity
+from LMCache_e2e.recovery_coverage import summarize_recovery_coverage
 
 
 _REQUEST_ID_FIELDS = ("token_pair_label", "phase", "iteration", "request_index", "prompt_id")
@@ -115,6 +116,9 @@ def pair_e2e_cases(cases: list[dict]) -> list[dict]:
         result["validity"] = {name: item["validity"] for name, item in (("baseline", baseline), ("tlrc", tlrc))}
         result["output_integrity"] = {name: item["output_integrity"]
                                       for name, item in (("baseline", baseline), ("tlrc", tlrc))}
+        result["recovery_coverage"] = {
+            name: item.get("recovery_coverage", summarize_recovery_coverage({}))
+            for name, item in (("baseline", baseline), ("tlrc", tlrc))}
         observed = {name: observed_committed_wall_ms(item.get("windows"))
                     if item["output_integrity"].get("artifacts_present", True) else None
                     for name, item in (("baseline", baseline), ("tlrc", tlrc))}
@@ -237,6 +241,7 @@ def summarize(root: Path) -> None:
         integrity = output_integrity(directory, case, manifest["execution_identity"], state["status"])
         if case["kind"] == "e2e":
             records, capacity, windows = [], {}, None
+            coverage = summarize_recovery_coverage({})
             try:
                 records = json_lines(directory / "requests.jsonl")
                 if any(not isinstance(row, dict) for row in records):
@@ -247,6 +252,11 @@ def summarize(root: Path) -> None:
                 integrity.update(status="invalid", reason=str(error))
                 records = []
                 validity = measurement_validity({})
+            try:
+                coverage = summarize_recovery_coverage(scenario_artifacts(
+                    directory, case["scenario"], records, "recovery_coverage.json"))
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                coverage["error"] = str(error)
             if (directory / "runs.csv").is_file():
                 try:
                     with (directory / "runs.csv").open(newline="", encoding="utf-8") as handle:
@@ -257,7 +267,7 @@ def summarize(root: Path) -> None:
                 integrity.update(status="invalid", artifacts_present=False, reason="Completed case has no runs.csv")
             e2e_cases.append({"config": case, "status": state["status"], "records": records,
                               "validity": validity, "output_integrity": integrity, "capacity": capacity,
-                              "windows": windows})
+                              "windows": windows, "recovery_coverage": coverage})
         if state["status"] != "complete":
             continue
         if case["kind"] == "e2e":
@@ -268,6 +278,8 @@ def summarize(root: Path) -> None:
                 result = {"case_id": case["case_id"], "kind": "e2e", "phase": phase,
                           "request_count": len(rows), "failed_requests": sum(not row["ok"] for row in rows),
                           "policy_optimizations": case.get("policy_optimizations"),
+                          "recovery_evidence_status": coverage["status"],
+                          "recovery_coverage_targets_status": coverage["coverage_targets_status"],
                           "measurement_validity": validity["status"],
                           "output_integrity": integrity["status"],
                           "measurement_runtime_error_count": validity["measurement_runtime_error_count"],
@@ -319,7 +331,7 @@ def summarize(root: Path) -> None:
     pair_rows = []
     for pair in pairs:
         generated = pair.get("generated_work", {})
-        pair_rows.append({"pair_id": pair["pair_id"], "model": pair["config"].get("model"),
+        row = {"pair_id": pair["pair_id"], "model": pair["config"].get("model"),
                           "source": pair["config"].get("source"), "workload": pair["config"].get("workload"),
                           "l1_size_gib": pair["config"].get("l1_size_gib"), "repeat": pair["config"].get("repeat"),
                           "policy_optimizations": pair["config"].get("policy_optimizations"),
@@ -337,7 +349,14 @@ def summarize(root: Path) -> None:
                           "finish_reason_differing_requests": sum(row["field"] == "finish_reason"
                                                                  for row in generated.get("differences", [])),
                           "gpu_kv_capacity_status": json.dumps({label: value["status"] for label, value in
-                                                                 pair.get("gpu_kv_capacity", {}).items()}, sort_keys=True)})
+                                                                 pair.get("gpu_kv_capacity", {}).items()}, sort_keys=True)}
+        for scenario in ("baseline", "tlrc"):
+            coverage = pair.get("recovery_coverage", {}).get(scenario, {})
+            row[f"{scenario}_recovery_evidence_status"] = coverage.get("status")
+            for field in ("completed_restore_objects_lower_bound", "tlrc_decode_successes",
+                          "connector_reported_hit_input_ratio", "coverage_targets_status"):
+                row[f"{scenario}_{field}"] = coverage.get(field)
+        pair_rows.append(row)
     write_csv(root / "summary" / "e2e_pairs.csv", pair_rows)
     if not pair_rows:
         (root / "summary" / "e2e_pairs.csv").write_text("", encoding="utf-8")
@@ -347,6 +366,7 @@ def summarize(root: Path) -> None:
         "p99_minimum_samples": 1000,
         "inference": "descriptive statistics only; no confidence interval or significance claim",
         "cache_counters": "sum committed window deltas; continuous chat uses its final whole-window delta once. GPU, connector and LMCache lookup counters have separate denominators",
+        "recovery_coverage": "recovery_coverage.json reports QA reuse or continuous chat separately from measurement validity. Stream-completed object counts establish path use; connector hits do not. Object/group/worker counts cannot certify unique restored-token or request-fraction targets. Missing evidence stays unverified and never changes paired validity or removes observations",
         "pairing": "complete manifest case config, excluding only scenario/case_id/groups; pair checks include actual request fingerprints and physical GPU KV geometry",
         "validity": "missing validity.json is unverified; known runtime errors invalidate comparisons even when status.json says complete",
         "output_integrity": "all completed case types verify their sealed output receipt. Missing receipt is unverified; invalid readable data retain descriptive observations with an invalid label. Missing/unreadable micro records have no observations; an invalid case does not drop other cases",
