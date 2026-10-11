@@ -74,7 +74,10 @@ Qwen3.5-4B/9B, Gemma-4-E4B-it/12B-it. The default engine is vLLM.
 TLRC uses EXP, ANS, 64 KiB,
 the core's device-operation defaults, and upstream LMCache batching/transport.
 Codec JSON only selects representation, algorithm and codec chunk bytes.
-The E2E total context ceiling is 128K (131,072 tokens), with up to 256 output tokens.
+The E2E total context ceiling is 128K (131,072 tokens), with up to 1,024 output tokens.
+With the 16-token safety margin, a full templated input may contain at most
+130,032 tokens. The output budget is a ceiling, not a forced response length;
+natural EOS remains enabled. Both variants and the diagnostic use the same budget.
 Synthetic long-doc QA, SCBench QA and LongBench QA use request concurrency **1**
 for both fill and reuse. Synthetic and ShareGPT multi-round chat use concurrency
 up to **4** across distinct sessions; turns within a session remain ordered.
@@ -131,6 +134,12 @@ settings, unique source IDs/content, token lengths and the fixed workset budget;
 it does not hash tokenizer/template
 assets. Each model has its own prepared inputs and source manifest.
 A manifest directory represents one selection configuration.
+Output-token budgets are part of that configuration. For a different budget,
+including manifests prepared with 256 output tokens, choose a fresh
+`e2e.source_manifest_root` in a config copy and run
+`prepare_e2e_samples.py --config <config>` again. Use that same config and a new run ID for both the
+formal runner and diagnostic; source lists and serving input references are
+never silently reused across incompatible budgets.
 
 The fixed model-specific worksets are:
 
@@ -499,6 +508,31 @@ records request errors, response excerpts for malformed JSON, invalid state,
 deadline failures and successful idle observations. Unavailable status is never
 treated as idle storage.
 
+For the vLLM non-lazy MP connector, a benchmark-owned loopback HTTP receiver
+starts before each serving attempt. The engine uses upstream
+`LMCACHE_REQUEST_TELEMETRY_TYPE=fastapi` and
+`LMCACHE_REQUEST_TELEMETRY_ENDPOINT` to report `request_store_finished` events.
+The receiver matches actual engine request IDs and the expected KV-writer ranks;
+duplicates do not count as extra completed requests. HTTP completion alone or a
+temporarily empty storage-controller queue cannot establish request-store
+completion. The notification also covers requests ending without a store, and
+does not promise successful caching of every block or completed L2 writes.
+
+At each existing QA commit boundary, and only the final continuous-chat boundary,
+the runner first waits for these request receipts, then waits for LMCache storage
+controllers to settle. Warmup uses the same completion check before cache cleanup.
+Receipt waiting is included in committed time, alongside storage settling, but
+not in foreground request latency. There is no new per-request wait or barrier
+between chat passes. Upstream notification delivery has no retry guarantee;
+missing receipts time out with diagnostics and fail the case rather than being
+interpreted as idle storage. Baseline and TLRC use the same completion protocol.
+
+SGLang's MP path has no equivalent upstream request-store notification interface.
+Its runner retains storage-controller status checks and records request-store
+completion as unverified; empty controller queues alone do not certify that all
+accepted RPC work has completed. The output budget and leader-first shutdown
+apply to both engines, but the receipt-based completion guarantee is vLLM-specific.
+
 vLLM cache-counter collection uses the same --request-timeout-s total budget,
 with connection/read timeouts clipped to the remaining budget (at most 5 seconds).
 It checks engine liveness and retries transient HTTP/transport failures and
@@ -534,11 +568,26 @@ Standalone runners retain their existing BM_results/LMCache_e2e defaults.
 The scheduler waits for GPU idle at experiment boundaries, records temperature
 and utilization, and stops on fatal CUDA/native crashes. Ctrl-C allows worker
 finally blocks to terminate servers before temporary FS cleanup.
-Service shutdown allows 120 seconds for graceful exit, then signals the owned
-process group and leader forcibly and waits up to 20 seconds. On Linux, live
-children remain part of this check even after the group leader exits; zombies
-awaiting their reaper are not active writers. Each service is stopped independently
-so one exception cannot skip the other service's shutdown.
+The request-receipt mapping supports the configured non-MLA models with tensor
+parallel workers and one pipeline stage; pipeline parallelism is rejected before
+launch rather than treating missing rank receipts as successful completion.
+
+vLLM receives its native `--shutdown-timeout 300` by default, while the runner allows
+360 seconds for service-led exit. A positive `--shutdown-timeout` override is
+supported by the direct/matrix runners and the vLLM engine profile's
+`shutdown_timeout` field. Its outer wait is the configured timeout plus 60 seconds,
+with a 120-second minimum. LMCache and SGLang use 360 seconds. The runner initially
+sends SIGTERM only to the owned service leader so the engine can coordinate
+connector and child-process teardown.
+LMCache and the request receiver remain available while the engine exits. Once
+the engine process tree has stopped, the runner checks LMCache storage again
+before stopping LMCache. Timeout escalation sends SIGTERM to the owned process
+group, waits 20 seconds, then uses SIGKILL with a further 20-second deadline.
+On Linux, live children remain part of this check even after the leader exits;
+zombies awaiting their reaper are not active writers. If the engine cannot be
+confirmed stopped or post-engine storage settling cannot be confirmed, LMCache
+and its L2 directory remain available and cleanup fails. This stops the sweep
+rather than closing storage under potentially active work.
 
 Each scenario records the shutdown and temporary `lmcache_l2_fs` removal in
 `cleanup.json`. Logs, requests and telemetry are retained. L2 deletion is confined

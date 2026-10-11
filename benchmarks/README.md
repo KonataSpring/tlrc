@@ -476,6 +476,12 @@ to at most 100K (102,400) body tokens, preserving questions/options. Fitting rec
 are unchanged. LongBench/ShareGPT are not cropped, and real sources are not padded.
 Manifests record original/retained lengths; cropped excerpts do not establish
 official full-document answer accuracy.
+The output ceiling is 1,024 tokens for both formal E2E and diagnostic runs.
+Source manifests prepared with a different budget need regeneration: select a
+fresh `e2e.source_manifest_root` in a config copy, pass that copy to
+`prepare_e2e_samples.py --config <config>`, and use the same config plus new run
+IDs for serving. Existing source lists and prepared-request references are not
+overwritten or treated as compatible merely because their schema matches.
 See [sample preparation](helper/README.md#freeze-e2e-input-samples).
 
 The benchmark runners do not download models or datasets during timed runs. If a required model or dataset path is missing, the script should fail early with a path-oriented error.
@@ -615,7 +621,7 @@ four models. The two chat workloads each use all three schedules. Synthetic QA
 fills the complete document before its reuse requests; there is no configured
 pre-store fraction, and eligible prefix reuse is not a guaranteed hit rate.
 E2E has a 128K total context ceiling (131,072 tokens), up to
-256 output tokens. Synthetic long-doc QA, SCBench QA and LongBench QA use
+1,024 output tokens. Synthetic long-doc QA, SCBench QA and LongBench QA use
 concurrency 1; synthetic and ShareGPT multi-round chat use up to 4 concurrent
 sessions. These workload-specific defaults also apply to the helper diagnostic,
 with identical limits for raw and TLRC. There is no E2E context/concurrency sweep.
@@ -659,8 +665,10 @@ ShareGPT expands its ranked pool of eligible complete records to the fixed token
 target and replays their final
 three user turns with all prior original pairs; generated outputs do not alter history.
 Before serving, each corpus's window is derived from its maximum actual prepared
-input + 256 output + 16 safety tokens, capped at 131,072, and shared across variants.
-Report actual input tokens, not the cap, as workload size.
+input + 1,024 output + 16 safety tokens, capped at 131,072, and shared across variants.
+Thus the maximum full templated input is 130,032 tokens. Natural EOS stays
+enabled; the output ceiling does not force equal response lengths. Report actual
+input and output tokens, not their caps, as workload size.
 
 Capacity sweeps are part of the main experiment. They use the same five budgets
 for each model and variant; selecting only one budget narrows a
@@ -676,6 +684,23 @@ prefix and LMCache L1/L2 counters are recorded separately with their own query
 denominators. Continuous-chat deltas cover the final committed window without
 adding metrics-polling barriers between passes. High GPU hit rates can reduce
 LMCache/TLRC work, so use the counters when interpreting latency differences.
+
+Formal E2E and diagnostic share completion and shutdown handling. On vLLM's
+non-lazy MP path, the runner receives upstream `request_store_finished` callbacks
+for actual request IDs and KV-writer ranks, then waits for storage controllers
+to settle. Receipt waits are included in committed time at the existing QA pass
+boundaries or final chat-window boundary; foreground request timing and chat
+concurrency are unchanged. Missing receipts invalidate completion confirmation.
+The engine receives native `--shutdown-timeout 300` by default; the runner allows 360 seconds
+for leader-coordinated shutdown before process-group TERM/KILL escalation.
+An explicit positive vLLM timeout gives the outer wait an additional 60 seconds
+(at least 120 seconds total). SGLang shares the output budget and shutdown order,
+but has no equivalent upstream request-store receipts; its completion evidence
+remains explicitly unverified beyond storage-controller status checks.
+LMCache remains available until the engine has stopped and the final storage
+check completes; unconfirmed drain retains LMCache and its L2 directory and
+stops the sweep. See [results and safety](LMCache_e2e/README.md#results-and-safety)
+for the precise lifecycle and evidence boundaries.
 
 Do not count repeats as independent samples.
 

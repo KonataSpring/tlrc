@@ -404,6 +404,8 @@ def _completion_output_names(directory: Path, case: dict) -> list[str]:
         names.extend((f"{prefix}/validity.json", f"{prefix}/engine_kv_capacity.json"))
         if "workset_min_tokens" in case:
             names.extend((f"{prefix}/workset.json", f"{prefix}/recovery_coverage.json"))
+        if "request_store_completion" in case:
+            names.append(f"{prefix}/store_completion.json")
     _require_readable_outputs(directory, names)
     for label in sorted(labels):
         prefix = f"{label}/{scenario}"
@@ -419,6 +421,13 @@ def _completion_output_names(directory: Path, case: dict) -> list[str]:
         capacity = json.loads((directory / prefix / "engine_kv_capacity.json").read_text(encoding="utf-8"))
         if not isinstance(capacity, dict) or capacity.get("engine") != case["engine"]:
             raise ValueError(f"Missing or mismatched engine capacity evidence: {prefix}")
+        if case.get("request_store_completion") == "native_telemetry":
+            stores = json.loads((directory / prefix / "store_completion.json").read_text(encoding="utf-8"))
+            if (stores.get("status") != "ready" or stores.get("error") is not None
+                    or stores.get("missing") != {} or stores.get("expected_requests", 0) <= 0
+                    or stores.get("completed_requests") != stores.get("expected_requests")
+                    or stores.get("received_receipts") != stores.get("expected_receipts")):
+                raise ValueError(f"Request-store completion receipts are not confirmed: {prefix}")
     return names
 
 

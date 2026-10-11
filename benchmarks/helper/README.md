@@ -65,6 +65,9 @@ preview reports the selected limits; it does not maintain separate defaults.
 Input/output lengths, selected documents, codec options, native cache cooperation
 and the `default` L2 prefetch policy also follow the main E2E matrix. The other
 chat schedules are outside this diagnostic subset.
+The default output ceiling is 1,024 tokens, with natural EOS enabled. Each
+request still reserves 16 safety tokens within the 128K total context limit;
+the maximum full templated input is 130,032 tokens.
 Changing concurrency changes case identities; use a new run ID rather than
 resuming a run with different settings. The default selection contains 20
 conditions, each with a baseline/TLRC pair.
@@ -141,14 +144,33 @@ new manifests/run IDs; the running helper never adjusts it from observed results
 This subset does not establish acceptance of the remaining full-sweep cases.
 
 The diagnostic uses the same service lifecycle as the formal E2E runner.
-Each service has 120 seconds to exit gracefully, followed by up to 20 seconds
-after forced termination. These are runner deadlines, not cache-lock TTLs.
-On success, failure or Ctrl-C, it stops the owned services before removing
+For vLLM's non-lazy MP path, the benchmark starts a loopback receiver before the
+engine and uses upstream `request_store_finished` notifications to confirm each
+actual request ID and expected KV-writer rank. At existing QA pass boundaries
+and the final chat window, it waits for those receipts before storage-controller
+settling. This wait contributes to committed time; no new per-request or
+intermediate-chat barrier is added. Missing receipts fail completion confirmation
+even when `/status` reports empty queues. Notifications do not establish that
+every block was cached successfully or that L2 writes have completed.
+SGLang has no equivalent upstream receipt interface: its request-store completion
+remains explicitly unverified, even after storage-controller status settles.
+The common output budget and leader-first shutdown still apply to SGLang.
+
+vLLM gets native `--shutdown-timeout 300` by default; the runner gives service-led
+shutdown 360 seconds, signalling only the leader first. A vLLM engine profile
+can set a positive `shutdown_timeout`; the outer wait is then that value plus
+60 seconds, with a minimum of 120 seconds. The engine exits while LMCache
+and the receipt receiver remain available; LMCache is checked again and stopped
+afterward. Escalation allows 20 seconds after process-group SIGTERM and a further
+20 seconds after SIGKILL. These are lifecycle deadlines, not cache-lock TTLs.
+On success, failure or Ctrl-C, cleanup coordinates the owned services before removing
 each scenario's temporary `lmcache_l2_fs` directory. Logs, requests and telemetry
 remain available. `cleanup.json` in the scenario directory records process
 termination and L2 removal separately. If a process cannot be confirmed stopped,
 its cache is retained and the sweep stops; the report identifies the unresolved
-process instead of claiming cleanup succeeded. Completed measurements are still
+process instead of claiming cleanup succeeded. Unconfirmed post-engine storage
+settling also retains LMCache and its L2 directory and stops the sweep.
+Completed measurements are still
 saved when only teardown fails, but the case is not marked complete.
 
 Run the full sweep with a separate run ID after inspecting the diagnostic:
@@ -218,6 +240,12 @@ unique source IDs/content, lengths and the workset evidence, without hashing
 tokenizer files or chat templates. The accepted source-selection contract is
 schema v4 with model-local selection records; serving input references remain schema 3.
 Each model prepares its own selection independently.
+The selection settings include the output budget. Manifests prepared for a
+different budget, including 256 output tokens, require a fresh
+`e2e.source_manifest_root` in a config copy. Regenerate with
+`prepare_e2e_samples.py --config <config>` and pass the same config to the
+formal runner and diagnostic. Use new run IDs so serving input references and
+completed results retain their original request budgets.
 
 | Model | Minimum documents/sessions | Minimum reusable tokens | Hot QA documents |
 | --- | ---: | ---: | ---: |
@@ -238,7 +266,7 @@ reach the token target. Model-specific token lengths determine the ranking;
 quotas cannot be borrowed from another task. LongBench-v2 ranks original bodies
 nearest 100K (102,400) tokens and keeps the smallest prefix meeting the model's
 source/token floors. Fill and every question must fit the total 128K (131,072) window after
-reserving 256 output and 16 safety tokens. Only an over-budget selected SCBench
+reserving 1,024 output and 16 safety tokens. Only an over-budget selected SCBench
 record is prefix-cropped, to at most 100K (102,400) body tokens; the questions,
 options and chat template remain intact. Ranking uses the original body length,
 not its cropped length. Fitting records are unchanged, and fill/reuse share the
@@ -257,7 +285,7 @@ policies and restarts. Duplicated reusable contexts are not counted as new
 sources. Missing IDs or insufficient eligible records cause an error.
 
 Manifests report all actual templated request lengths and the derived engine
-window: maximum prepared input + 256 + 16, bounded by 131,072. Identical tokenizer
+window: maximum prepared input + 1,024 + 16, bounded by 131,072. Identical tokenizer
 assets and settings reuse the scan, but different templates are checked separately.
 
 Synthetic workloads do not need fixed source files: their trace is generated

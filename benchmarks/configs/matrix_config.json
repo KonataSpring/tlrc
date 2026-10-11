@@ -49,7 +49,7 @@
     "queries_per_document": 2,
     "max_queries_per_document": 4,
     "mrc_rounds": 3,
-    "output_tokens": 256,
+    "output_tokens": 1024,
     "concurrency": {"long-doc-qa": 1, "multi-round-chat": 4},
     "capacity_gib": [16, 32, 48, 64, 80],
     "schedules": ["round_robin", "session_burst", "zipf"]

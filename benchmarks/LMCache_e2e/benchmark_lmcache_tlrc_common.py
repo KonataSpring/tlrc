@@ -6,6 +6,7 @@ import csv
 import hashlib
 import http.client
 import json
+import math
 import os
 import random
 import re
@@ -22,7 +23,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Literal, Sequence, Mapping
+from typing import Any, Callable, Iterable, Literal, Sequence, Mapping
 
 
 SCRIPT_PATH = Path(__file__).resolve()
@@ -33,9 +34,11 @@ sys.path.insert(0, str(BENCHMARKS_DIR))
 from common.experiment_utils import runtime_info, write_json
 from LMCache_e2e.engine_configuration import (
     DEFAULT_LMCACHE_LOCK_TTL_SECONDS,
+    DEFAULT_VLLM_SHUTDOWN_TIMEOUT_SECONDS,
     DEFAULT_REQUEST_CONCURRENCY,
     aligned_chunk_from_startup, chunk_size_argument, model_profile, recorded_geometry,
     lmcache_endpoint_arguments, validate_server_extra_args,
+    validate_store_receipt_topology,
     workload_request_concurrency,
 )
 from LMCache_e2e.engine_metrics import cache_counter_delta, read_cache_counters
@@ -43,6 +46,7 @@ from LMCache_e2e.lookup_metrics import (
     DEFAULT_LOOKUP_METRICS_TIMEOUT_S, lookup_metrics_timeout, read_lookup_counters,
 )
 from LMCache_e2e.recovery_coverage import build_recovery_coverage
+from LMCache_e2e.store_completion import StoreCompletionReceiver
 from LMCache_e2e.request_tokens import (
     PreparedChatRequest, PromptTokenMismatch, ServerChatPreflight,
     read_input_reference, verify_input_reference,
@@ -78,7 +82,7 @@ DEFAULT_SHAREGPT_RELATIVE_PATH = (
 )
 DEFAULT_DATASET_SPLIT = "train"
 DEFAULT_MODEL_NAME = "Qwen/Qwen3.5-4B"
-DEFAULT_TOKEN_PAIR_SPECS = ("(32768,256)",)
+DEFAULT_TOKEN_PAIR_SPECS = ("(32768,1024)",)
 DEFAULT_LDQA_DOCUMENT_LENGTH = 10000
 DEFAULT_LDQA_QUESTION_TOKEN_RESERVE = 512
 ENGINE_WARMUP_REQUEST_COUNT = 5
@@ -237,6 +241,7 @@ class RequestMetric:
     input_group_id: str = ""
     workset_role: str = "session"
     source_query_index: int | None = None
+    engine_request_id: str | None = None
 
 
 @dataclass
@@ -337,10 +342,17 @@ class IterationMetric:
     lookup_token_hit_rate: float | None = None
 
     policy_optimizations: bool = False
+    request_store_wait_ms: float | None = None
+    request_store_completion: str = "unverified"
 
 
 class ManagedProcess:
-    def __init__(self, name: str, cmd: Sequence[str], env: dict[str, str], log_path: Path):
+    def __init__(
+        self, name: str, cmd: Sequence[str], env: dict[str, str], log_path: Path,
+        *, shutdown_timeout_s: float = 360.0,
+    ):
+        if not math.isfinite(shutdown_timeout_s) or shutdown_timeout_s <= 0:
+            raise ValueError("shutdown_timeout_s must be finite and positive")
         self.name = name
         self.cmd = list(cmd)
         self.env = dict(env)
@@ -348,9 +360,12 @@ class ManagedProcess:
         self.proc: subprocess.Popen[str] | None = None
         self._log_fh: Any | None = None
         self._stopped = False
+        self.shutdown_timeout_s = shutdown_timeout_s
+        self.stop_report: dict[str, Any] = {}
 
     def start(self) -> None:
         self._stopped = False
+        self.stop_report = {}
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log_fh = self.log_path.open("w", encoding="utf-8")
         self._log_fh.write("$ " + " ".join(self.cmd) + "\n\n")
@@ -448,20 +463,62 @@ class ManagedProcess:
                 return False
             time.sleep(min(0.05, remaining))
 
-    def stop(self, timeout_s: float = 120.0, *, kill_timeout_s: float = 20.0) -> None:
+    def stop(
+        self, timeout_s: float | None = None, *,
+        terminate_timeout_s: float = 20.0, kill_timeout_s: float = 20.0,
+    ) -> None:
+        timeout_s = self.shutdown_timeout_s if timeout_s is None else timeout_s
+        if any(not math.isfinite(value) or value <= 0
+               for value in (timeout_s, terminate_timeout_s, kill_timeout_s)):
+            raise ValueError("Process shutdown timeouts must be finite and positive")
         try:
-            if self._stopped or self.proc is None:
+            if self._stopped:
                 return
-            self._signal_tree("terminate")
-            if not self._wait_stopped(timeout_s):
-                self._signal_tree("kill")
-                if not self._wait_stopped(kill_timeout_s):
-                    raise RuntimeError(
-                        f"{self.name} process tree (pid={self.proc.pid}) is still active "
-                        f"after terminate ({timeout_s}s) and kill ({kill_timeout_s}s)"
-                    )
+            self.stop_report = {
+                "phases": [], "forced_escalation": False, "stopped": False,
+            }
+            if self.proc is None:
+                self.stop_report.update(stopped=True, returncode=None)
+                self._stopped = True
+                return
+            # The service leader owns its connector and child-process teardown.
+            # Signalling the group here would interrupt that coordination.
+            phases = (
+                ("leader_terminate", timeout_s),
+                ("group_terminate", terminate_timeout_s),
+                ("group_kill", kill_timeout_s),
+            )
+            for phase, budget in phases:
+                if self._wait_stopped(0):
+                    break
+                started = time.monotonic()
+                if phase == "leader_terminate":
+                    if self.proc.poll() is None:
+                        try:
+                            self.proc.terminate()
+                        except ProcessLookupError:
+                            pass
+                else:
+                    self.stop_report["forced_escalation"] = True
+                    self._signal_tree("kill" if phase == "group_kill" else "terminate")
+                stopped = self._wait_stopped(budget)
+                self.stop_report["phases"].append({
+                    "action": phase, "timeout_s": budget,
+                    "elapsed_s": time.monotonic() - started, "stopped": stopped,
+                })
+                if stopped:
+                    break
+            if not self._wait_stopped(0):
+                raise RuntimeError(
+                    f"{self.name} process tree (pid={self.proc.pid}) is still active "
+                    f"after leader terminate ({timeout_s}s), group terminate "
+                    f"({terminate_timeout_s}s) and kill ({kill_timeout_s}s)"
+                )
             self._stopped = True
         finally:
+            if self.stop_report:
+                self.stop_report["stopped"] = self._stopped
+                self.stop_report["returncode"] = self.poll()
             if self._log_fh is not None:
                 try:
                     self._log_fh.close()
@@ -471,20 +528,43 @@ class ManagedProcess:
 
 def stop_serving_processes(
     processes: Sequence[tuple[str, ManagedProcess | None]],
+    *, before_lmcache_stop: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Attempt every owned service; one shutdown error must not skip the others."""
+    """Stop producers before LMCache; retain the service if safe drain is unknown."""
     records: list[dict[str, Any]] = []
     seen: set[int] = set()
-    for name, process in reversed(processes):
+    # Keep the dependency order explicit even if the caller's list changes.
+    ordered = sorted(reversed(processes), key=lambda item: item[0] == "lmcache")
+    for name, process in ordered:
         if process is None or id(process) in seen:
             continue
         seen.add(id(process))
         record = {"name": name, "pid": getattr(process, "pid", None), "stopped": False}
+        if name == "lmcache" and any(not item["stopped"] for item in records):
+            record.update(
+                action="retained", error_type="ProducerStillActive",
+                error="LMCache retained because an engine process tree is still active",
+            )
+            records.append(record)
+            continue
         try:
+            if (name == "lmcache" and before_lmcache_stop is not None
+                    and process.pid is not None and process.poll() is None):
+                try:
+                    before_lmcache_stop()
+                except Exception as error:
+                    record.update(
+                        action="retained", error_type=type(error).__name__,
+                        error=f"LMCache retained because post-engine drain was not confirmed: {error}",
+                    )
+                    records.append(record)
+                    continue
             process.stop()
             record["stopped"] = True
         except Exception as error:
             record.update(error_type=type(error).__name__, error=str(error))
+        if getattr(process, "stop_report", None):
+            record["shutdown"] = process.stop_report
         records.append(record)
     return {"processes": records, "processes_stopped": all(r["stopped"] for r in records)}
 
@@ -2086,7 +2166,7 @@ def wait_for_lmcache_storage_idle(
     process: ManagedProcess | None = None,
     diagnostics_path: Path | None = None,
 ) -> StorageSettleResult:
-    """Poll LMCache /status until all asynchronous storage work drains."""
+    """Poll controller-owned storage work; caller must first confirm request stores."""
     started = time.perf_counter()
     deadline = started + args.request_timeout_s
     poll_count = 0
@@ -2161,7 +2241,7 @@ def settle_lmcache_storage(
     args: argparse.Namespace, *, process: ManagedProcess | None = None,
     diagnostics_path: Path | None = None,
 ) -> StorageSettleResult:
-    """Commit asynchronous LMCache work and return its terminal status."""
+    """Drain storage controllers after the caller's request-completion boundary."""
     return wait_for_lmcache_storage_idle(args, process=process, diagnostics_path=diagnostics_path)
 
 
@@ -2258,6 +2338,7 @@ class Completion:
     prompt_tokens: int | None
     tpot_ms: float | None
     finish_reason: str | None
+    request_id: str | None = None
 
 
 def chat_completion(
@@ -2271,7 +2352,7 @@ def chat_completion(
         usage = body.get("usage") or {}
         return Completion(str((choice.get("message") or {}).get("content") or ""),
                           None, None, usage.get("completion_tokens"), usage.get("prompt_tokens"),
-                          None, choice.get("finish_reason"))
+                          None, choice.get("finish_reason"), body.get("id"))
     request = urllib.request.Request(base_url.rstrip("/") + "/v1/chat/completions",
         data=prepared.body, method="POST", headers={"Content-Type": "application/json"})
     parts = []
@@ -2279,6 +2360,7 @@ def chat_completion(
     first = visible_first = last = None
     usage = {}
     finish_reason = None
+    request_id = None
     completed = False
     with urllib.request.urlopen(request, timeout=timeout_s) as response:
         for raw_line in response:
@@ -2294,6 +2376,10 @@ def chat_completion(
             event = json.loads(data)
             if event.get("error"):
                 raise RuntimeError(str(event["error"]))
+            if event.get("id") is not None:
+                if request_id is not None and request_id != event["id"]:
+                    raise RuntimeError("SSE response changed its request id")
+                request_id = event["id"]
             if event.get("usage"):
                 usage = event["usage"]
             choices = event.get("choices") or []
@@ -2319,7 +2405,7 @@ def chat_completion(
             if isinstance(tokens, int) and tokens > 1 and first is not None and last is not None else None)
     return Completion("".join(parts), None if first is None else (first - start) * 1000,
                       None if visible_first is None else (visible_first - start) * 1000,
-                      tokens, usage.get("prompt_tokens"), tpot, finish_reason)
+                      tokens, usage.get("prompt_tokens"), tpot, finish_reason, request_id)
 
 
 def request_input_metadata(prompt: PromptRecord, chunk_tokens: int | None = None) -> dict[str, Any]:
@@ -2348,6 +2434,7 @@ def run_one_request(
     temperature: float,
     timeout_s: float,
     stream: bool,
+    store_completion: StoreCompletionReceiver | None = None,
 ) -> tuple[RequestMetric, str]:
     started_ns = time.time_ns()
     t0 = time.perf_counter()
@@ -2358,6 +2445,8 @@ def run_one_request(
                 or prepared.parameters != (model_name, max_tokens, temperature, stream, args.seed)):
             raise PromptTokenMismatch("Request has not been certified for these serving parameters")
         completion = chat_completion(base_url=base_url, prepared=prepared, timeout_s=timeout_s)
+        if store_completion is not None:
+            store_completion.expect(completion.request_id)
         output_text, ttft_ms = completion.text, completion.ttft_ms
         if type(completion.prompt_tokens) is not int or completion.prompt_tokens != prompt.input_tokens:
             raise PromptTokenMismatch(
@@ -2390,6 +2479,7 @@ def run_one_request(
             policy_optimizations=False,
             completion_tokens_source="engine_usage" if output_tokens is not None else "unavailable",
             finish_reason=completion.finish_reason,
+            engine_request_id=completion.request_id,
             input_trace_sha256=prepared.input_trace_sha256,
             started_at_unix_ns=started_ns,
             finished_at_unix_ns=time.time_ns(),
@@ -2419,6 +2509,7 @@ def run_one_request(
             started_at_unix_ns=started_ns,
             finished_at_unix_ns=time.time_ns(),
             engine_prompt_tokens=None if completion is None else completion.prompt_tokens,
+            engine_request_id=None if completion is None else completion.request_id,
             input_validation_error=isinstance(exc, PromptTokenMismatch),
             policy_optimizations=False,
             **request_input_metadata(prompt, args.lmcache_chunk_size),
@@ -2720,6 +2811,7 @@ def run_multi_round_chat_batch(
     *, args: argparse.Namespace, scenario: str, engine: str, phase: str, iteration: int,
     base_url: str,
     prepared_batches: list[list[PromptRecord]],
+    store_completion: StoreCompletionReceiver | None = None,
 ) -> tuple[list[RequestMetric], float]:
     batches = prepared_batches
     results = []
@@ -2727,6 +2819,7 @@ def run_multi_round_chat_batch(
     for batch in batches:
         metrics, _ = run_prompt_batch(args=args, scenario=scenario, engine=engine,
             phase=phase, iteration=iteration, prompts=batch, base_url=base_url,
+            store_completion=store_completion,
         )
         offset = len(results)
         for metric in metrics:
@@ -2745,6 +2838,7 @@ def run_warmup_prompts(
     iteration: int,
     prompts: Sequence[PromptRecord],
     base_url: str,
+    store_completion: StoreCompletionReceiver | None = None,
 ) -> None:
     """Send warmup prompts one at a time, matching official bench dispatch order."""
     if not prompts:
@@ -2765,6 +2859,7 @@ def run_warmup_prompts(
             temperature=args.temperature,
             timeout_s=args.request_timeout_s,
             stream=args.stream,
+            store_completion=store_completion,
         )
         if not metric.ok:
             failed.append((prompt.prompt_id, metric.error))
@@ -2792,6 +2887,7 @@ def run_workload_batch(
     prompts: Sequence[PromptRecord],
     base_url: str,
     prepared_mrc_batches: list[list[PromptRecord]] | None = None,
+    store_completion: StoreCompletionReceiver | None = None,
 ) -> tuple[list[RequestMetric], float]:
     if args.workload == "multi-round-chat":
         if prepared_mrc_batches is None:
@@ -2804,6 +2900,7 @@ def run_workload_batch(
             iteration=iteration,
             base_url=base_url,
             prepared_batches=prepared_mrc_batches,
+            store_completion=store_completion,
         )
     return run_prompt_batch(
         args=args,
@@ -2813,6 +2910,7 @@ def run_workload_batch(
         iteration=iteration,
         prompts=prompts,
         base_url=base_url,
+        store_completion=store_completion,
     )
 
 
@@ -2825,6 +2923,7 @@ def run_prompt_batch(
     iteration: int,
     prompts: Sequence[PromptRecord],
     base_url: str,
+    store_completion: StoreCompletionReceiver | None = None,
 ) -> tuple[list[RequestMetric], float]:
     max_tokens = args.max_tokens
     t0 = time.perf_counter()
@@ -2845,6 +2944,7 @@ def run_prompt_batch(
                 temperature=args.temperature,
                 timeout_s=args.request_timeout_s,
                 stream=args.stream,
+                store_completion=store_completion,
             )
             results.append(metric)
             if metric.input_validation_error:
@@ -2875,6 +2975,7 @@ def run_prompt_batch(
                     temperature=args.temperature,
                     timeout_s=args.request_timeout_s,
                     stream=args.stream,
+                    store_completion=store_completion,
                 ))
                 return True
 
@@ -3107,8 +3208,9 @@ def cleanup_engine_scenario(
     processes: Sequence[tuple[str, ManagedProcess | None]],
     *, scenario_dir: Path, l2_path: Path, keep_l2: bool,
     compiler_cache: Path | None = None,
+    before_lmcache_stop: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    report = stop_serving_processes(processes)
+    report = stop_serving_processes(processes, before_lmcache_stop=before_lmcache_stop)
     report["recorded_at_unix_ns"] = time.time_ns()
     report["errors"] = [
         f"{r['name']}: {r['error']}" for r in report["processes"] if not r["stopped"]
@@ -3233,6 +3335,7 @@ def build_lmcache_mp_command(
 
 
 def build_vllm_command(args: argparse.Namespace, model_dir: Path) -> list[str]:
+    validate_store_receipt_topology(args.server_extra_args)
     kv_transfer_config = {
         "kv_connector": "LMCacheMPConnector",
         "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
@@ -3258,6 +3361,8 @@ def build_vllm_command(args: argparse.Namespace, model_dir: Path) -> list[str]:
         "--port",
         str(args.port),
         "--enable-prefix-caching",
+        "--shutdown-timeout",
+        str(args.shutdown_timeout),
         "--language-model-only",
         "--kv-transfer-config",
         json.dumps(kv_transfer_config, separators=(",", ":")),
@@ -3395,7 +3500,8 @@ def start_engine_services(
     args: argparse.Namespace, *, engine: Engine, scenario: Scenario,
     model_dir: Path, scenario_dir: Path, logs_dir: Path, tmp_dir: Path, l2_path: Path,
     owned_processes: list[tuple[str, ManagedProcess | None]] | None = None,
-) -> tuple[ManagedProcess, ManagedProcess, dict[str, Any]]:
+    owned_receivers: list[StoreCompletionReceiver] | None = None,
+) -> tuple[ManagedProcess, ManagedProcess, dict[str, Any], StoreCompletionReceiver | None]:
     """Start one pair, with at most one explicit auto-chunk alignment restart."""
     # Each scenario negotiates independently; paired standalone runs must not
     # give only the second variant a pre-resolved chunk and a different startup.
@@ -3416,6 +3522,7 @@ def start_engine_services(
         attempt_logs = logs_dir / f"attempt-{attempt + 1}"
         attempt_logs.mkdir(parents=True, exist_ok=True)
         lmcache_proc = engine_proc = None
+        receiver = None
         record = {"attempt": attempt + 1, "lmcache_chunk_size": args.lmcache_chunk_size}
         startup["attempts"].append(record)
         try:
@@ -3427,6 +3534,23 @@ def start_engine_services(
             if engine == "vllm":
                 # Used once after warmup, never to clear cache during measurement.
                 env["VLLM_SERVER_DEV_MODE"] = "1"
+                # Keep the engine's ordinary randomized request identities. The
+                # receiver validates the vLLM single-completion suffix mapping.
+                env["VLLM_DISABLE_REQUEST_ID_RANDOMIZATION"] = "0"
+                tp = args.tensor_parallel_size or 1
+                receiver = StoreCompletionReceiver(
+                    model_name=str(model_dir), world_size=tp, expected_ranks=range(tp),
+                    diagnostics_path=attempt_logs / "store_completion.jsonl").start()
+                if owned_receivers is not None:
+                    owned_receivers.append(receiver)
+                env["LMCACHE_REQUEST_TELEMETRY_TYPE"] = "fastapi"
+                env["LMCACHE_REQUEST_TELEMETRY_ENDPOINT"] = receiver.endpoint
+                record["store_completion"] = {
+                    "transport": "native_fastapi_request_telemetry",
+                    "model_name": str(model_dir), "world_size": tp,
+                    "expected_ranks": list(range(tp)),
+                    "diagnostics": path_for_record(attempt_logs / "store_completion.jsonl"),
+                }
             lmcache_env = make_lmcache_env(args, tmp_dir / f"attempt-{attempt + 1}")
             lmcache_env.update(cache_controls)
             if args.cuda_visible_devices:
@@ -3448,7 +3572,10 @@ def start_engine_services(
                 env["LMCACHE_CONFIG_FILE"] = str(config_path)
                 engine_cmd = build_sglang_command(args, model_dir, lmcache_config_path=config_path)
             record["engine_command"] = engine_cmd
-            engine_proc = ManagedProcess(engine, engine_cmd, env, attempt_logs / f"{engine}.log")
+            engine_proc = ManagedProcess(
+                engine, engine_cmd, env, attempt_logs / f"{engine}.log",
+                shutdown_timeout_s=max(args.shutdown_timeout + 60, 120)
+                if engine == "vllm" else 360)
             if owned_processes is not None:
                 owned_processes.append((engine, engine_proc))
             engine_proc.start()
@@ -3456,6 +3583,11 @@ def start_engine_services(
                          timeout_s=args.engine_startup_timeout_s, process=engine_proc, label=engine)
         except BaseException as error:
             stopped = stop_serving_processes([("lmcache", lmcache_proc), (engine, engine_proc)])
+            if receiver is not None and stopped["processes_stopped"]:
+                try:
+                    receiver.close()
+                except Exception as receiver_error:
+                    record["receipt_cleanup_error"] = str(receiver_error)
             record["cleanup"] = stopped
             log = (attempt_logs / f"{engine}.log").read_text(errors="replace") if (attempt_logs / f"{engine}.log").exists() else ""
             record.update(status="failed", error=str(error)[-4000:], geometry=recorded_geometry(log))
@@ -3463,6 +3595,7 @@ def start_engine_services(
                           if isinstance(error, Exception) and engine == "vllm" and attempt == 0
                           and args.requested_lmcache_chunk_size == "auto"
                           and stopped["processes_stopped"]
+                          and "receipt_cleanup_error" not in record
                           and not getattr(args, "_chunk_negotiated", False) else None)
             record["alignment_retry_chunk_size"] = next_chunk
             write_json(scenario_dir / "startup.json", startup)
@@ -3477,7 +3610,7 @@ def start_engine_services(
         startup["effective_lmcache_chunk_size"] = args.lmcache_chunk_size
         write_json(scenario_dir / "startup.json", startup)
         args._chunk_negotiated = True
-        return lmcache_proc, engine_proc, startup
+        return lmcache_proc, engine_proc, startup, receiver
     raise RuntimeError("Engine chunk alignment did not converge")
 
 
@@ -3683,6 +3816,11 @@ def run_engine_scenario(
     engine_proc: ManagedProcess | None = None
     scenario_manifest: dict[str, Any] | None = None
     owned_processes: list[tuple[str, ManagedProcess | None]] = []
+    owned_receivers: list[StoreCompletionReceiver] = []
+    store_completion: StoreCompletionReceiver | None = None
+    requests_started = False
+    completion_confirmed = False
+    completion_path = scenario_dir / "store_completion.json"
     progress: dict[str, Any] = {"stage": "startup", "persisted_request_count": 0}
     audit: RuntimeLogAudit | None = None
     measurement_started = False
@@ -3692,14 +3830,37 @@ def run_engine_scenario(
     }
 
     try:
-        lmcache_proc, engine_proc, startup = start_engine_services(
+        lmcache_proc, engine_proc, startup, store_completion = start_engine_services(
             args, engine=engine, scenario=scenario, model_dir=model_dir,
             scenario_dir=scenario_dir, logs_dir=logs_dir, tmp_dir=tmp_dir, l2_path=l2_path,
-            owned_processes=owned_processes)
+            owned_processes=owned_processes, owned_receivers=owned_receivers)
         audit = RuntimeLogAudit({"lmcache": lmcache_proc.log_path, engine: engine_proc.log_path})
         audit.check("premeasurement")
         settle_options = {"process": lmcache_proc,
                           "diagnostics_path": scenario_dir / "storage_status.jsonl"}
+
+        def wait_request_stores(boundary: str) -> float:
+            """Native request lifecycle acknowledgment, before controller drain."""
+            nonlocal completion_confirmed
+            if store_completion is None:
+                write_json(completion_path, {
+                    "status": "unverified", "engine": engine,
+                    "reason": "This engine has no configured native request-store completion notification",
+                    "boundary": boundary})
+                return 0.0
+            started = time.perf_counter()
+            try:
+                result = store_completion.wait(
+                    timeout_s=args.request_timeout_s,
+                    processes=[(engine, engine_proc), ("lmcache", lmcache_proc)],
+                    boundary=boundary)
+                write_json(completion_path, result)
+                completion_confirmed = True
+            except Exception:
+                write_json(completion_path, {**store_completion.summary(),
+                                            "status": "unconfirmed", "boundary": boundary})
+                raise
+            return (time.perf_counter() - started) * 1000.0
 
         progress["stage"] = "input_tokenization"
         prompts, fill_prompts, prepared_mrc_batches, _sources, engine_warmup_prompts = (
@@ -3727,6 +3888,7 @@ def run_engine_scenario(
                        selection_policy="fixed_before_measurement; no capacity or codec feedback")
         write_json(scenario_dir / "workset.json", workset)
         progress["stage"] = "engine_warmup"
+        requests_started = True
         run_warmup_prompts(
             args=args,
             scenario=scenario,
@@ -3734,7 +3896,10 @@ def run_engine_scenario(
             iteration=0,
             prompts=engine_warmup_prompts,
             base_url=f"http://{args.host}:{args.port}",
+            store_completion=store_completion,
         )
+        progress["stage"] = "warmup_request_store_completion"
+        wait_request_stores("warmup")
         progress["stage"] = "warmup_storage_settle"
         settle_lmcache_storage(args, **settle_options)
         progress["stage"] = "warmup_cache_cleanup"
@@ -3795,6 +3960,8 @@ def run_engine_scenario(
         ) -> None:
             nonlocal previous_lmcache_status, previous_engine_cache, continuous_ok_request_count
             nonlocal expected_engine_requests
+            nonlocal completion_confirmed
+            completion_confirmed = False
             progress.update(stage="requests", phase=phase, iteration=iteration,
                             pass_requests_persisted=False, pass_request_count=None,
                             foreground_wall_ms=None)
@@ -3807,6 +3974,7 @@ def run_engine_scenario(
                 prompts=pass_prompts,
                 base_url=f"http://{args.host}:{args.port}",
                 prepared_mrc_batches=mrc_batches,
+                store_completion=store_completion,
             )
             post_request_started = time.perf_counter()
             # Preserve completed foreground observations even when the storage
@@ -3826,8 +3994,16 @@ def run_engine_scenario(
                     "Measured tokenization differs from preflight; requests persisted, "
                     "stopping further passes"
                 )
+            if any(not metric.ok for metric in req_metrics):
+                raise BenchmarkValidityError("A measured request failed; request-store completion is unconfirmed")
             ok_request_count = sum(item.ok for item in req_metrics)
             expected_engine_requests += ok_request_count
+            # QA retains its existing per-pass boundary. Continuous chat waits
+            # only at its final window, preserving asynchronous inter-pass work.
+            request_store_wait_ms = 0.0
+            if settle_after:
+                progress["stage"] = "request_store_completion"
+                request_store_wait_ms = wait_request_stores(f"{phase}:{iteration}")
             progress["stage"] = "storage_settle"
             settle_result = settle_lmcache_storage(args, **settle_options) if settle_after else None
             status = (
@@ -3927,6 +4103,10 @@ def run_engine_scenario(
                     previous_engine_cache_counters=previous_engine_cache,
                 )
             )
+            all_iter[-1].request_store_wait_ms = request_store_wait_ms if settle_after else None
+            all_iter[-1].request_store_completion = (
+                "confirmed" if store_completion is not None and settle_after else
+                "deferred" if store_completion is not None else "unverified")
             with (output_dir / "engine_cache_counters.jsonl").open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps({"scenario": scenario, "phase": phase, "iteration": iteration,
                                          "scope": storage_metric_scope,
@@ -4003,6 +4183,7 @@ def run_engine_scenario(
             "input_tokenization": path_for_record(scenario_dir / "input_tokenization.json"),
             "workset": path_for_record(scenario_dir / "workset.json"),
             "recovery_coverage": path_for_record(scenario_dir / "recovery_coverage.json"),
+            "request_store_completion": path_for_record(completion_path),
             "actual_input_peak_tokens": args.actual_input_peak_tokens,
             "engine_warmup_cache_cleanup": engine_warmup_cleanup,
             "lmcache_chunk_size": args.lmcache_chunk_size,
@@ -4055,9 +4236,49 @@ def run_engine_scenario(
                 validity["errors"].append({"stage": "log_validation", "source": "benchmark", "message": str(error)})
         # The registry also retains handles from partially failed startup attempts.
         owned_processes.extend([("lmcache", lmcache_proc), (engine, engine_proc)])
+
+        def drain_after_engine_exit() -> None:
+            if lmcache_proc is None or lmcache_proc.poll() is not None:
+                return
+            if store_completion is not None and requests_started and not completion_confirmed:
+                raise RuntimeError("Request-store receipts were not confirmed; keep LMCache and its files for inspection")
+            if store_completion is not None and requests_started:
+                final_receipts = store_completion.summary()
+                if (final_receipts["error"] is not None or final_receipts["missing"]
+                        or final_receipts["unregistered_receipt_requests"]):
+                    write_json(completion_path, {**final_receipts, "status": "unconfirmed",
+                                                "boundary": "post_engine"})
+                    raise RuntimeError("Final request-store receipt accounting is incomplete or ambiguous")
+                write_json(completion_path, {**final_receipts, "status": "ready",
+                                            "boundary": "post_engine"})
+            terminal = settle_lmcache_storage(
+                args, process=lmcache_proc,
+                diagnostics_path=scenario_dir / "shutdown_storage_status.jsonl")
+            # Unregistration is additional lifecycle evidence, never a substitute
+            # for the request-store receipts collected while workers were alive.
+            registered = terminal.status.get("registered_gpu_ids")
+            if engine == "vllm" and registered != []:
+                raise RuntimeError(f"Engine exited without confirmed KV unregistration: {registered!r}")
+
         cleanup = cleanup_engine_scenario(
             owned_processes, scenario_dir=scenario_dir, l2_path=l2_path,
-            keep_l2=args.keep_lmcache_l2_fs, compiler_cache=tmp_dir / "compiler_cache")
+            keep_l2=args.keep_lmcache_l2_fs, compiler_cache=tmp_dir / "compiler_cache",
+            before_lmcache_stop=drain_after_engine_exit)
+        receiver_errors = []
+        live_producer = any(not item["stopped"] for item in cleanup["processes"]
+                            if item["name"] != "lmcache")
+        for receiver in ([] if live_producer else owned_receivers):
+            try:
+                receiver.close()
+            except Exception as error:
+                receiver_errors.append(str(error))
+        if live_producer and owned_receivers:
+            cleanup["receipt_receiver_status"] = "retained_while_runner_alive; producer tree did not stop"
+            write_json(scenario_dir / "cleanup.json", cleanup)
+        if receiver_errors:
+            cleanup["errors"].extend(f"Store receipt receiver: {error}" for error in receiver_errors)
+            cleanup["complete"] = False
+            write_json(scenario_dir / "cleanup.json", cleanup)
         if audit is not None:
             try:
                 audit.scan("shutdown", final=True)
@@ -4090,6 +4311,10 @@ def add_common_args(
     context_flag = "--max-model-len" if engine == "vllm" else "--context-length"
     tp_flag = "--tensor-parallel-size" if engine == "vllm" else "--tp-size"
     hidden = {"help": argparse.SUPPRESS}
+    if engine == "vllm":
+        parser.add_argument("--shutdown-timeout", type=positive_int,
+                            default=DEFAULT_VLLM_SHUTDOWN_TIMEOUT_SECONDS,
+                            help="Native vLLM graceful shutdown budget in seconds")
     parser.add_argument("--model-name", type=str, default=DEFAULT_MODEL_NAME)
     parser.add_argument("--input-tokenization-reference", type=str, default=None,
                         help="Shared immutable input fingerprints for paired serving runs")
@@ -4142,8 +4367,8 @@ def add_common_args(
         default=list(DEFAULT_TOKEN_PAIR_SPECS),
         help=(
             "One or more '(max_input_tokens,max_output_tokens)' pairs. "
-            "Examples: --token-pairs '(32768,256),(8192,256)' or "
-            "--token-pairs '(32768,256)' '(8192,256)'."
+            "Examples: --token-pairs '(32768,1024),(8192,1024)' or "
+            "--token-pairs '(32768,1024)' '(8192,1024)'."
         ),
     )
     parser.add_argument("--temperature", type=float, default=0.0, **hidden)
@@ -4312,6 +4537,8 @@ def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
         if value is not None and not 0 < value <= 1:
             raise ValueError(f"{name} must be in (0, 1]")
     validate_server_extra_args(args.server_extra_args)
+    if args.engine == "vllm":
+        validate_store_receipt_topology(args.server_extra_args)
     if args.sample_limit is None:
         tasks = [args.dataset_config] if args.dataset_config else args.scbench_task_filter
         args.sample_limit = ((len(args.scbench_source_ids) if args.scbench_source_ids else len(tasks))

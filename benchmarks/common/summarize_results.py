@@ -119,6 +119,9 @@ def pair_e2e_cases(cases: list[dict]) -> list[dict]:
         result["recovery_coverage"] = {
             name: item.get("recovery_coverage", summarize_recovery_coverage({}))
             for name, item in (("baseline", baseline), ("tlrc", tlrc))}
+        result["request_store_completion"] = {
+            name: item.get("store_completion", {})
+            for name, item in (("baseline", baseline), ("tlrc", tlrc))}
         observed = {name: observed_committed_wall_ms(item.get("windows"))
                     if item["output_integrity"].get("artifacts_present", True) else None
                     for name, item in (("baseline", baseline), ("tlrc", tlrc))}
@@ -242,6 +245,7 @@ def summarize(root: Path) -> None:
         if case["kind"] == "e2e":
             records, capacity, windows = [], {}, None
             coverage = summarize_recovery_coverage({})
+            store_completion = {}
             try:
                 records = json_lines(directory / "requests.jsonl")
                 if any(not isinstance(row, dict) for row in records):
@@ -255,6 +259,8 @@ def summarize(root: Path) -> None:
             try:
                 coverage = summarize_recovery_coverage(scenario_artifacts(
                     directory, case["scenario"], records, "recovery_coverage.json"))
+                store_completion = scenario_artifacts(
+                    directory, case["scenario"], records, "store_completion.json")
             except (OSError, ValueError, KeyError, TypeError) as error:
                 coverage["error"] = str(error)
             if (directory / "runs.csv").is_file():
@@ -267,7 +273,8 @@ def summarize(root: Path) -> None:
                 integrity.update(status="invalid", artifacts_present=False, reason="Completed case has no runs.csv")
             e2e_cases.append({"config": case, "status": state["status"], "records": records,
                               "validity": validity, "output_integrity": integrity, "capacity": capacity,
-                              "windows": windows, "recovery_coverage": coverage})
+                              "windows": windows, "recovery_coverage": coverage,
+                              "store_completion": store_completion})
         if state["status"] != "complete":
             continue
         if case["kind"] == "e2e":

@@ -212,6 +212,7 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
                                     add(group, {"kind": "e2e", "model": name, "engine": e2e["engine"],
                                         "source": source, "workload": workload, "scenario": variant,
                                         "retain": False, "policy_optimizations": False,
+                                        "request_store_completion": "native_telemetry" if e2e["engine"] == "vllm" else "unverified",
                                         "context_tokens": context, "output_tokens": e2e["output_tokens"],
                                         "concurrency": concurrency, "l1_size_gib": budget, "repeat": repeat + 1,
                                         "context_window_limit": context_limit,
@@ -317,6 +318,7 @@ def main() -> int:
     parser.add_argument("--gpu-memory-utilization", type=float)
     parser.add_argument("--kv-cache-memory-bytes", type=int)
     parser.add_argument("--chunk-size", type=chunk_size_argument)
+    parser.add_argument("--shutdown-timeout", type=int)
     args = parser.parse_args()
     config = json.loads(workspace_path(args.config).read_text(encoding="utf-8"))
     try:
@@ -355,7 +357,7 @@ def main() -> int:
         parser.error("Synthetic input plus output and safety margin exceeds context_window_limit")
     engine_overrides = {name: getattr(args, name) for name in (
         "tensor_parallel_size", "tp_size", "gpu_memory_utilization", "kv_cache_memory_bytes", "chunk_size",
-        "mem_fraction_static", "page_size", "l1_read_ttl_seconds", "l1_write_ttl_seconds")
+        "mem_fraction_static", "page_size", "l1_read_ttl_seconds", "l1_write_ttl_seconds", "shutdown_timeout")
         if getattr(args, name) is not None}
     cases = expand(config, list(dict.fromkeys(args.groups)), args.models, engine_overrides)
     if args.sources:
