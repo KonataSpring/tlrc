@@ -310,7 +310,7 @@ def summarize(root: Path) -> None:
                     raise FileNotFoundError(f"Completed case has no runs.jsonl: {directory}")
                 rows = json_lines(directory / "runs.jsonl")
                 if any(not isinstance(row, dict) for row in rows):
-                    raise ValueError("Microbenchmark records must be JSON objects")
+                    raise ValueError("Weight benchmark records must be JSON objects")
             except (OSError, ValueError, TypeError) as error:
                 integrity.update(status="invalid", reason=str(error))
                 rows = []

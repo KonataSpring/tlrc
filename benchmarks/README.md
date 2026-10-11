@@ -4,7 +4,7 @@ This directory contains the paper-run performance workloads and their required
 preparation, configuration and aggregation tools. Corresponding artifacts live in
 `BM_results/`. Developer diagnostics and harness checks stay local under `.tmp/`.
 
-- [`pythonAPI/`](./pythonAPI/README.md): paper-run dtype, paired raw/TLR weight/KV storage-restore and codec-ablation workloads.
+- [`pythonAPI/`](./pythonAPI/README.md): paired raw/TLR weight encode/restore, codec and execution-mode ablation workloads.
 - [`helper/`](./helper/README.md): dataset preparation helpers.
 - [`LMCache_e2e/`](./LMCache_e2e/README.md): online vLLM/SGLang + LMCache + TLRC end-to-end serving benchmarks.
 - `common/`: shared matrix scheduling, experiment records and result summaries.
@@ -21,7 +21,7 @@ benchmarks/
     summarize_results.py
   configs/
     matrix_config.json
-  pythonAPI/       dtype, weight, KV and ablation entrypoints
+  pythonAPI/       weight and ablation entrypoints
   LMCache_e2e/     serving entrypoints
   helper/         dataset preparation
 ```
@@ -47,20 +47,18 @@ By default:
 - datasets are loaded from `<workspace>/dataset`
 - all benchmark results and logs are written under `<workspace>/BM_results/...`
 - matrix outputs use `<workspace>/BM_results/<run_id>/cases/<case_id>/`
-- standalone weight/KV outputs use `<workspace>/BM_results/pythonAPI/{weight,kvcache}/...`
+- standalone weight outputs use `<workspace>/BM_results/pythonAPI/weight/...`
 - standalone E2E outputs use `<workspace>/BM_results/LMCache_e2e/...`
 
 Matrix scripts create a separate timestamped run directory, or use `--run-id`.
-The matrix uses manifest schema 3 to bind source content and the actual selected
+The matrix uses manifest schema 4 to bind source content and the actual selected
 worker runtime. Completed-case receipts protect output integrity during resume;
 changed code, runtime or input settings require a new run ID. E2E prepared-input
 references use schema 3 and include full request fingerprints. Paired E2E summaries
 report GPU-capacity and generated-work differences alongside observed timings;
-those differences do not themselves stop an experiment. E2E defaults to native
-decision policies; `--policy-optimizations` selects the separately identified
-project-policy ablation for both baseline and TLRC without expanding the sweep.
-The matrix's `--policy-ablation` instead runs both policies. The helper diagnostic
-uses native decisions for all four models at the largest configured CPU L1
+those differences do not themselves stop an experiment. E2E uses native decision
+policies and the upstream `default` L2 prefetch policy for both baseline and TLRC.
+The helper diagnostic uses native decisions for all four models at the largest configured CPU L1
 capacity, totaling 40 baseline/TLRC cases. Its full-sized worksets exercise
 reuse distance without reducing GPU memory or disabling native prefix caching.
 The matrix root stays inside the workspace's `BM_results`. Direct PythonAPI
@@ -287,7 +285,7 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$PYTHON_BIN" -m pytest -q -ra --require-cuda \
   -c src/tlrc/python/pyproject.toml src/tlrc/python/tests
 
 # Check the selected matrix without loading models or starting servers.
-"$PYTHON_BIN" benchmarks/common/run_matrix.py --groups weight kv --dry-run
+"$PYTHON_BIN" benchmarks/common/run_matrix.py --groups weight --dry-run
 bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" --dry-run
 
 # Start only the desired paper-run groups once local inputs are ready.
@@ -484,22 +482,22 @@ The benchmark runners do not download models or datasets during timed runs. If a
 
 ## Manual Experiment Order
 
-Run the five categories separately in this order:
+Run the three categories separately in this order:
 
-1. **Dtype support:** check the representation before spending time on real data.
-2. **Weights:** measure full-checkpoint storage and readiness.
-3. **KV cache:** measure real cache tensors and export one small ablation sample.
-4. **Ablation:** reuse a weight slice and the KV export; no extra inference.
-5. **E2E:** evaluate all serving workloads across five fixed CPU L1 capacities.
+1. **Weights:** measure full-checkpoint encoding, storage and readiness.
+2. **Ablation:** measure codec and execution-mode choices on a bounded weight slice.
+3. **E2E:** evaluate all serving workloads across five fixed CPU L1 capacities.
 
 There is one shell entrypoint per category; there is no top-level launcher.
 Individual matrices still automate their own cases, logging and resume.
-Settings live in [configs/matrix_config.json](configs/matrix_config.json). The measured TLRC
+Settings live in [configs/matrix_config.json](configs/matrix_config.json), with
+`weight` and `e2e` sections. Package correctness and datatype coverage are checked
+through the optional pytest commands above. The measured TLRC
 library profile uses EXP, ANS 64 KiB, LOW_LEVEL + MULTI_STREAM, workspace reuse
 and byte verification. E2E inserts the GPU codec into native LMCache batching and
 transport; it has no independent transfer/batching options or core report collection.
 E2E service options use native LMCache, vLLM and SGLang flag names, including
-`--l2-prefetch-policy`, `--chunk-size` and `--l1-size-gb`. Engine-specific flags
+`--chunk-size` and `--l1-size-gb`. Engine-specific flags
 and endpoint namespaces are documented in [the E2E guide](LMCache_e2e/README.md).
 
 ### Inputs and Counts
@@ -510,22 +508,13 @@ assume each selected input/case completes successfully.
 
 | Category | Inputs | Configurations / runs | Measured work |
 | --- | --- | ---: | --- |
-| Dtype | Five synthetic bit-pattern corpora, no model/dataset | 25 dtype/mode pairs | One check per pair; 25 rows |
 | Weight | Four complete model checkpoints, no prompt samples | 8 raw/TLR cases | Five iterations each; 40 rows |
-| KV | Three LongBench-v2 documents per model | 60 deduplicated cases across base/context/chunk groups | Three samples x five iterations each; 900 rows |
-| Ablation | One weight slice + one KV slice from Qwen3.5-4B, each at most 64 MiB | 14 per corpus; 28 total | Five iterations each; 140 rows |
-| E2E default (main + retention) | Per-model fixed worksets; balanced SCBench task quotas; 128K per-request context ceiling; five CPU L1 capacities | 1,140 deduplicated runs, already including three independent restarts | 3,420 pass-level rows; request counts follow the frozen workload |
-| E2E retention (included above) | Same expanded synthetic QA worksets and five capacities | 120 runs in isolation, only 60 additional runs in the default | Three measured passes per run; 60 retain-off runs overlap main |
+| Ablation | One weight slice from Qwen3.5-4B, at most 64 MiB across up to eight native tensors | 15 configurations | Five iterations each; 75 rows |
+| E2E | Per-model fixed worksets; balanced SCBench task quotas; 128K per-request context ceiling; five CPU L1 capacities | 1,080 runs, already including three independent restarts | 3,240 pass-level rows; request counts follow the frozen workload |
 
-Weight/KV/ablation use one discarded warmup per configuration and input.
-The full KV matrix generates 24 prefills (model x context x sample), then reuses
-them across raw/TLR, GPU/CPU/SSD and logical block sizes. The three samples per
-model are selected from the same eligible source rows across context lengths;
-do not count the same document again as an independent sample.
-
-Dtype corpora exhaust the 256 FP8 and 65,536 FP16/BF16 bit patterns, sample
-65,536 FP32 patterns plus nine edge encodings, and add six short-tail tensors
-per dtype. This checks datatype support, not model-level compression quality.
+Weight and ablation use one discarded warmup per configuration and input.
+The shared matrix's `weight` and `e2e` groups total 1,088 cases; the ablation
+entrypoint is run separately and does not start an inference service.
 
 E2E `sample_limit` is the minimum distinct source count when a workset token
 target is present, not an HTTP request count. The matrix keeps workset sizing
@@ -546,8 +535,8 @@ request before every three cold requests during reuse. With `N` documents and
 `N + 2 * (C + ceil(C / 3))` requests. Chat uses the actual selected `N` sessions,
 three rounds and three passes: `9 * N` requests per schedule.
 
-The same frozen input trace is shared across baseline/TLRC, L1 capacities,
-repeats and policy settings. Shortages fail before serving rather than silently
+The same frozen input trace is shared across baseline/TLRC, L1 capacities and
+repeats. Shortages fail before serving rather than silently
 reducing the workset. The manifests' source_count/prompt_count/fill_prompt_count,
 `workset.json` and requests.jsonl are authoritative. Repeated hot requests,
 passes and restarts are not independent dataset samples or evidence of strong P99 coverage.
@@ -579,17 +568,7 @@ groups concurrently on the same GPU/server; serving ports are shared.
 The matrix scheduler records GPU idle/temperature at case boundaries and stops
 on fatal CUDA/native failures. No model or dataset is downloaded during a run.
 
-### 1. Dtype Support
-
-```bash
-bash benchmarks/pythonAPI/run_dtype_matrix.sh \
-  --results-dir "BM_results/${RUN}_dtype" \
-  2>&1 | tee "BM_results/${RUN}_logs/dtype.log"
-```
-
-Five dtype corpora x five modes; no model loading, inference or warmup.
-
-### 2. Full-Model Weights
+### 1. Full-Model Weights
 
 ```bash
 bash benchmarks/pythonAPI/run_weight_matrix.sh \
@@ -599,26 +578,7 @@ bash benchmarks/pythonAPI/run_weight_matrix.sh \
 Four models x raw/TLR. Each checkpoint is tested as a whole; there is no
 single-layer matrix. Offline encoding is separate from online restore timing.
 
-### 3. KV Cache and Small Snapshot Export
-
-```bash
-bash benchmarks/pythonAPI/run_kvcache_matrix.sh \
-  --run-id "${RUN}_kv" \
-  --export-kv-snapshot --snapshot-model Qwen/Qwen3.5-4B \
-  --snapshot-max-bytes 67108864
-```
-
-This entrypoint selects kv + kv-context + kv-chunk together, so their overlaps
-are measured once (60 cases). All four models use 32K context; Qwen3.5-4B and
-Gemma E4B also use 64K/100K contexts and 128-token blocks at the base context.
-
-The first Qwen3.5-4B sample at 32K/256-token blocks supplies
-`BM_results/${RUN}_kv/snapshots/kv.safetensors` and its `kv.json` receipt.
-Only the bounded attention-KV sample persists; full temporary KV snapshots
-are cleaned after their dependent measurements. Export does not run another
-prefill. Keep the exported pair until ablation is finished.
-
-### 4. Weight and KV Ablation
+### 2. Codec and Execution-Mode Ablation
 
 ```bash
 # Read a bounded slice from existing checkpoint shards; no model construction.
@@ -628,19 +588,26 @@ bash benchmarks/pythonAPI/run_ablation_matrix.sh \
   2>&1 | tee "BM_results/${RUN}_logs/ablation_weight.log"
 ```
 
-```bash
-# Reuse the small KV artifact exported in step 3.
-bash benchmarks/pythonAPI/run_ablation_matrix.sh \
-  --snapshots "BM_results/${RUN}_kv/snapshots/kv.safetensors" \
-  --max-bytes 67108864 --results-dir "BM_results/${RUN}_ablation_kv" \
-  2>&1 | tee "BM_results/${RUN}_logs/ablation_kv.log"
-```
+Each corpus samples up to eight native tensors, sharing a bounded byte budget
+among deterministic leading-row or complete-scalar slices. `--max-tensors`
+controls this limit; the manifest records the actual selected group count. A
+source containing one eligible tensor remains a one-group comparison.
+Other existing safetensors files can be supplied with `--snapshots` and a separate
+output directory. Sampling does not generate data through inference.
 
-Each corpus has 14 unique configurations: five representations, eight EXP
-codecs and three EXP/ANS chunk sizes, deduplicating their shared ANS/64-KiB
-configuration. The sampled native data is reused, not regenerated per case.
+Each corpus has 15 unique configurations. The core codec comparisons cover five
+representations, eight EXP codecs and three EXP/ANS chunk sizes in MULTI_STREAM,
+deduplicating their shared ANS/64-KiB configuration into 14 cases. An independent
+execution-mode comparison adds SEQUENTIAL at EXP/ANS/64 KiB and reuses the default
+MULTI_STREAM case. These are separate comparisons, not a Cartesian product.
 
-### 5. E2E Serving
+Both execution modes keep planning, workspace reuse and codec validation;
+SEQUENTIAL uses one tensor group per batch and does not disable the planner.
+The same native-dtype slice is resident on GPU before timing, so the result
+characterizes these bounded inputs rather than CPU-transfer overlap or full-model
+scaling. Data is reused, not regenerated per case.
+
+### 3. E2E Serving
 
 Synthetic long-doc QA, synthetic multi-round
 chat, SCBench, LongBench-v2 and ShareGPT are all default peer workloads on the
@@ -652,9 +619,8 @@ E2E has a 128K total context ceiling (131,072 tokens), up to
 concurrency 1; synthetic and ShareGPT multi-round chat use up to 4 concurrent
 sessions. These workload-specific defaults also apply to the helper diagnostic,
 with identical limits for raw and TLRC. There is no E2E context/concurrency sweep.
-CPU L1 capacities are **16/32/48/64/80 GiB**, shared by all E2E groups. The
-retention comparison uses two representative models and is included in the
-default command below.
+CPU L1 capacities are **16/32/48/64/80 GiB**, shared by all four models and both
+variants. The three chat schedules and capacity sweep are part of the main matrix.
 
 ```bash
 # Check recovery coverage for all four models before the full sweep.
@@ -663,12 +629,10 @@ default command below.
 
 # Inspect workset.json and recovery_coverage.json before starting the full matrix.
 bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" \
-  --run-id "${RUN}_e2e" --no-policy-optimizations
+  --run-id "${RUN}_e2e"
 ```
 
-This selects e2e + e2e-retention: 1,140 unique runs after deduplication, already
-including three independent restarts. An explicit --groups replaces the default
-selection; --groups e2e requests the 1,080-run main group alone. Override
+This selects e2e: 1,080 runs, already including three independent restarts. Override
 the capacity list with --l1-budgets-gib (one value is allowed for a diagnostic).
 These are LMCache CPU cache budgets, not whole-container RAM limits. Leave room
 for the serving processes and system overhead, especially at 80 GiB. The vLLM
@@ -684,9 +648,8 @@ unavailable exact allocation bytes are not inferred from hybrid-model token coun
 
 Main produces 3,240 pass-level rows: synthetic QA 120 runs, synthetic chat 360,
 SCBench 120, LongBench-v2 120 and ShareGPT 360, each with three measured passes.
-The default adds 60 retain-on synthetic QA runs for Qwen3.5-4B and Gemma E4B,
-giving 3,420 pass-level rows in total. Raw and TLRC are both included; the
-matching 60 retain-off conditions are shared with main, not repeated.
+Raw and TLRC are both included and share native cache decisions and the `default`
+L2 prefetch policy.
 For only the two synthetic main workloads, use run_synthetic.sh (480 runs).
 Synthetic QA/chat target 100K full input tokens with a 98K minimum. SCBench uses
 balanced per-task quotas of shortest original bodies (prefix-cropped to 100K only on overflow),
@@ -697,12 +660,10 @@ target and replays their final
 three user turns with all prior original pairs; generated outputs do not alter history.
 Before serving, each corpus's window is derived from its maximum actual prepared
 input + 256 output + 16 safety tokens, capped at 131,072, and shared across variants.
-Report actual input tokens, not the cap, as workload size. PythonAPI's KV
-context-length experiments use a 32K base and 64K/100K sensitivity lengths.
+Report actual input tokens, not the cap, as workload size.
 
-Capacity sweeps are already part of the main experiment, not a separate optional
-step. Retention is also included by default.
-They use the same five budgets by default; selecting only one budget narrows a
+Capacity sweeps are part of the main experiment. They use the same five budgets
+for each model and variant; selecting only one budget narrows a
 diagnostic. Larger budgets do not guarantee L1 hits, and smaller ones do not
 guarantee FS hits: use the recorded counters as evidence.
 No special experiment forces a cache tier, and measured fill/reuse passes do not
@@ -716,53 +677,36 @@ denominators. Continuous-chat deltas cover the final committed window without
 adding metrics-polling barriers between passes. High GPU hit rates can reduce
 LMCache/TLRC work, so use the counters when interpreting latency differences.
 
-```bash
-# Retention-only diagnostic, already included in the default; no extra run needed.
-bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" \
-  --groups e2e-retention \
-  --run-id "${RUN}_retention"
-```
-
-The retention-only diagnostic schedules
-120 and overlaps the default completely, so do not run it again as a required step.
-The default already includes all E2E groups in one invocation: 1,140 unique runs
-(3,420 pass-level rows). Raw/TLRC both use temporary
-and retain policies in retention; the main group remains retain-off.
 Do not count repeats as independent samples.
 
 ### Preview, Resume and Output
 
-Append --dry-run to weight, KV or E2E matrix commands to inspect cases without
-CUDA/model imports or output creation. Dtype/ablation have no dry-run flag.
+Append --dry-run to weight or E2E matrix commands to inspect cases without
+CUDA/model imports or output creation. Ablation has no dry-run flag.
 
-To resume a matrix, repeat the exact command, including the same run-id and
-snapshot-export options, and add --resume. Config, benchmark source and input
+To resume a matrix, repeat the exact command, including the same run-id,
+and add --resume. Config, benchmark source and input
 file metadata must match. Use a new run-id after changing code, settings, inputs,
 software or hardware. The manifest binds production source content and the
 selected worker's distribution records and live TLRC/LMCache files; it does not
 claim to fingerprint every system library or establish a container image digest.
-Dtype/ablation do not support resume: choose a new results-dir and log name for
+Ablation does not support resume: choose a new results-dir and log name for
 a rerun, retaining the earlier evidence. There is no cross-category resume state.
 
 ```text
 BM_results/
-  paper_run_logs/             dtype/ablation console logs
-  paper_run_dtype/            manifest, runs.csv/jsonl, status, boundaries
+  paper_run_logs/             ablation console logs
   paper_run_weight/           manifest.json, cases/, logs/
-  paper_run_kv/               manifest.json, cases/, logs/, snapshots/
   paper_run_ablation_weight/  manifest, runs.csv/jsonl, status, boundaries
-  paper_run_ablation_kv/       manifest, runs.csv/jsonl, status, boundaries
   paper_run_e2e/              manifest.json, cases/, logs/
-  paper_run_retention/        manifest.json, cases/, logs/
   e2e_inputs_workset/         fixed real-data sources, separate from measured runs
 ```
 
 Directories are created automatically. Matrix workers keep their stdout/stderr
 and device-memory traces under each run's logs/. Individual failures are not
-successful measurements. If a KV export is lost after its source cases completed,
-resume fails explicitly instead of silently generating another prefill.
+successful measurements.
 
-The shell entrypoints call [common/run_matrix.py](common/run_matrix.py). To
+The weight and E2E shell entrypoints call [common/run_matrix.py](common/run_matrix.py). To
 regenerate a completed run's summary without rerunning measurements:
 
 ```bash
@@ -770,7 +714,7 @@ regenerate a completed run's summary without rerunning measurements:
 ```
 
 Resume requires the same configuration, case list, interpreter, input-file
-inventory and snapshot settings recorded in the run manifest.
+inventory recorded in the run manifest.
 
 E2E scenario `workset.json` describes the actual frozen sources, token budget and
 hot/cold roles. `recovery_coverage.json` reports GPU cooperation, completed
@@ -787,12 +731,12 @@ See [Python API experiments](pythonAPI/README.md) and
 
 ## Manifest contracts
 
-Matrix manifests use `schema_version=3` and accept only `schema_version`,
-`config`, `cases`, `python`, `input_file_metadata`, `snapshot_export` and
+Matrix manifests use `schema_version=4` and accept only `schema_version`,
+`config`, `cases`, `python`, `input_file_metadata` and
 `execution_identity` fields.
 Resume and summarization validate this contract. Resume compares
-configuration, cases, interpreter, input-file size/mtime inventory and snapshot
-settings together with production source and worker runtime fingerprints.
+configuration, cases, interpreter and input-file size/mtime inventory
+together with production source and worker runtime fingerprints.
 Configuration changes require a
 separate run directory. Case IDs and request/body SHA records identify measured
 cases and inputs.
@@ -815,5 +759,5 @@ Compare dtype, shape, stride and storage offset before comparing logical bytes;
 never cast floating values to implement lossless verification. BF16/FP8 bytes
 must pass through uint8 before NumPy export. Raw container metadata preserves
 scalar `shape=[]`; checkpoint scalars are not filtered out. Bounded snapshot
-sampling includes complete scalars when their dtype width fits the remaining
-byte budget, while retaining leading-row sampling for non-scalar tensors.
+sampling includes complete scalars when their dtype width fits the per-tensor
+byte quota, while retaining leading-row sampling for non-scalar tensors.

@@ -36,24 +36,19 @@ bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "${ENGINE:-vllm}" --dry-r
 # Both synthetic main workloads across five capacities (480 runs).
 bash benchmarks/LMCache_e2e/run_synthetic.sh --engine "${ENGINE:-vllm}" --run-id synthetic_main
 
-# Default: main + retention, deduplicated (1,140 runs across five capacities).
+# Main matrix: 1,080 runs across five capacities.
 bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "${ENGINE:-vllm}" \
-  --run-id serving_workset_main --no-policy-optimizations
+  --run-id serving_workset_main
 
 # Resume repeats the same run-id and configuration.
 bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "${ENGINE:-vllm}" \
-  --run-id serving_workset_main --no-policy-optimizations --resume
-
-# Retention-only diagnostic; already included above, do not rerun by default.
-"$PYTHON_BIN" benchmarks/common/run_matrix.py --engine "${ENGINE:-vllm}" --groups e2e-retention \
-  --run-id serving_retention
+  --run-id serving_workset_main --resume
 ```
 
 The SCBench and synthetic-only commands are subsets, not prerequisites that must
-be repeated before a full run. The E2E shell script defaults to e2e + e2e-retention
-when --groups is omitted: 1,140 unique runs. An explicit --groups replaces this
-selection (for example, --groups e2e runs only the 1,080 main cases).
-Use it after dtype, weights, KV and ablation in the
+be repeated before a full run. The E2E shell script selects the e2e main group:
+1,080 runs including three independent restarts per condition and variant.
+Use it after weights and ablation in the
 [manual experiment order](../README.md#manual-experiment-order).
 
 CPU L1 budgets are fixed absolute values: **16/32/48/64/80 GiB** for every E2E
@@ -75,8 +70,8 @@ working-set-ratio argument is used.
 ## Matrix
 
 All four configured models participate in the main group:
-Qwen3.5-4B/9B, Gemma-4-E4B-it/12B-it. Sensitivity groups use Qwen3.5-4B and
-Gemma-4-E4B-it. The default engine is vLLM. TLRC uses EXP, ANS, 64 KiB,
+Qwen3.5-4B/9B, Gemma-4-E4B-it/12B-it. The default engine is vLLM.
+TLRC uses EXP, ANS, 64 KiB,
 the core's device-operation defaults, and upstream LMCache batching/transport.
 Codec JSON only selects representation, algorithm and codec chunk bytes.
 The E2E total context ceiling is 128K (131,072 tokens), with up to 256 output tokens.
@@ -85,19 +80,17 @@ for both fill and reuse. Synthetic and ShareGPT multi-round chat use concurrency
 up to **4** across distinct sessions; turns within a session remain ordered.
 The matrix config stores these limits in
 `e2e.concurrency: {"long-doc-qa": 1, "multi-round-chat": 4}`. Both raw and TLRC
-receive the same workload-specific limit, including retention cases and the
+receive the same workload-specific limit, including the
 helper diagnostic. Direct engine runners use the same defaults when
 `--request-concurrency` is omitted; an explicit value overrides that default.
 Concurrency is recorded in each matrix case and participates in its identity;
 use a new run ID when changing it. There are no context-length or concurrency
 sweep groups. Multi-round schedules characterize request ordering and history
-reuse, not scaling across concurrency levels. PythonAPI provides separate KV
-context and logical-chunk experiments.
+reuse, not scaling across concurrency levels.
 
 | Group | Default design | Cases including 3 independent repeats |
 | --- | --- | ---: |
 | e2e | Four models; five peer workloads; five capacities; raw/TLR | 1,080 |
-| e2e-retention | Synthetic QA; five capacities; raw/TLR x temporary/retain | 120 |
 
 The default main group includes all five workloads at the same level:
 
@@ -242,20 +235,14 @@ ownership and permissions.
 Use a new run ID when changing inputs/settings or when results lack a supported
 reference; resume validates references before skipping completed cases. All
 paired variants use identical final requests. The certified trace is also shared
-across L1 capacities, repeats, retention and project-policy settings within a run;
+across L1 capacities and repeats within a run;
 these settings do not create a separate input identity. Chat rows also record
 history_turns and source_round_index. QA rows record input_group_id, workset_role
 and source_query_index so repeated hot visits can be distinguished from cold work.
 
-The default shell entrypoint selects e2e + e2e-retention: 1,140 unique runs and
-3,420 pass-level rows if all runs complete. Main contributes 1,080 retain-off
-runs; retention adds 60 retain-on runs for synthetic QA on Qwen3.5-4B and Gemma
-E4B. Its 60 retain-off cases reuse the main cases through scheduler deduplication.
-Both raw and TLRC receive the same on/off comparison. Real-data workloads remain
-retain-off; this default change does not double the whole matrix.
-Retention alone gives 120 runs; 60 repeat main synthetic QA/retain-off conditions.
-Main + retention in one invocation therefore give 1,140 unique runs, whereas
-separate invocations schedule 1,200 runs because they do not share deduplication state.
+The default shell entrypoint selects e2e: 1,080 runs and 3,240 pass-level rows if
+all runs complete. Baseline and TLRC share native decisions and the `default`
+L2 prefetch policy throughout the matrix.
 Repeated conditions are not additional independent input samples.
 Use --sources and --models to narrow a group. --run-repeats changes independent
 server restarts; --iters belongs to the direct runner and means measured passes,
@@ -279,37 +266,17 @@ are a different scope and include all supported checkpoint tensors.
 
 ## Model and Server Configuration
 
-The main comparison defaults to `--no-policy-optimizations`: native full-prefix
-lookup and native L1-allocation-failure fallback, with the required TLRC data
-adaptation and correctness fixes. The optional `--policy-optimizations` switch
-selects one project-policy ablation bundle: demand allocation recovery, vLLM
-GPU-prefix-aware lookup, and capacity-based early termination of TLRC encoding
-within a store batch. Native `default`/`retain` selection, locks, TTL and payload
-transport remain unchanged. Existing-key checks and session hash reuse are
-mechanisms shared by both modes, not extra retention policies.
+The matrix, direct runners and diagnostic use native full-prefix lookup and
+native L1-allocation-failure fallback, with the required TLRC data adaptation and
+correctness fixes. Project policy optimizations are disabled, and L2 prefetch
+uses the upstream `default` policy. These choices apply equally to baseline and
+TLRC; existing-key checks, session hash reuse, locks, TTL and payload transport
+remain active. The runner verifies the server-reported policy before measurement
+and records the effective configuration.
 
-The direct runners and matrix accept the same switch. Matrix JSON
-uses `e2e.policy_optimizations` (boolean, default false); an explicit CLI flag wins.
-The runner forwards it to the LMCache server and vLLM connector, and checks the
-server-reported value before measurement. SGLang uses the server-side parts of
-the bundle while keeping its native connector lookup scheduling. The same value
-applies to baseline and TLRC and participates in case IDs, manifests and pairing;
-request/iteration records and pair summaries retain it. The switch selects a
-mode without doubling the sweep. The matrix also accepts `--policy-ablation`
-to run both modes; it is mutually exclusive with the single-policy switch.
-The helper diagnostic uses native decisions for all four models at the largest
-configured CPU L1 capacity, one repeat and round_robin chat (40 cases total).
-For separate formal runs, use separate run IDs for the two modes:
-
-```bash
-bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --run-id serving_native --no-policy-optimizations
-bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --run-id serving_policy_ablation --policy-optimizations
-```
-
-Deploy the matching project LMCache source with these benchmark scripts; the
-server flag is a project extension, not an upstream v0.5.5 option. A different
-lookup range changes the lookup counter denominator, so cross-mode attribution
-must include requested/hit token counts, output work and observed GPU capacity.
+The helper diagnostic selects all four models at the largest configured CPU L1
+capacity, one repeat and round_robin chat (40 cases total). Deploy the matching
+project LMCache source with these benchmark scripts.
 
 Each scenario starts with separate empty compilation-cache directories for Torch
 Inductor and Triton; vLLM also receives a private `VLLM_CACHE_ROOT` for compiled
@@ -354,7 +321,6 @@ model entry request TP=2 while retaining automatic token-chunk negotiation:
 ```json
 {
   "id": "Qwen/Qwen3.5-4B",
-  "sensitivity": true,
   "e2e": {
     "vllm": {
       "tensor_parallel_size": 2,
@@ -390,7 +356,7 @@ and chunk overrides in the typed benchmark options, not `server_extra_args`.
 
 Service options use their native CLI names. LMCache options include
 `--l1-size-gb`, `--chunk-size`, `--l1-read-ttl-seconds`,
-`--l1-write-ttl-seconds`, `--l2-prefetch-policy`, `--eviction-policy`,
+`--l1-write-ttl-seconds`, `--eviction-policy`,
 `--eviction-trigger-watermark`, `--eviction-ratio`, `--max-workers`,
 `--max-gpu-workers`, `--max-cpu-workers`, `--http-host`, `--http-port`
 and `--disable-observability`. vLLM uses `--tensor-parallel-size` and
@@ -430,13 +396,12 @@ the default one hot request per three cold requests, each reuse pass contains
 | SCBench | `N` fills + two reuse passes; cold query count follows source questions | `N + 2 * (C + ceil(C/3))` |
 | LongBench-v2 | `N` fills + two reuse passes; `C = 2 * (N-H)` | `N + 2 * (C + ceil(C/3))` |
 | ShareGPT | `N` sessions x three rounds x three passes, for each schedule | `9 * N` |
-| Synthetic retention | Same frozen synthetic QA trace | Same as synthetic QA |
 
 SCBench's query count follows available source questions, with a floor of two
 and cap of four; the actual prepared trace records each selected source's count.
 LongBench's follow-up re-evaluates the source question; it is
 not a newly sampled independent question. ShareGPT schedules reorder the same
-session workload. Policy variants and restarts reuse the source selection.
+session workload. Baseline/TLRC variants and restarts reuse the source selection.
 Actual source/request counts live in the runner manifest and requests.jsonl;
 fixed manifests require both source-count and token floors. Repeated passes, variants
 and schedules must not be presented as independent dataset samples.
@@ -444,7 +409,7 @@ and schedules must not be presented as independent dataset samples.
 Expanded source pools measure cache working sets, not broad model-quality
 coverage or guaranteed P99 precision. Repeated hot visits do not add independent
 samples. With defaults, weight
-and KV microbenchmarks use five measurements per input, whereas E2E uses three
+benchmarks use five measurements per checkpoint, whereas E2E uses three
 independent restarts and workload-specific passes; these are different units.
 
 ## Protocol and Metrics
@@ -481,8 +446,8 @@ independent restarts and workload-specific passes; these are different units.
   between fill and reuse, and no requested-tier pass/fail rule. L1/L2 lookup,
   and recorded byte sizes describe cache behavior without inferred tier labels.
   Each variant uses the documented fresh-service setup and post-warmup cleanup.
-- Raw and TLRC use the same native --l2-prefetch-policy default/retain option.
-  Both select the upstream policy directly; the codec has no retention option.
+- Raw and TLRC both use the native `default` L2 prefetch policy. Cache policy is
+  owned by LMCache, outside the codec.
 
 ## Results and Safety
 
@@ -585,7 +550,7 @@ An incomplete cleanup stops the matrix even with `--continue-on-error`, and fail
 cases are excluded from completed-case summaries. The diagnostic helper inherits
 this same lifecycle.
 
-Matrix manifest schema 3 binds configuration, input-file metadata, production
+Matrix manifest schema 4 binds configuration, input-file metadata, production
 source content/revision and the selected worker interpreter/runtime identity.
 Dependency records and live TLRC/LMCache source/extensions are fingerprinted
 without importing serving packages. Unavailable Git revision and container image
@@ -618,7 +583,7 @@ workflow still needs separate validation. No Llama/Mistral or datacenter-GPU
 evidence is implied.
 
 Small workload shell scripts forward to the shared scheduler. Use its CLI
-arguments and matrix configuration to select stages, engines and retention policy.
+arguments and matrix configuration to select stages, engines and workloads.
 
 Performance records should identify the installed source revision, resolved
 runtime, workload, request counts, warmups, measured repetitions and

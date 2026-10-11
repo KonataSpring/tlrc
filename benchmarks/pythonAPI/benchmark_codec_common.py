@@ -1,7 +1,8 @@
-"""Shared codec measurement internals for the independent dtype and ablation CLIs."""
+"""Codec ablation measurement, bitwise verification and result recording."""
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict, dataclass
 from pathlib import Path
 import random
 import sys
@@ -18,6 +19,14 @@ from common.experiment_utils import append_jsonl, cool_gpu, runtime_info, worksp
 
 MODES = ("none", "direct", "exp", "sm", "both")
 Corpus = tuple[str, Mapping[str, torch.Tensor]]
+
+
+@dataclass(frozen=True)
+class CodecCase:
+    mode: str
+    algorithm: str
+    chunk_size: int
+    execution_mode: str = "multi_stream"
 
 
 def add_run_arguments(parser: argparse.ArgumentParser, *, iters: int, warmup: int) -> None:
@@ -41,7 +50,7 @@ def validate_run_arguments(parser: argparse.ArgumentParser, args: argparse.Names
 def run_codec_cases(
     args: argparse.Namespace, *,
     build_corpora: Callable[[], tuple[Iterable[Corpus], dict[str, Any]]],
-    configs: Iterable[tuple[str, str, int]], scope: str, performance_representative: bool,
+    configs: Iterable[CodecCase], scope: str, performance_representative: bool,
 ) -> int:
     output = workspace_path(args.results_dir)
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
@@ -49,26 +58,43 @@ def run_codec_cases(
     output.mkdir(parents=True, exist_ok=True)
     try:
         corpora, description = build_corpora()
+        corpora = list(corpora)
         torch.cuda.set_device(args.gpu)
         device = torch.device("cuda", args.gpu)
-        scheduler = tlrc.SchedulerOptions()
-        scheduler.execution_mode = tlrc.ExecutionMode.MULTI_STREAM
-        scheduler.batched_codec_backend = tlrc.BatchedCodecBackend.LOW_LEVEL
-        scheduler.workspace_reuse = 1
         configs = list(dict.fromkeys(configs))
+        schedulers = {}
+        for execution_mode in dict.fromkeys(case.execution_mode for case in configs):
+            scheduler = tlrc.SchedulerOptions()
+            scheduler.execution_mode = tlrc.ExecutionMode.__members__[execution_mode.upper()]
+            scheduler.batched_codec_backend = tlrc.BatchedCodecBackend.LOW_LEVEL
+            scheduler.workspace_reuse = 1
+            schedulers[execution_mode] = scheduler
         manifest = {"args": vars(args), "runtime": runtime_info(), "inference": False,
-                    "shuffle_ablation": False, "scope": scope, "configs": configs,
+                    "scope": scope,
+                    "configs": [asdict(case) for case in configs],
+                    "corpora": [{"dtype": dtype_name, "tensor_count": len(tensors)}
+                                for dtype_name, tensors in corpora],
+                    "execution_scope": {
+                        "input_location": "cuda", "output_location": "cuda",
+                        "host_transfer_overlap_measured": False,
+                        "grouping_note": "A single sampled tensor supplies one group; "
+                                         "it cannot demonstrate cross-group batching benefits.",
+                    },
                     "torch": torch.__version__, "gpu": torch.cuda.get_device_name(device),
                     **description}
         write_json(output / "manifest.json", manifest)
-        return _measure(args, output, corpora, configs, device, scheduler, performance_representative)
+        return _measure(args, output, corpora, configs, device, schedulers, performance_representative)
     except Exception as error:
         write_json(output / "status.json", {"status": "failed", "error": repr(error)})
         (output / "failure.log").write_text(traceback.format_exc(), encoding="utf-8")
         raise
 
 
-def _measure(args, output, corpora, configs, device, scheduler, performance_representative) -> int:
+def _measure(
+    args: argparse.Namespace, output: Path, corpora: list[Corpus],
+    configs: list[CodecCase], device: torch.device, schedulers: Mapping[str, Any],
+    performance_representative: bool,
+) -> int:
     rows = []
     for dtype_name, cpu in corpora:
         gpu = {name: tensor.to(device) for name, tensor in cpu.items()}
@@ -77,12 +103,15 @@ def _measure(args, output, corpora, configs, device, scheduler, performance_repr
         for iteration in range(-args.warmup, args.iters):
             ordered = list(configs)
             random.Random(args.seed + iteration).shuffle(ordered)
-            for mode, algorithm, chunk in ordered:
+            for case in ordered:
+                mode, algorithm, chunk = case.mode, case.algorithm, case.chunk_size
+                scheduler = schedulers[case.execution_mode]
                 boundary = cool_gpu(args.gpu, args.cooldown_seconds)
                 append_jsonl(output / "boundaries.jsonl", {"dtype": dtype_name, "mode": mode,
-                    "algorithm": algorithm, "chunk": chunk, "iteration": iteration + 1, **boundary})
+                    "algorithm": algorithm, "chunk": chunk, "execution_mode": case.execution_mode,
+                    "tensor_count": len(gpu), "iteration": iteration + 1, **boundary})
                 codec = tlrc.CodecOptions()
-                codec.algorithm = getattr(tlrc.CodecAlgorithm, algorithm.upper())
+                codec.algorithm = tlrc.CodecAlgorithm.__members__[algorithm.upper()]
                 codec.chunk_size = chunk
                 torch.cuda.synchronize(device)
                 torch.cuda.reset_peak_memory_stats(device)
@@ -108,6 +137,7 @@ def _measure(args, output, corpora, configs, device, scheduler, performance_repr
                 if iteration >= 0:
                     rows.append({"dtype": dtype_name, "mode": mode, "algorithm": algorithm if mode != "none" else "none",
                                  "chunk_size": chunk if mode != "none" else 0, "iteration": iteration + 1,
+                                 "execution_mode": case.execution_mode, "tensor_count": len(gpu),
                                  "raw_bytes": raw_bytes, "container_bytes": package_bytes,
                                  "ratio": raw_bytes / package_bytes, "encode_ms": encode_ms, "decode_ms": decode_ms,
                                  "encode_GBs": raw_bytes / encode_ms / 1e6, "decode_GBs": raw_bytes / decode_ms / 1e6,

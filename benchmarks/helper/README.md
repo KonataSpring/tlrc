@@ -35,8 +35,7 @@ Use a new run ID for existing results without supported server-tokenized referen
 preparation remains an initial selection step; serving preflight checks the
 actual renderer and context window without replacing selected real-data IDs.
 
-The diagnostic uses **native decisions** for both baseline and TLRC. Project-policy
-ablation remains available through the formal matrix runner. The helper selects
+The diagnostic uses **native decisions** for both baseline and TLRC. The helper selects
 all configured models and the largest configured CPU L1 capacity (**80 GiB** by
 default), independent repeat 1 and `round_robin` chat. Each case retains the
 configured three measured passes and the full workset used by the formal sweep.
@@ -64,8 +63,8 @@ QA fill and reuse are both serial. Turns within one chat session stay ordered.
 Raw and TLRC use the same concurrency. The helper's
 preview reports the selected limits; it does not maintain separate defaults.
 Input/output lengths, selected documents, codec options, native cache cooperation
-and the `default` L2 prefetch policy also follow the main E2E matrix. Retention
-sensitivity and the other chat schedules are outside this diagnostic subset.
+and the `default` L2 prefetch policy also follow the main E2E matrix. The other
+chat schedules are outside this diagnostic subset.
 Changing concurrency changes case identities; use a new run ID rather than
 resuming a run with different settings. The default selection contains 20
 conditions, each with a baseline/TLRC pair.
@@ -155,8 +154,8 @@ saved when only teardown fails, but the case is not marked complete.
 Run the full sweep with a separate run ID after inspecting the diagnostic:
 
 ```bash
-"$PYTHON_BIN" benchmarks/common/run_matrix.py --groups e2e e2e-retention \
-  --run-id paper_run_e2e_workset --no-policy-optimizations
+"$PYTHON_BIN" benchmarks/common/run_matrix.py --groups e2e \
+  --run-id paper_run_e2e_workset
 ```
 
 ## Prepare E2E Datasets
@@ -271,7 +270,4 @@ rotating the fixed hot sources/questions. Repeated hot visits get distinct IDs
 and are included in measured work. Chat expands its distinct session pool and
 retains the selected scheduler; the diagnostic selects round_robin. The same
 certified trace and its server-tokenizer fingerprints are shared across the
-baseline/TLRC, capacity, repeat and policy dimensions within a run.
-
-PythonAPI KV generation remains separate: full KV safetensors are temporary;
-the explicitly requested small ablation export is retained.
+baseline/TLRC, capacity and repeat dimensions within a run.

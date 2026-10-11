@@ -1,89 +1,68 @@
-"""Bounded safetensors sampling and explicit KV-ablation export; no inference."""
+"""Bounded native-tensor sampling for codec ablation; no inference."""
 from __future__ import annotations
 
 from pathlib import Path
 import sys
-import tempfile
-from typing import Any
 
 from safetensors import safe_open
-from safetensors.torch import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from common.experiment_utils import snapshot_is_complete, workspace_path, write_json
+from common.experiment_utils import workspace_path
 
 
-def read_snapshot(files: list[str], max_bytes: int, *, attention_only: bool = False) -> tuple[dict, dict]:
-    tensors, selection = {}, []
-    remaining = max_bytes
+def read_snapshot(
+    files: list[str], max_bytes: int, *, max_tensors: int = 8,
+) -> tuple[dict, dict]:
+    if max_bytes < 1 or max_tensors < 1:
+        raise ValueError("Snapshot byte limit and tensor count must be positive")
+    candidates = []
+    largest_row_bytes = 0
+    # Choose original tensor groups using metadata before reading payloads. Each
+    # selected tensor must fit at least one row in the eventual equal byte quota.
     for filename in files:
-        if remaining <= 0:
+        if len(candidates) >= max_tensors:
             break
         source = workspace_path(filename)
         with safe_open(str(source), framework="pt", device="cpu") as handle:
             for name in sorted(handle.keys()):
-                if attention_only and not (".key.chunk_" in name or ".value.chunk_" in name):
-                    continue
                 view = handle.get_slice(name)
                 shape = view.get_shape()
-                # Slice before materializing a large embedding/checkpoint tensor.
                 widths = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "F8_E5M2": 1}
                 width = widths.get(view.get_dtype())
                 if width is None or any(size == 0 for size in shape):
                     continue
-                if not shape:
-                    # Scalars have one element, not zero leading rows. Reading
-                    # the whole scalar is bounded by its dtype width.
-                    if width > remaining:
-                        continue
-                    tensor = handle.get_tensor(name)
-                else:
-                    rowsize = width
-                    for size in shape[1:]:
-                        rowsize *= size
-                    rows = min(shape[0], remaining // rowsize)
-                    if rows <= 0:
-                        continue
-                    tensor = view[:rows].contiguous()
-                key = f"s{len(selection):04d}.{name}"
-                tensors[key] = tensor
-                nbytes = tensor.numel() * tensor.element_size()
-                selection.append({"name": key, "source": str(source), "source_shape": shape,
-                                  "sample_shape": list(tensor.shape), "bytes": nbytes,
-                                  "dtype": str(tensor.dtype)})
-                remaining -= nbytes
-                if remaining <= 0:
+                row_bytes = width
+                for size in shape[1:]:
+                    row_bytes *= size
+                next_row_bytes = max(largest_row_bytes, row_bytes)
+                if next_row_bytes > max_bytes // (len(candidates) + 1):
+                    continue
+                candidates.append((source, name, shape, row_bytes))
+                largest_row_bytes = next_row_bytes
+                if len(candidates) >= max_tensors:
                     break
-    if not tensors:
+    if not candidates:
         raise ValueError("No supported floating-point tensors fit the snapshot byte limit")
-    return tensors, {"selection": selection, "sampling": "deterministic leading rows and whole scalars; not whole-model statistics"}
 
-
-def export_kv_snapshot(source: Path, target: Path, *, spec: dict, provenance: dict[str, Any]) -> None:
-    if snapshot_is_complete(target, spec):
-        return
-    tensors, description = read_snapshot([str(source)], spec["max_bytes"], attention_only=True)
-    # Independent CPU ownership also makes the saved snapshot safe for one-head
-    # cache views whose contiguous slices can otherwise share mmap storage.
-    tensors = {name: tensor.clone() for name, tensor in tensors.items()}
-    payload_bytes = sum(tensor.numel() * tensor.element_size() for tensor in tensors.values())
-    if not 0 < payload_bytes <= spec["max_bytes"]:
-        raise ValueError("Snapshot payload is empty or exceeds the configured cap")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".kv-export-", dir=target.parent) as temporary:
-        staged = Path(temporary) / target.name
-        save_file(tensors, str(staged))
-        # Receipt is published last: interrupted pairs are never considered complete.
-        staged.replace(target)
-        stat = target.stat()
-        receipt = {
-            "status": "complete", "schema_version": 1, "export_spec": spec,
-            "scope": "attention K/V only; recurrent/conv states excluded",
-            "provenance": provenance, "payload_bytes": payload_bytes,
-            "selected_dtypes": sorted({str(tensor.dtype) for tensor in tensors.values()}),
-            "tensor_count": len(tensors), "file_bytes": stat.st_size,
-            "file_mtime_ns": stat.st_mtime_ns, **description,
-        }
-        staged_receipt = Path(temporary) / target.with_suffix(".json").name
-        write_json(staged_receipt, receipt)
-        staged_receipt.replace(target.with_suffix(".json"))
+    tensors, selection = {}, []
+    per_tensor_bytes = max_bytes // len(candidates)
+    for source, name, shape, row_bytes in candidates:
+        with safe_open(str(source), framework="pt", device="cpu") as handle:
+            if not shape:
+                # A scalar occupies one element and is never expanded or split.
+                tensor = handle.get_tensor(name)
+            else:
+                rows = min(shape[0], per_tensor_bytes // row_bytes)
+                tensor = handle.get_slice(name)[:rows].contiguous()
+        key = f"s{len(selection):04d}.{name}"
+        tensors[key] = tensor
+        nbytes = tensor.numel() * tensor.element_size()
+        selection.append({"name": key, "source": str(source), "source_shape": shape,
+                          "sample_shape": list(tensor.shape), "bytes": nbytes,
+                          "dtype": str(tensor.dtype)})
+    return tensors, {
+        "selection": selection, "sampling_max_tensors": max_tensors,
+        "per_tensor_byte_limit": per_tensor_bytes,
+        "sampling": "deterministic original tensor groups with equal byte quotas, "
+                    "leading rows and whole scalars; not whole-model statistics",
+    }

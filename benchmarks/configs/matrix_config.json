@@ -1,21 +1,14 @@
 {
   "schema_version": 1,
   "models": [
-    {"id": "Qwen/Qwen3.5-4B", "sensitivity": true},
-    {"id": "Qwen/Qwen3.5-9B", "sensitivity": false},
-    {"id": "google/gemma-4-E4B-it", "sensitivity": true},
-    {"id": "google/gemma-4-12B-it", "sensitivity": false}
+    {"id": "Qwen/Qwen3.5-4B"},
+    {"id": "Qwen/Qwen3.5-9B"},
+    {"id": "google/gemma-4-E4B-it"},
+    {"id": "google/gemma-4-12B-it"}
   ],
-  "micro": {
+  "weight": {
     "iters": 5,
     "warmup": 1,
-    "sample_limit": 3,
-    "context_tokens": 32768,
-    "prefill_chunk_tokens": 2048,
-    "chunk_tokens": 256,
-    "contexts": [32768, 65536, 102400],
-    "logical_chunks": [128, 256],
-    "tiers": ["gpu", "cpu", "ssd"],
     "representations": ["raw", "tlr"],
     "compression_mode": "exp",
     "algorithm": "ans",
@@ -25,7 +18,6 @@
     "generate_report": 0
   },
   "e2e": {
-    "policy_optimizations": false,
     "engine": "vllm",
     "engine_options": {
       "vllm": {"chunk_size": "auto"},

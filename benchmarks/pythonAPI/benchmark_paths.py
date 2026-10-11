@@ -8,7 +8,6 @@ PAYLOAD_DIRNAME = "tlr"
 BM_RESULTS_DIRNAME = "BM_results"
 PYTHON_API_DIRNAME = "pythonAPI"
 WEIGHT_RESULT_DIRNAME = "weight"
-KVCACHE_RESULT_DIRNAME = "kvcache"
 
 
 def sanitize_token(value: str) -> str:
@@ -42,16 +41,6 @@ def weight_result_dir(script_dir: Path, model_name: str) -> Path:
         bm_results_root(script_dir)
         / PYTHON_API_DIRNAME
         / WEIGHT_RESULT_DIRNAME
-        / "results"
-        / sanitize_model_path(model_name)
-    ).resolve()
-
-
-def kvcache_result_dir(script_dir: Path, model_name: str) -> Path:
-    return (
-        bm_results_root(script_dir)
-        / PYTHON_API_DIRNAME
-        / KVCACHE_RESULT_DIRNAME
         / "results"
         / sanitize_model_path(model_name)
     ).resolve()

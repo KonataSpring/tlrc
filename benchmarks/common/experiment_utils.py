@@ -254,21 +254,6 @@ def case_id(config: dict) -> str:
     return hashlib.sha256(json.dumps(semantic, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def snapshot_is_complete(path: Path, spec: dict) -> bool:
-    """Validate the small export's completion receipt, without reading its payload."""
-    try:
-        receipt = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-        stat = path.stat()
-        return (isinstance(receipt, dict) and receipt.get("status") == "complete" and receipt.get("export_spec") == spec
-                and receipt.get("schema_version") == 1
-                and 0 < receipt.get("payload_bytes", 0) <= spec["max_bytes"]
-                and receipt.get("file_bytes") == stat.st_size
-                and stat.st_size >= receipt["payload_bytes"]
-                and receipt.get("file_mtime_ns") == stat.st_mtime_ns)
-    except (OSError, ValueError, TypeError, KeyError):
-        return False
-
-
 def append_jsonl(path: Path, row: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
@@ -343,10 +328,10 @@ def device_monitor(gpu: int, path: Path):
         "sampled_device_used_peak_bytes": max(samples) if samples else None,
         "exact_peak": False})
 
-MATRIX_MANIFEST_SCHEMA_VERSION = 3
+MATRIX_MANIFEST_SCHEMA_VERSION = 4
 _MATRIX_MANIFEST_FIELDS = frozenset({
     "schema_version", "config", "cases", "python", "input_file_metadata",
-    "snapshot_export", "execution_identity",
+    "execution_identity",
 })
 
 
@@ -359,6 +344,11 @@ def validate_matrix_manifest(manifest: dict) -> None:
     unknown_fields = manifest.keys() - _MATRIX_MANIFEST_FIELDS
     if unknown_fields:
         raise ValueError(f"Unsupported matrix manifest fields: {sorted(unknown_fields)}")
+    cases = manifest.get("cases")
+    if (not isinstance(cases, list) or not cases
+            or any(not isinstance(case, dict) or case.get("kind") not in ("weight", "e2e")
+                   for case in cases)):
+        raise ValueError("Matrix manifest requires weight or e2e cases")
     identity = manifest.get("execution_identity")
     if (not isinstance(identity, dict) or set(identity) != {"source", "workers"}
             or not isinstance(identity["source"], dict)
@@ -382,11 +372,13 @@ def _require_readable_outputs(directory: Path, names: list[str]) -> None:
 
 
 def _completion_output_names(directory: Path, case: dict) -> list[str]:
+    if case.get("kind") not in ("weight", "e2e"):
+        raise ValueError("Completion receipts require a weight or e2e case")
     names = ["status.json", "runs.csv", "worker_identity.json"]
-    if case["kind"] != "e2e":
+    if case["kind"] == "weight":
         names.append("runs.jsonl")
     _require_readable_outputs(directory, names)
-    if case["kind"] != "e2e":
+    if case["kind"] == "weight":
         return names
     labels: set[str] = set()
     with (directory / "requests.jsonl").open(encoding="utf-8") as handle:
@@ -440,16 +432,16 @@ def write_completion_receipt(directory: Path, case: dict, identity: dict) -> Non
         rows = list(csv.DictReader(handle))
     if not rows or any(None in row for row in rows):
         raise ValueError(f"Missing or malformed completed rows in {directory}")
-    if case["kind"] != "e2e":
-        expected = case["iters"] * (case["sample_limit"] if case["kind"] == "kv" else 1)
+    if case["kind"] == "weight":
+        expected = case["iters"]
         if len(rows) != expected or any(row.get("case_id") != case["case_id"] for row in rows):
-            raise ValueError(f"Incomplete microbenchmark rows in {directory}")
+            raise ValueError(f"Incomplete weight benchmark rows in {directory}")
         with (directory / "runs.jsonl").open(encoding="utf-8") as handle:
             records = [json.loads(line) for line in handle]
         if (len(records) != expected or any(
                 not isinstance(row, dict) or row.get("case_id") != case["case_id"]
                 or row.get("status", "ok") != "ok" for row in records)):
-            raise ValueError(f"Incomplete or invalid microbenchmark JSON rows in {directory}")
+            raise ValueError(f"Incomplete or invalid weight benchmark JSON rows in {directory}")
     write_json(directory / "completion.json", {
         "schema_version": 1, "case_id": case["case_id"],
         "execution_identity_sha256": execution_identity_sha256(identity),

@@ -40,7 +40,6 @@ def diagnostic_config(config: dict, *, engine: str | None, gpu: int) -> dict:
     e2e["capacity_gib"] = [max(capacities)]
     e2e["run_repeats"] = 1
     e2e["schedules"] = ["round_robin"]
-    e2e["policy_optimizations"] = False
     return config
 
 
@@ -122,7 +121,7 @@ def main() -> int:
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     command = [sys.executable, str(BENCHMARKS / "common/run_matrix.py"),
                "--config", str(config_path), "--groups", "e2e",
-               "--no-policy-optimizations", "--gpu", str(args.gpu),
+               "--gpu", str(args.gpu),
                "--python", args.python, "--run-id", run_id]
     if args.resume:
         command.append("--resume")

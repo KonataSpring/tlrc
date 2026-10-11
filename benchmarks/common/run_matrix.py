@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.experiment_utils import (
     MATRIX_MANIFEST_SCHEMA_VERSION, ROOT, append_jsonl, case_id, cool_gpu,
     device_monitor, fatal_gpu_error, probe_worker_runtime, runtime_info,
-    snapshot_is_complete, source_identity, validate_completion_receipt,
+    source_identity, validate_completion_receipt,
     validate_matrix_manifest, workspace_path, write_completion_receipt, write_json,
 )
 from common.experiment_utils import REPRESENTATION_CHOICES
@@ -29,8 +29,42 @@ from LMCache_e2e.engine_configuration import (
 from LMCache_e2e.lookup_metrics import DEFAULT_LOOKUP_METRICS_TIMEOUT_S, lookup_metrics_timeout
 from LMCache_e2e.request_tokens import read_input_reference
 
-GROUPS = ("weight", "kv", "kv-context", "kv-chunk", "e2e",
-          "e2e-retention")
+GROUPS = ("weight", "e2e")
+
+
+def validate_config_fields(config: dict) -> None:
+    """Accept only the current matrix contract; never ignore unknown controls."""
+    if not isinstance(config, dict):
+        raise ValueError("Matrix configuration must be an object")
+    domains = {
+        "matrix": {"schema_version", "models", "weight", "e2e", "seed", "cooldown_seconds", "gpu"},
+        "weight": {"iters", "warmup", "representations", "compression_mode", "algorithm",
+                  "codec_chunk_size", "workspace_reuse", "verify", "generate_report"},
+        "e2e": {"engine", "engine_options", "run_repeats", "passes", "workset_profiles",
+                "workset_max_sources", "cold_requests_per_hot", "synthetic_input_tokens",
+                "synthetic_min_input_tokens", "longbench_target_tokens", "context_window_limit",
+                "scbench_tasks", "scbench_samples_per_config", "scbench_overflow_body_tokens",
+                "scbench_source_ids", "source_manifest_root", "queries_per_document",
+                "max_queries_per_document", "mrc_rounds", "output_tokens", "concurrency",
+                "capacity_gib", "schedules", "lookup_metrics_timeout_s", "cuda_visible_devices"},
+    }
+    for name, value in (("matrix", config), ("weight", config.get("weight")), ("e2e", config.get("e2e"))):
+        if not isinstance(value, dict):
+            raise ValueError(f"{name} configuration must be an object")
+        unknown = value.keys() - domains[name]
+        if unknown:
+            raise ValueError(f"Unsupported {name} configuration fields: {sorted(unknown)}")
+    if type(config.get("schema_version")) is not int or config["schema_version"] != 1:
+        raise ValueError("Matrix configuration requires schema_version 1")
+    models = config.get("models")
+    if not isinstance(models, list) or not models:
+        raise ValueError("Matrix models must be a nonempty list")
+    for model in models:
+        if (not isinstance(model, dict) or model.keys() - {"id", "e2e"}
+                or not isinstance(model.get("id"), str) or not model["id"]):
+            raise ValueError("Model entries require an id and optional e2e engine profiles")
+    if len({model["id"] for model in models}) != len(models):
+        raise ValueError("Matrix model ids must be distinct")
 
 
 def worker_key(case: dict) -> str:
@@ -45,9 +79,11 @@ def execution_identity(cases: list[dict], python: str) -> dict:
         key = worker_key(case)
         interpreter = os.environ.get(f"{key.upper()}_PYTHON", python) if case["kind"] == "e2e" else python
         selected[key] = interpreter
-        required = requirements.setdefault(interpreter, {"torch", "transformers", "tlrc"})
+        required = requirements.setdefault(interpreter, {"torch", "tlrc"})
         if case["kind"] == "e2e":
-            required.update(("lmcache", case["engine"]))
+            required.update(("transformers", "lmcache", case["engine"]))
+        else:
+            required.add("safetensors")
     probed = {interpreter: probe_worker_runtime(interpreter, tuple(sorted(required)))
               for interpreter, required in requirements.items()}
     return {"source": source_identity(), "workers": {
@@ -55,18 +91,12 @@ def execution_identity(cases: list[dict], python: str) -> dict:
         for key, interpreter in sorted(selected.items())}}
 
 
-def snapshot_source_case(case: dict, spec: dict) -> bool:
-    return (case["kind"] == "kv" and case["model"] == spec["model"]
-            and case["context_tokens"] == spec["context_tokens"]
-            and case["chunk_tokens"] == spec["chunk_tokens"])
-
-
 def input_inventory(cases: list[dict]) -> list[dict]:
     roots = {ROOT / "model" / case["model"] for case in cases}
     datasets = {"scbench": "microsoft/SCBench", "longbench": "THUDM/LongBench-v2",
                 "sharegpt": "anon8231489123/ShareGPT_Vicuna_unfiltered"}
     for case in cases:
-        source = "longbench" if case["kind"] == "kv" else case.get("source")
+        source = case.get("source")
         if source in datasets:
             roots.add(ROOT / "dataset" / datasets[source])
     missing = [str(path) for path in roots if not path.is_dir()]
@@ -113,17 +143,16 @@ def matrix_workset_profile(config: dict, model_name: str) -> dict[str, int]:
 
 
 def expand(config: dict, groups: list[str], models: list[str] | None,
-           engine_overrides: dict | None = None, *,
-           policy_ablation: bool = False) -> list[dict]:
+           engine_overrides: dict | None = None) -> list[dict]:
+    validate_config_fields(config)
     cases: dict[str, dict] = {}
-    micro, e2e = config["micro"], config["e2e"]
-    policy_optimizations = e2e.get("policy_optimizations", False)
-    if type(policy_optimizations) is not bool:
-        raise ValueError("e2e.policy_optimizations must be a boolean")
-    if not micro["representations"] or any(
-        value not in REPRESENTATION_CHOICES for value in micro["representations"]
+    weight, e2e = config["weight"], config["e2e"]
+    if not set(groups) <= set(GROUPS):
+        raise ValueError(f"Unknown group(s): {set(groups) - set(GROUPS)}")
+    if not weight["representations"] or any(
+        value not in REPRESENTATION_CHOICES for value in weight["representations"]
     ):
-        raise ValueError("micro.representations must contain only raw or tlr")
+        raise ValueError("weight.representations must contain only raw or tlr")
     known = {model["id"] for model in config["models"]}
     if models and not set(models) <= known:
         raise ValueError(f"Unknown model(s): {set(models) - known}")
@@ -141,29 +170,17 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
         if models and name not in models:
             continue
         for group in groups:
-            if group not in ("weight", "kv", "e2e") and not model["sensitivity"]:
-                continue
-            if group in ("weight", "kv", "kv-context", "kv-chunk"):
-                contexts = micro["contexts"] if group == "kv-context" else [micro["context_tokens"]]
-                chunks = micro["logical_chunks"] if group == "kv-chunk" else [micro["chunk_tokens"]]
-                for context in contexts:
-                    for chunk in chunks:
-                        tiers = ["ssd"] if group == "weight" else micro["tiers"]
-                        for tier in tiers:
-                            for representation in micro["representations"]:
-                                case = {"kind": "weight" if group == "weight" else "kv", "model": name,
-                                        "tier": tier, "representation": representation, "iters": micro["iters"],
-                                        "warmup": micro["warmup"], "verify": micro["verify"],
-                                        "generate_report": micro["generate_report"], "page_cache_state": "uncontrolled"}
-                                if group != "weight":
-                                    case.update(context_tokens=context, chunk_tokens=chunk, sample_limit=micro["sample_limit"],
-                                                selection_context_tokens=max(micro["contexts"]),
-                                                prefill_chunk_tokens=micro["prefill_chunk_tokens"])
-                                if representation == "tlr":
-                                    case.update(compression_mode=micro["compression_mode"], algorithm=micro["algorithm"],
-                                                codec_chunk_size=micro["codec_chunk_size"], backend="low_level",
-                                                execution_mode="multi_stream", workspace_reuse=micro["workspace_reuse"])
-                                add(group, case)
+            if group == "weight":
+                for representation in weight["representations"]:
+                    case = {"kind": group, "model": name,
+                            "tier": "ssd", "representation": representation, "iters": weight["iters"],
+                            "warmup": weight["warmup"], "verify": weight["verify"],
+                            "generate_report": weight["generate_report"], "page_cache_state": "uncontrolled"}
+                    if representation == "tlr":
+                        case.update(compression_mode=weight["compression_mode"], algorithm=weight["algorithm"],
+                                    codec_chunk_size=weight["codec_chunk_size"], backend="low_level",
+                                    execution_mode="multi_stream", workspace_reuse=weight["workspace_reuse"])
+                    add(group, case)
                 continue
             workset = matrix_workset_profile(e2e, name)
             engine_options = matrix_engine_options(e2e, model, e2e["engine"])
@@ -179,8 +196,6 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
             workloads = [("synthetic", "long-doc-qa"), ("synthetic", "multi-round-chat"),
                          ("scbench", "long-doc-qa"), ("longbench", "long-doc-qa"),
                          ("sharegpt", "multi-round-chat")]
-            if group == "e2e-retention":
-                workloads = [("synthetic", "long-doc-qa")]
             for repeat in range(e2e["run_repeats"]):
                 for context_limit in [e2e["context_window_limit"]]:
                     for budget in budgets:
@@ -190,42 +205,40 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
                                        context_limit - e2e["output_tokens"] - 16)
                             schedules = e2e["schedules"] if workload == "multi-round-chat" else [None]
                             for schedule in schedules:
-                                for retain in ([False, True] if group == "e2e-retention" else [False]):
-                                    variants = ["baseline", "tlrc"]
-                                    if repeat % 2:
-                                        variants.reverse()
-                                    for enabled in ([False, True] if policy_ablation else [policy_optimizations]):
-                                        for variant in variants:
-                                            add(group, {"kind": "e2e", "model": name, "engine": e2e["engine"],
-                                                "source": source, "workload": workload, "scenario": variant,
-                                                "retain": retain, "policy_optimizations": enabled,
-                                                "context_tokens": context, "output_tokens": e2e["output_tokens"],
-                                                "concurrency": concurrency, "l1_size_gib": budget, "repeat": repeat + 1,
-                                                "context_window_limit": context_limit,
-                                                "gpu_kv_budget_policy": gpu_policy,
-                                                "engine_cache_policy": "native_cooperation",
-                                                "tlrc_transport": "lmcache",
-                                                "engine_options": engine_options,
-                                                "passes": e2e["passes"],
-                                                "sample_limit": (len(e2e["scbench_tasks"]) * e2e["scbench_samples_per_config"]
-                                                                 if source == "scbench" else workset["sample_limit"]),
-                                                "workset_min_tokens": workset["workset_min_tokens"],
-                                                "workset_max_sources": workset["workset_max_sources"],
-                                                "hot_source_count": (workset["hot_source_count"]
-                                                                     if workload == "long-doc-qa" else 0),
-                                                "cold_requests_per_hot": workset["cold_requests_per_hot"],
-                                                "source_manifest": (str(Path(e2e["source_manifest_root"]) / name / f"{source}.json").replace("\\", "/")
-                                                                    if source != "synthetic" else None),
-                                                "min_input_tokens": e2e["synthetic_min_input_tokens"] if source == "synthetic" else 0,
-                                                "document_target_tokens": e2e["longbench_target_tokens"] if source == "longbench" else None,
-                                                "scbench_tasks": e2e["scbench_tasks"] if source == "scbench" else None,
-                                                "scbench_samples_per_config": e2e["scbench_samples_per_config"] if source == "scbench" else None,
-                                                "scbench_source_ids": e2e["scbench_source_ids"] if source == "scbench" else None,
-                                                "scbench_overflow_body_tokens": e2e["scbench_overflow_body_tokens"] if source == "scbench" else None,
-                                                "queries_per_document": e2e["queries_per_document"],
-                                                "max_queries_per_document": e2e["max_queries_per_document"],
-                                                "mrc_rounds": e2e["mrc_rounds"],
-                                                "schedule": schedule})
+                                variants = ["baseline", "tlrc"]
+                                if repeat % 2:
+                                    variants.reverse()
+                                for variant in variants:
+                                    add(group, {"kind": "e2e", "model": name, "engine": e2e["engine"],
+                                        "source": source, "workload": workload, "scenario": variant,
+                                        "retain": False, "policy_optimizations": False,
+                                        "context_tokens": context, "output_tokens": e2e["output_tokens"],
+                                        "concurrency": concurrency, "l1_size_gib": budget, "repeat": repeat + 1,
+                                        "context_window_limit": context_limit,
+                                        "gpu_kv_budget_policy": gpu_policy,
+                                        "engine_cache_policy": "native_cooperation",
+                                        "tlrc_transport": "lmcache",
+                                        "engine_options": engine_options,
+                                        "passes": e2e["passes"],
+                                        "sample_limit": (len(e2e["scbench_tasks"]) * e2e["scbench_samples_per_config"]
+                                                         if source == "scbench" else workset["sample_limit"]),
+                                        "workset_min_tokens": workset["workset_min_tokens"],
+                                        "workset_max_sources": workset["workset_max_sources"],
+                                        "hot_source_count": (workset["hot_source_count"]
+                                                             if workload == "long-doc-qa" else 0),
+                                        "cold_requests_per_hot": workset["cold_requests_per_hot"],
+                                        "source_manifest": (str(Path(e2e["source_manifest_root"]) / name / f"{source}.json").replace("\\", "/")
+                                                            if source != "synthetic" else None),
+                                        "min_input_tokens": e2e["synthetic_min_input_tokens"] if source == "synthetic" else 0,
+                                        "document_target_tokens": e2e["longbench_target_tokens"] if source == "longbench" else None,
+                                        "scbench_tasks": e2e["scbench_tasks"] if source == "scbench" else None,
+                                        "scbench_samples_per_config": e2e["scbench_samples_per_config"] if source == "scbench" else None,
+                                        "scbench_source_ids": e2e["scbench_source_ids"] if source == "scbench" else None,
+                                        "scbench_overflow_body_tokens": e2e["scbench_overflow_body_tokens"] if source == "scbench" else None,
+                                        "queries_per_document": e2e["queries_per_document"],
+                                        "max_queries_per_document": e2e["max_queries_per_document"],
+                                        "mrc_rounds": e2e["mrc_rounds"],
+                                        "schedule": schedule})
     return list(cases.values())
 
 
@@ -245,9 +258,7 @@ def e2e_command(case: dict, directory: Path, python: str, *,
                "--scenarios", case["scenario"], "--token-pairs", f"({case['context_tokens']},{case['output_tokens']})",
                "--request-concurrency", str(case["concurrency"]), "--sample-limit", str(case["sample_limit"]),
                "--iters", str(case["passes"]), "--l1-size-gb", str(case["l1_size_gib"]),
-               "--seed", str(case["seed"]), "--output-dir", str(directory), "--run-id", case["case_id"],
-               "--l2-prefetch-policy", "retain" if case["retain"] else "default"]
-    command += ["--policy-optimizations" if case["policy_optimizations"] else "--no-policy-optimizations"]
+               "--seed", str(case["seed"]), "--output-dir", str(directory), "--run-id", case["case_id"]]
     command += ["--workset-min-tokens", str(case["workset_min_tokens"]),
                 "--workset-max-sources", str(case["workset_max_sources"]),
                 "--hot-source-count", str(case["hot_source_count"]),
@@ -284,9 +295,6 @@ def main() -> int:
     parser.add_argument("--models", nargs="+")
     parser.add_argument("--sources", nargs="+", choices=("scbench", "sharegpt", "synthetic", "longbench"))
     parser.add_argument("--run-id", default=None)
-    parser.add_argument("--export-kv-snapshot", action="store_true", help="Keep one bounded attention-KV sample for ablation")
-    parser.add_argument("--snapshot-model", help="Snapshot source model; defaults to the first selected KV model")
-    parser.add_argument("--snapshot-max-bytes", type=int, default=64 * 1024 * 1024)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--continue-on-error", action="store_true")
@@ -297,11 +305,6 @@ def main() -> int:
                         help="CPU L1 capacities for every selected E2E group; one value runs one capacity")
     parser.add_argument("--python", default=os.environ.get("PYTHON_BIN", sys.executable))
     parser.add_argument("--engine", choices=("vllm", "sglang"))
-    policy = parser.add_mutually_exclusive_group()
-    policy.add_argument("--policy-ablation", action="store_true",
-                        help="Run both native and optimized policies for each E2E condition")
-    policy.add_argument("--policy-optimizations", action=argparse.BooleanOptionalAction,
-                        default=None, help="Override the E2E project-policy ablation switch")
     parser.add_argument("--lookup-metrics-timeout-s", type=lookup_metrics_timeout,
                         help="LMCache metrics stabilization budget; defaults to 60 seconds")
     parser.allow_abbrev = False
@@ -316,6 +319,10 @@ def main() -> int:
     parser.add_argument("--chunk-size", type=chunk_size_argument)
     args = parser.parse_args()
     config = json.loads(workspace_path(args.config).read_text(encoding="utf-8"))
+    try:
+        validate_config_fields(config)
+    except ValueError as error:
+        parser.error(str(error))
     if args.lookup_metrics_timeout_s is not None:
         config["e2e"]["lookup_metrics_timeout_s"] = args.lookup_metrics_timeout_s
     try:
@@ -329,14 +336,12 @@ def main() -> int:
     if any(group.startswith("e2e") for group in args.groups):
         config["e2e"]["cuda_visible_devices"] = os.environ.get("CUDA_VISIBLE_DEVICES")
     if args.iters is not None:
-        config["micro"]["iters"] = args.iters
+        config["weight"]["iters"] = args.iters
     if args.run_repeats is not None:
         config["e2e"]["run_repeats"] = args.run_repeats
     if args.l1_budgets_gib:
         config["e2e"]["capacity_gib"] = args.l1_budgets_gib
-    if args.policy_optimizations is not None:
-        config["e2e"]["policy_optimizations"] = args.policy_optimizations
-    if config["micro"]["iters"] < 1 or config["e2e"]["run_repeats"] < 1 or args.gpu < 0:
+    if config["weight"]["iters"] < 1 or config["e2e"]["run_repeats"] < 1 or args.gpu < 0:
         parser.error("Iterations, repeats and GPU index are invalid")
     if not config["e2e"]["capacity_gib"] or any(
         isinstance(value, bool) or not math.isfinite(value) or value <= 0 or not float(value).is_integer()
@@ -352,28 +357,14 @@ def main() -> int:
         "tensor_parallel_size", "tp_size", "gpu_memory_utilization", "kv_cache_memory_bytes", "chunk_size",
         "mem_fraction_static", "page_size", "l1_read_ttl_seconds", "l1_write_ttl_seconds")
         if getattr(args, name) is not None}
-    cases = expand(config, list(dict.fromkeys(args.groups)), args.models, engine_overrides,
-                   policy_ablation=args.policy_ablation)
+    cases = expand(config, list(dict.fromkeys(args.groups)), args.models, engine_overrides)
     if args.sources:
         cases = [case for case in cases if case.get("source") in args.sources]
     if not cases:
         parser.error("No cases match the selected groups/models/sources")
-    snapshot_spec = None
-    if args.export_kv_snapshot:
-        kv_cases = [case for case in cases if case["kind"] == "kv"]
-        if not kv_cases or args.snapshot_max_bytes < 1:
-            parser.error("Snapshot export requires KV cases and a positive byte limit")
-        snapshot_spec = {"model": args.snapshot_model or kv_cases[0]["model"],
-            "context_tokens": config["micro"]["context_tokens"],
-            "chunk_tokens": config["micro"]["chunk_tokens"], "max_bytes": args.snapshot_max_bytes}
-        if not any(snapshot_source_case(case, snapshot_spec) for case in kv_cases):
-            parser.error("Selected cases do not include the snapshot model's base context and logical chunk")
-    elif args.snapshot_model:
-        parser.error("snapshot-model requires --export-kv-snapshot")
     preview = {"unique_cases": len(cases), "by_kind": dict(Counter(c["kind"] for c in cases))}
     if args.dry_run:
         preview["cases"] = cases
-        preview["snapshot_export"] = snapshot_spec
     print(json.dumps(preview, ensure_ascii=False, indent=2), flush=True)
     if args.dry_run:
         return 0
@@ -390,7 +381,7 @@ def main() -> int:
         parser.error(f"Cannot establish benchmark execution identity: {error}")
     manifest = {"schema_version": MATRIX_MANIFEST_SCHEMA_VERSION, "config": config, "cases": cases, "python": args.python,
                 "input_file_metadata": input_inventory(cases),
-                "snapshot_export": snapshot_spec, "execution_identity": identity}
+                "execution_identity": identity}
     if root.exists():
         if not args.resume or not (root / "manifest.json").exists():
             parser.error("Run directory already exists; choose a new run-id or --resume")
@@ -423,14 +414,9 @@ def main() -> int:
         directory.mkdir(parents=True, exist_ok=True)
         write_json(directory / "config.json", case)
         pending.append(case)
-    snapshot_path = root / "snapshots" / "kv.safetensors"
-    if (snapshot_spec and not snapshot_is_complete(snapshot_path, snapshot_spec)
-            and not any(snapshot_source_case(case, snapshot_spec) for case in pending)):
-        raise RuntimeError("KV snapshot is missing/invalid but its source cases are already complete. "
-                           "Restore the original snapshot and receipt, or use a new run; no hidden prefill is performed.")
     bundles: dict[tuple, list] = defaultdict(list)
     for case in pending:
-        # A model stays resident in one KV worker; each context is generated once.
+        # Share weight loading across representations; E2E owns one service per case.
         key = (case["kind"], case["model"]) if case["kind"] != "e2e" else ("e2e", case["case_id"])
         bundles[key].append(case)
     failures = 0
@@ -464,9 +450,8 @@ def main() -> int:
                        {"command": command, "cuda_visible_devices": selected_devices})
         else:
             bundle_path = root / "logs" / f"worker_{attempt}.json"
-            write_json(bundle_path, {"root": str(root), "cases": bundle, "continue_on_error": args.continue_on_error,
-                                    "snapshot_export": snapshot_spec if first["kind"] == "kv" else None})
-            command = [args.python, str(ROOT / "benchmarks/pythonAPI/benchmark_suite.py"), str(bundle_path)]
+            write_json(bundle_path, {"root": str(root), "cases": bundle, "continue_on_error": args.continue_on_error})
+            command = [args.python, str(ROOT / "benchmarks/pythonAPI/benchmark_weight_worker.py"), str(bundle_path)]
         print(f"[worker] {first['kind']} model={first['model']} cases={len(bundle)} log={log}", flush=True)
         with ExitStack() as monitors, log.open("w", encoding="utf-8") as stream:
             for rank in range(device_count):
@@ -518,9 +503,6 @@ def main() -> int:
                 break
     from common.summarize_results import summarize
     summarize(root)
-    if snapshot_spec and not snapshot_is_complete(snapshot_path, snapshot_spec):
-        append_jsonl(root / "failures.jsonl", {"error": "Required KV snapshot was not completed"})
-        failures += 1
     return 1 if failures else 0
 
 
