@@ -2,7 +2,8 @@
 #include <cstddef>
 
 namespace tlrc::split_merge {
-// Conservative per-tensor bound for batched descriptor/tile uploads. This is a
-// host-only query and does not launch kernels or allocate CUDA resources.
-std::size_t batched_transform_workspace_bound(std::size_t numel);
+// Device descriptor storage for the largest nonempty dtype group in a batch.
+// Small groups use kernel parameters and need no device allocation; larger
+// groups share one stream-ordered slab. This host-only query allocates nothing.
+std::size_t batched_transform_descriptor_bytes(std::size_t max_dtype_tensor_count);
 }  // namespace tlrc::split_merge

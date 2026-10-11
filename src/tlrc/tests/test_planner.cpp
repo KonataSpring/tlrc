@@ -5,6 +5,7 @@
 #include "nvcomp_codec/low_level/batched_state.h"
 #include "nvcomp_codec/low_level/size_queries.h"
 #include "nvcomp_codec/low_level/utils.h"
+#include "split_merge/capabilities.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -167,56 +168,125 @@ TEST(PlannerCpu, PreparedCacheEvictsWithoutInvalidatingLiveTemplates) {
   EXPECT_NE(oversized.plan, pl::get_prepared_decompress_plan(meta, {}).plan);
 }
 
-TEST(PlannerCpu, ReusedWorkspaceCannotPayForSplitDescriptors) {
-  for (bool reuse : {false, true}) {
-    pl::ExecutionPlan plan;
-    plan.groups.resize(4);
-    plan.runs.resize(1);
-    auto& run = plan.runs[0];
-    run.planner.operation = pl::BatchMemoryOperation::COMPRESS;
-    for (std::size_t i = 0; i < plan.groups.size(); ++i) {
-      auto& group = plan.groups[i];
-      group.split = true;
-      group.transform_workspace_bytes = 128;
-      group.staging_bytes = 20;
-      group.output_staging_bytes = 8;
-      pl::PartPlan job;
-      job.tensor = i;
-      run.jobs.push_back(job);
-      run.group_ends.push_back(i + 1);
+TEST(PlannerCpu, TransformDescriptorBudgetTracksBatchSlicesAndWorkspaceReuse) {
+  // Discover the owner-defined kernel-argument threshold without copying the
+  // descriptor layout or packet capacity into planner tests.
+  std::size_t large_count = 2;
+  while (!split_merge::batched_transform_descriptor_bytes(large_count) && large_count < 4096)
+    large_count *= 2;
+  const auto descriptor_bytes = split_merge::batched_transform_descriptor_bytes(large_count);
+  ASSERT_GT(descriptor_bytes, 0u);
+  ASSERT_EQ(split_merge::batched_transform_descriptor_bytes(large_count / 2), 0u);
+  for (auto operation : {pl::BatchMemoryOperation::COMPRESS, pl::BatchMemoryOperation::DECOMPRESS}) {
+    for (bool reuse : {false, true}) {
+      const bool compress = operation == pl::BatchMemoryOperation::COMPRESS;
+      SCOPED_TRACE(::testing::Message() << "compress=" << compress << " reuse=" << reuse);
+      pl::ExecutionPlan plan;
+      plan.groups.resize(2 * large_count);
+      plan.runs.resize(1);
+      auto& run = plan.runs[0];
+      run.planner.operation = operation;
+      for (std::size_t i = 0; i < plan.groups.size(); ++i) {
+        auto& group = plan.groups[i];
+        group.split = true;
+        group.descriptor.precision = TensorPrecision::BF16;
+        group.descriptor.layout = make_contiguous_layout(1024);
+        group.staging_bytes = 20;
+        group.output_staging_bytes = 8;
+        pl::PartPlan job;
+        job.tensor = i;
+        run.jobs.push_back(job);
+        run.group_ends.push_back(i + 1);
+      }
+      pl::BatchMemoryEstimateBreakdown memory;
+      memory.exp_tmp_bytes = memory.split_phase_bytes = 64;
+      memory.codec_phase_bytes = 4160;
+      memory.pack_phase_bytes = compress ? 4192 : 0;
+      memory.variable_bytes = compress ? 4192 : 4160;
+      memory.non_workspace_variable_bytes = reuse ? (compress ? 96 : 64) : memory.variable_bytes;
+      if (reuse) {
+        memory.retained_workspace.codec_bytes = memory.retained_workspace_bytes = 4096;
+      }
+      // Explicit cached ranges isolate admission arithmetic from vendor queries.
+      run.range_estimates.emplace(std::make_pair(0, large_count), memory);
+      run.range_estimates.emplace(std::make_pair(large_count, 2 * large_count), memory);
+      pl::BatchPlan parent{0, {0, plan.groups.size(), memory}, {}};
+      for (std::size_t i = 0; i < plan.groups.size(); ++i) parent.groups.push_back(i);
+      const auto children = pl::bisect_batch(plan, parent);
+      ASSERT_EQ(children.size(), 2u);
+      const auto staging = large_count * 28;
+      for (const auto& child : children) {
+        EXPECT_EQ(child.range.breakdown.split_phase_bytes,
+                  compress ? 64 + descriptor_bytes + staging : 0);
+        const auto variable = (compress ? std::max(std::size_t{4192}, 64 + descriptor_bytes)
+                                       : 4160 + descriptor_bytes) + staging;
+        EXPECT_EQ(child.range.breakdown.variable_bytes, variable);
+        const auto reused_reservation = (compress ? std::max(std::size_t{96}, 64 + descriptor_bytes)
+                                                 : 64 + descriptor_bytes) + staging;
+        EXPECT_EQ(pl::batch_allocation_reservation(child, memory.retained_workspace),
+                  reuse ? reused_reservation : variable);
+      }
+      auto small = memory;
+      small.exp_tmp_bytes = small.split_phase_bytes = 32;
+      small.codec_phase_bytes = 4128;
+      small.pack_phase_bytes = compress ? 4144 : 0;
+      small.variable_bytes = compress ? 4144 : 4128;
+      small.non_workspace_variable_bytes = reuse ? (compress ? 48 : 32) : small.variable_bytes;
+      const auto small_count = large_count / 2;
+      const auto small_staging = small_count * 28;
+      run.range_estimates.emplace(std::make_pair(0, small_count), small);
+      run.range_estimates.emplace(std::make_pair(small_count, large_count), small);
+      for (const auto& child : pl::bisect_batch(plan, children.front())) {
+        EXPECT_EQ(child.range.breakdown.split_phase_bytes, compress ? 32 + small_staging : 0);
+        EXPECT_EQ(pl::batch_allocation_reservation(child, small.retained_workspace),
+                  small.non_workspace_variable_bytes + small_staging);
+      }
     }
-    pl::BatchMemoryEstimateBreakdown memory;
-    memory.exp_tmp_bytes = memory.split_phase_bytes = 64;
-    memory.codec_phase_bytes = 4160;
-    memory.pack_phase_bytes = memory.variable_bytes = 4192;
-    memory.non_workspace_variable_bytes = reuse ? 96 : 4192;
-    if (reuse) {
-      memory.retained_workspace.codec_bytes = memory.retained_workspace_bytes = 4096;
-    }
-    // Explicit cached ranges isolate admission arithmetic from vendor queries.
-    run.range_estimates.emplace(std::make_pair(0u, 2u), memory);
-    run.range_estimates.emplace(std::make_pair(2u, 4u), memory);
-    pl::BatchPlan parent{0, {0, 4, memory}, {0, 1, 2, 3}};
-    const auto children = pl::bisect_batch(plan, parent);
-    ASSERT_EQ(children.size(), 2u);
-    for (const auto& child : children) {
-      EXPECT_EQ(child.range.breakdown.split_phase_bytes, 376u);
-      EXPECT_EQ(child.range.breakdown.variable_bytes, 4248u);
-      EXPECT_EQ(pl::batch_allocation_reservation(child, memory.retained_workspace),
-                reuse ? 376u : 4248u);
-    }
-    auto single = memory;
-    single.exp_tmp_bytes = single.split_phase_bytes = 32;
-    single.codec_phase_bytes = 4128;
-    single.pack_phase_bytes = single.variable_bytes = 4144;
-    single.non_workspace_variable_bytes = reuse ? 48 : 4144;
-    run.range_estimates.emplace(std::make_pair(0u, 1u), single);
-    run.range_estimates.emplace(std::make_pair(1u, 2u), single);
-    for (const auto& child : pl::bisect_batch(plan, children.front())) {
-      EXPECT_EQ(child.range.breakdown.split_phase_bytes, 60u);
-      EXPECT_EQ(pl::batch_allocation_reservation(child, single.retained_workspace),
-                reuse ? 76u : 4172u);
-    }
+  }
+}
+
+TEST(PlannerCpu, TransformDescriptorsChargeLargestActiveDtypeGroupOnly) {
+  std::size_t per_dtype = 8;
+  while (!split_merge::batched_transform_descriptor_bytes(2 * per_dtype) && per_dtype < 2048)
+    per_dtype *= 2;
+  ASSERT_EQ(split_merge::batched_transform_descriptor_bytes(per_dtype), 0u);
+  ASSERT_GT(split_merge::batched_transform_descriptor_bytes(2 * per_dtype), 0u);
+  const auto half_count = 4 * per_dtype;
+  pl::ExecutionPlan plan;
+  plan.groups.resize(2 * half_count);
+  plan.runs.resize(1);
+  auto& run = plan.runs[0];
+  run.planner.operation = pl::BatchMemoryOperation::COMPRESS;
+  for (std::size_t i = 0; i < plan.groups.size(); ++i) {
+    auto& group = plan.groups[i];
+    const auto kind = (i % half_count) / per_dtype;
+    group.split = kind != 3;
+    group.descriptor.precision = kind == 1 ? TensorPrecision::FP16 : TensorPrecision::BF16;
+    group.descriptor.layout = make_contiguous_layout(kind == 2 ? 0 : 1024);
+    pl::PartPlan job;
+    job.tensor = i;
+    run.jobs.push_back(job);
+    run.group_ends.push_back(i + 1);
+  }
+  pl::BatchMemoryEstimateBreakdown memory;
+  memory.exp_tmp_bytes = memory.split_phase_bytes = 64;
+  memory.codec_phase_bytes = memory.variable_bytes = memory.non_workspace_variable_bytes = 128;
+  run.range_estimates.emplace(std::make_pair(0, half_count), memory);
+  run.range_estimates.emplace(std::make_pair(half_count, 2 * half_count), memory);
+  pl::BatchPlan parent{0, {0, plan.groups.size(), memory}, {}};
+  for (std::size_t i = 0; i < plan.groups.size(); ++i) parent.groups.push_back(i);
+  for (const auto& child : pl::bisect_batch(plan, parent)) {
+    EXPECT_EQ(child.range.breakdown.split_phase_bytes, 64u);
+    EXPECT_EQ(child.range.breakdown.variable_bytes, 128u);
+  }
+  // Making the empty BF16 group active requires one slab sized for BF16,
+  // without adding the FP16 descriptors or the non-split group to its capacity.
+  for (auto& group : plan.groups)
+    group.descriptor.layout = make_contiguous_layout(1024);
+  const auto descriptor_bytes = split_merge::batched_transform_descriptor_bytes(2 * per_dtype);
+  for (const auto& child : pl::bisect_batch(plan, parent)) {
+    EXPECT_EQ(child.range.breakdown.split_phase_bytes, 64u + descriptor_bytes);
+    EXPECT_EQ(child.range.breakdown.variable_bytes, std::max(std::size_t{128}, 64 + descriptor_bytes));
   }
 }
 

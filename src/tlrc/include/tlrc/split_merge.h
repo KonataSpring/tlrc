@@ -93,7 +93,9 @@ void merge_tensor_cuda(
     const TensorLayout& layout,
     cudaStream_t stream);
 
-// Enqueue bounded batches, bisecting descriptor allocation failures automatically.
+// Enqueue precision groups with implicit tile ranges. Empty tensors take no
+// range; small groups use launch parameters and larger groups share a descriptor
+// slab. Only allocation failures before kernel submission bisect the batch.
 // Statistics are optional and never control recovery. No terminal wait is added.
 void split_tensors_cuda_batched(
     const std::vector<SplitTensorDescriptor>& tensors,

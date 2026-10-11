@@ -49,14 +49,24 @@ BatchPlan make_batch(const ExecutionPlan& plan, std::size_t run_index,
     if (batch.groups.empty() || batch.groups.back() != run.jobs[j].tensor)
       batch.groups.push_back(run.jobs[j].tensor);
   }
-  std::size_t transform_bytes = 0;
   std::size_t output_bytes = 0;
+  std::map<TensorPrecision, std::size_t> transform_counts;
+  std::size_t max_transform_count = 0;
   for (auto group : batch.groups) {
-    batch.staging_bytes = add(batch.staging_bytes, plan.groups[group].staging_bytes);
-    output_bytes = add(output_bytes, plan.groups[group].output_staging_bytes);
-    if (batch.groups.size() > 1 && plan.groups[group].split)
-      transform_bytes = add(transform_bytes, plan.groups[group].transform_workspace_bytes);
+    const auto& tensor_group = plan.groups[group];
+    batch.staging_bytes = add(batch.staging_bytes, tensor_group.staging_bytes);
+    output_bytes = add(output_bytes, tensor_group.output_staging_bytes);
+    if (tensor_group.split && tensor_group.descriptor.layout.numel()) {
+      auto& count = transform_counts[tensor_group.descriptor.precision];
+      count = add(count, 1);
+      max_transform_count = std::max(max_transform_count, count);
+    }
   }
+  // Dtype launches reuse one descriptor slab. Small launches pass their
+  // descriptors as kernel arguments, so only the largest dtype group can
+  // require a device allocation. Recompute after each admission slice.
+  const auto transform_bytes =
+      split_merge::batched_transform_descriptor_bytes(max_transform_count);
   auto& memory = batch.range.breakdown;
   if (run.planner.operation == BatchMemoryOperation::COMPRESS) {
     memory.split_phase_bytes = add(memory.exp_tmp_bytes, transform_bytes);
@@ -235,9 +245,6 @@ ExecutionPlan make_execution_plan(const TlrPackageMeta& meta,
   for (std::size_t i = 0; i < count; ++i) {
     const auto& d = meta.tensors[i];
     TensorGroup group{d, uses_split(meta.compression_mode), {}};
-    if (group.split && count > 1)
-      group.transform_workspace_bytes =
-          split_merge::batched_transform_workspace_bound(d.layout.numel());
     if (!staging_bytes.empty()) group.staging_bytes = staging_bytes[i];
     if (!output_staging_bytes.empty()) group.output_staging_bytes = output_staging_bytes.at(i);
     for (auto part : {PackagePayloadKind::EXP, PackagePayloadKind::SM}) {

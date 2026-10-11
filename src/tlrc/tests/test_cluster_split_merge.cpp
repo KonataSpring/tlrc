@@ -1,8 +1,11 @@
 #include "tlrc/split_merge.h"
 #include "test_support.h"
+#include "../src/split_merge/capabilities.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <memory>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -148,4 +151,118 @@ INSTANTIATE_TEST_SUITE_P(PackedFields, ClusterSplitMergeCuda,
     ::testing::Combine(::testing::Values(TensorPrecision::BF16, TensorPrecision::FP32,
                                          TensorPrecision::FP16, TensorPrecision::FP8_E5M2,
                                          TensorPrecision::FP8_E4M3FN), ::testing::Bool()));
+
+struct BatchReferenceTensor {
+  TensorPrecision precision;
+  TensorLayout input_layout;
+  TensorLayout output_layout;
+  GuardedBuffer input;
+  GuardedBuffer output;
+  GuardedBuffer exp;
+  GuardedBuffer sm;
+
+  BatchReferenceTensor(TensorPrecision dtype, const TensorLayout& source,
+                       const TensorLayout& destination, std::size_t ordinal)
+      : precision(dtype), input_layout(source), output_layout(destination),
+        input(source.required_storage_elems() * storage_element_size(dtype), 0),
+        output(destination.required_storage_elems() * storage_element_size(dtype), 0),
+        exp(split_encoding_for_precision(dtype).exp_bytes(source.numel()), ordinal % 8),
+        sm(split_encoding_for_precision(dtype).sm_bytes(source.numel()), (ordinal + 3) % 8) {
+    const auto encoding = split_encoding_for_precision(precision);
+    const auto width = storage_element_size(precision);
+    const auto mantissa_bits = encoding.sm_bits_per_elem - 1;
+    std::vector<std::uint8_t> exp_ref(encoding.exp_bytes(source.numel()));
+    std::vector<std::uint8_t> sm_ref(encoding.sm_bytes(source.numel()));
+    for (std::size_t i = 0; i < source.numel(); ++i) {
+      // Different values in every tensor expose an incorrect block-to-tensor map.
+      const auto bits = static_cast<std::uint32_t>(
+          (i * 40503u + ordinal * 7919u + 0x812fu) ^ (i >> 3));
+      for (std::size_t b = 0; b < width; ++b) {
+        const auto byte = static_cast<std::uint8_t>(bits >> (8 * b));
+        input.expected[input.prefix + storage_index(source, i) * width + b] = byte;
+        output.expected[output.prefix + storage_index(destination, i) * width + b] = byte;
+      }
+      put_reference(exp_ref, i, encoding.exp_bits_per_elem,
+          (bits >> mantissa_bits) & ((1u << encoding.exp_bits_per_elem) - 1u));
+      put_reference(sm_ref, i, encoding.sm_bits_per_elem,
+          (((bits >> (width * 8 - 1)) & 1u) << mantissa_bits) |
+              (bits & ((1u << mantissa_bits) - 1u)));
+    }
+    input.upload();
+    std::copy(exp_ref.begin(), exp_ref.end(), exp.expected.begin() + exp.prefix);
+    std::copy(sm_ref.begin(), sm_ref.end(), sm.expected.begin() + sm.prefix);
+  }
+};
+
+class BatchedSplitMergeCuda : public tlrc::test::CudaTest {};
+
+TEST_F(BatchedSplitMergeCuda, MixedDtypesAndUnequalRangesAcrossDescriptorTransports) {
+  std::size_t first_buffered_count = 1;
+  while (first_buffered_count < 128 &&
+         split_merge::batched_transform_descriptor_bytes(first_buffered_count) == 0) {
+    ++first_buffered_count;
+  }
+  ASSERT_GT(first_buffered_count, 1u);
+  ASSERT_LT(first_buffered_count, 128u);
+  const std::array precisions = {
+      TensorPrecision::BF16, TensorPrecision::FP32, TensorPrecision::FP16,
+      TensorPrecision::FP8_E5M2, TensorPrecision::FP8_E4M3FN};
+  for (const auto per_dtype_count : {first_buffered_count - 1, first_buffered_count}) {
+    SCOPED_TRACE(::testing::Message() << "nonempty descriptors per dtype=" << per_dtype_count);
+    std::vector<std::unique_ptr<BatchReferenceTensor>> references;
+    std::vector<SplitTensorDescriptor> split;
+    std::vector<MergeTensorDescriptor> merge;
+    for (std::size_t i = 0; i < per_dtype_count; ++i) {
+      // Interleave precisions and empty entries so neither vector position nor
+      // the number of input descriptors can stand in for a dtype's block range.
+      for (const auto precision : precisions) {
+        const auto empty = make_contiguous_layout(0);
+        split.push_back({nullptr, nullptr, nullptr, precision, empty});
+        merge.push_back({nullptr, nullptr, nullptr, precision, empty});
+        if (precision != TensorPrecision::BF16 && precision != TensorPrecision::FP32 &&
+            per_dtype_count > 1 && i + 1 == per_dtype_count) {
+          // At the buffered boundary this leaves both slab-backed groups and
+          // parameter-pack groups in the same call.
+          continue;
+        }
+        TensorLayout input_layout;
+        if (i % 3 == 0) {
+          input_layout = make_tensor_layout({}, {}, i % 2);
+        } else if (i % 3 == 1) {
+          input_layout = make_tensor_layout({5, 821}, {829, 1}, 1);
+        } else {
+          input_layout = make_contiguous_layout(8193 + i * 17);
+        }
+        const auto output_layout = i % 2 == 0
+            ? make_contiguous_layout(input_layout.numel())
+            : make_tensor_layout({static_cast<int64_t>(input_layout.numel())}, {2}, 3);
+        auto reference = std::make_unique<BatchReferenceTensor>(
+            precision, input_layout, output_layout, references.size());
+        split.push_back({reference->input.data(), reference->exp.data(), reference->sm.data(),
+                         precision, input_layout});
+        merge.push_back({reference->exp.data(), reference->sm.data(), reference->output.data(),
+                         precision, output_layout});
+        references.push_back(std::move(reference));
+      }
+    }
+    split_tensors_cuda_batched(split, nullptr);
+    check_cuda(cudaStreamSynchronize(nullptr));
+    for (const auto& reference : references) {
+      reference->input.expect_equal();
+      reference->exp.expect_equal();
+      reference->sm.expect_equal();
+      // Merge must also match the independent field reference, rather than
+      // cancelling an erroneous split with the same erroneous block mapping.
+      reference->exp.upload();
+      reference->sm.upload();
+    }
+    merge_tensors_cuda_batched(merge, nullptr);
+    check_cuda(cudaStreamSynchronize(nullptr));
+    for (const auto& reference : references) {
+      reference->output.expect_equal();
+      reference->exp.expect_equal();
+      reference->sm.expect_equal();
+    }
+  }
+}
 } // namespace

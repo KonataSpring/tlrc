@@ -109,10 +109,13 @@ only affected borrowed fields within its memory budget; the byte-buffer codec AP
 rejects insufficient alignment before decoder launch. Aligned fields remain
 borrowed, and canonical container offsets do not change. Raw input, restored
 output and workspace retain their independent vendor requirements.
-Per-operation plans cache transform workspace bounds and query the
-packed/intermediate codec output bounds together for each distinct input size.
-Split descriptor allocations are accounted independently of retained codec
-workspace. CUB pack-scan storage uses the same size-only query as execution,
+Per-operation plans query packed/intermediate codec output bounds together for
+each distinct input size. Transform descriptor budgets use the same capability
+query as execution: small precision groups use launch parameters without a
+device descriptor allocation; larger groups reuse one slab sized for the largest
+nonempty precision group. Descriptor space depends on tensor counts, not tile
+counts, and is accounted independently of retained codec workspace.
+CUB pack-scan storage uses the same size-only query as execution,
 cached per chunk count; restore plans do not reserve final package assembly.
 
 `src/top/package/buffers.*` owns final payload allocation policy. Caller allocators
@@ -223,10 +226,17 @@ specialized pack8/pack4 arithmetic. Their complete groups can select field and
 tensor access widths independently; irregular views and tails respect the
 declared strides and storage offset. Tensor widths are conservatively bounded
 by the whole layout's alignment, even when an individual row could use wider
-accesses. Boundary handling may still diverge, and threads exchange no data.
+accesses. Boundary handling may still diverge; field packing remains local to
+each thread, while descriptor lookup broadcasts the tensor index within a warp.
 Batched descriptors are grouped by precision, with tiles of 256 thread groups;
-the final tile and thread group may be partial. EXP/SM field sizes and storage
-cluster boundaries are independent of this execution tiling.
+the final tile and thread group may be partial. Each tensor records its block
+range, and kernels derive tile offsets from their block index. Empty tensors
+occupy no block range. Small groups pass descriptors in a launch parameter pack
+bounded by 4 KiB; larger groups share a stream-ordered descriptor slab across
+precision launches. Host upload sources remain alive until a stream callback
+releases them after the descriptor consumers finish. Neither path constructs a
+per-tile descriptor array. EXP/SM field sizes and storage cluster boundaries are
+independent of execution tiling.
 
 Signed `INT8` is a separate tensor precision (wire ID 5, one byte per element).
 It supports `NONE` and `DIRECT`, preserving all signed values and layout bits.
