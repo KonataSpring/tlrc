@@ -1,114 +1,113 @@
-# Runtime Compatibility Audit
+# Serving Dependency and Compatibility Contract
 
-Audit date: 2026-09-19. This is a source/interface and dependency-resolution
-audit, not a CUDA or end-to-end validation result.
+The serving image is declared by [`Dockerfile.tlrc`](Dockerfile.tlrc).
+It prepares isolated engine stacks and compilation tools, then builds each
+environment's native C++/ATen SDK and CTest programs. Users compile the TLRC
+Python package and project-owned LMCache after starting the container, using
+[`build_projects.sh`](build_projects.sh).
+Declared versions and source inspection establish the intended configuration,
+not a successful image build, CUDA execution, model integration or performance
+result.
 
-## Pinned Sources
+## Reference releases and selected dependencies
 
-| Component | Release | Reference commit |
-| --- | --- | --- |
-| LMCache runtime | [v0.5.5](https://github.com/LMCache/LMCache/releases/tag/v0.5.5) | `05a013b29da78cf2321b9b46ec5039dde2fb0bb0` |
-| vLLM | [v0.29.0](https://github.com/vllm-project/vllm/releases/tag/v0.29.0) | `98dff2a81d747d1dba01a47f939f48c3526d4206` |
-| SGLang | [v0.5.20](https://github.com/sgl-project/sglang/releases/tag/v0.5.20) | `94602c9c2b7cbdb8efd5c52802dac6a1c180089e` |
+| Component | Selected reference or declaration |
+| --- | --- |
+| Development base | `nvidia/cuda:13.0.2-devel-ubuntu24.04` |
+| vLLM reference | [`vllm/vllm-openai:v0.31.0`](https://hub.docker.com/r/vllm/vllm-openai), [release source](https://github.com/vllm-project/vllm/tree/v0.31.0) |
+| SGLang reference | [`lmsysorg/sglang:v0.5.21-cu130`](https://hub.docker.com/r/lmsysorg/sglang), [release source](https://github.com/sgl-project/sglang/tree/v0.5.21) |
+| Local LMCache | [`v0.5.5`](https://github.com/LMCache/LMCache/tree/v0.5.5), project-owned `src/LMCache-v0.5.5`, built as `0.5.5+tlrc.local` |
+| uv / CPython | `0.12.18` / `3.12.14` |
+| Torch / TorchVision / TorchAudio | Official `2.13.0+cu130` / `0.28.0+cu130` / `2.11.0+cu130` wheels in each environment |
+| vLLM FlashInfer cubin / JIT cache | `0.7.0.post1` / `0.7.0.post1+cu130` |
+| SGLang FlashInfer cubin / JIT cache | `0.6.18` / `0.6.18+cu130` |
+| SGLang FlashAttention / cuda-tile | `flash-attn-4>=4.0.0b18` / `cuda-tile==1.6.0rc5` |
+| NCCL | `nvidia-nccl-cu13==2.30.7`, explicit upstream-image override |
+| nvCOMP | CUDA 13 archive `5.3.0.16`, matching the exact CMake requirement |
 
-The fork is `src/LMCache-v0.5.5`, built as `0.5.5+tlrc.local`.
-The Kubernetes Operator is a separate release track and is not installed.
-The TLRC core API, container format and nvCOMP 5.3.0.16 pin are unchanged by
-this rebase. Both native extensions must be rebuilt against each serving
-environment's Torch; do not reuse extension binaries from the older stack.
+Both upstream image references use Python 3.12, but their toolkit patch releases
+differ: the vLLM image uses CUDA 13.0.2 and the SGLang cu130 image uses CUDA
+13.0.3. This project deliberately chooses the requested CUDA 13.0.2 development
+base and a fixed uv-managed Python patch. It references the releases' dependency
+choices without copying all upstream image layers or claiming identical binary
+environments. Wheel runtime dependencies can use a different CUDA 13.0 patch
+than nvcc; record both when reporting an actual build or run.
 
-## Dependency Findings
+## Resolution and compilation boundaries
 
-Dependency metadata was resolved with uv 0.11.28 (the Docker version at audit time), Python
-3.12 and the `x86_64-manylinux_2_35` target matching Ubuntu 22.04's glibc.
-`--no-build` prevented source builds during the audit. No serving packages
-were installed into the local workstation. Both resolutions included the
-local LMCache build/common/CUDA-13 manifests, datasets 4.8.5, fsspec 2026.2.0,
-and FlashInfer cubins 0.6.18.
+- Each engine is resolved with the local LMCache build/common/CUDA-13
+  requirements, dataset requirements and selected GPU wheels in its own venv.
+  Package ranges can resolve differently later; the declarations are not a
+  complete transitive lockfile. The image records `uv pip freeze` output in
+  `/opt/tlrc/environment/vllm.txt` and `sglang.txt`.
+- TorchAudio uses the official cu130 wheel, retaining CUDA operators. There is
+  no project TorchAudio source rebuild or import-time compatibility patch.
+- FlashInfer cubins and JIT caches are installed from the official FlashInfer
+  index and its cu130 child. SGLang's cuda-tile wheel comes from NVIDIA's Python
+  index. These indexes are scoped to GPU dependency installation; ordinary
+  venv seeds use the normal PyPI index. No global prerelease setting is enabled.
+- [`serving-overrides.txt`](serving-overrides.txt) follows both reference images
+  in selecting NCCL 2.30.7 rather than Torch metadata's 2.29.7 requirement.
+  This is an explicit metadata exception. `uv pip check` can report it; neither
+  the override nor a metadata check establishes CUDA runtime compatibility.
+- The LMCache runtime manifest leaves Torch unpinned; its isolated-build
+  `torch==2.13.0` declaration is a separate packaging contract. The explicit
+  project build uses `--no-build-isolation --no-deps` and the chosen venv's
+  actual Torch. TLRC and LMCache extension binaries must not be shared between
+  environments even when their declared Torch versions match.
+- The LMCache build generator/runtime requirements use gRPC 1.81.1, and its
+  runtime manifest requires `grpcio>=1.81.1` and `protobuf>=6.33.5,<7`. These
+  are dependency declarations, not evidence that every engine feature was
+  exercised. Other constraints, such as NumPy and Transformers ranges, remain
+  owned by their respective requirements files.
+- Image construction always compiles the ATen SDK and CTest programs from the
+  retained `/opt/tlrc/native-src` snapshot, using prepared GoogleTest sources
+  and separate native prefixes/build trees for each venv. The manual helper
+  builds Python packages from the mounted checkout and does not update the
+  SDK or CTest programs. Rebuild the image when native source changes so those
+  artifacts match the new Python package. Tests remain user-invoked.
 
-| Resolved dependency | vLLM environment | SGLang environment |
-| --- | --- | --- |
-| Torch | 2.13.0+cu130 | 2.13.0+cu130 |
-| torchvision | 0.28.0+cu130 | 0.28.0+cu130 |
-| torchaudio | 2.11.0+cu130 | 2.11.0+cu130 |
-| Numba | 0.65.0 | 0.65.1 |
-| NumPy | 2.2.6 | 2.2.6 |
-| Transformers | 5.17.0 | 5.12.1 |
-| grpcio / grpcio-tools | 1.81.1 / 1.81.1 | 1.81.1 / 1.81.1 |
-| Protobuf | 6.33.6 | 6.33.6 |
-| CuPy CUDA 13 | 14.2.0 | 14.2.0 |
-| FlashInfer Python / cubins | 0.6.18 / 0.6.18 | 0.6.18 / 0.6.18 |
+## Integration interfaces to validate
 
-These are an audit snapshot, not a complete lockfile. Dependencies with ranges
-can resolve differently on a later build; `uv pip check` is available as an
-optional post-installation diagnostic. ARM64 dependency resolution and native ABI execution were not
-validated in this audit.
+The production integration remains the project-owned LMCache v0.5.5 runtime and
+its TLRC adapter; selecting a newer engine release does not substitute upstream
+LMCache wheels or install monkeypatches.
 
-Issues fixed during resolution:
+- **vLLM:** launch with `vllm serve` and external connector module
+  `lmcache.integration.vllm.lmcache_mp_connector`. Connector loading, current
+  callback signatures, Model Runner behavior and model-specific KV/recurrent
+  layouts are runtime acceptance boundaries for the selected release.
+- **SGLang:** use `--enable-lmcache --lmcache-config-file` with the MP radix-cache
+  integration. The configuration points to the LMCache daemon, and chunk size
+  comes from the daemon. Typed floating-point KV layouts are the integration
+  boundary; opaque quantized byte pools and their scales require explicit
+  support rather than an inference from package installation.
+- **Ownership and transfer:** the LMCache host retains admission, storage,
+  references, allocator lifetime and stream ownership. The TLRC adapter handles
+  tensor/package translation and completion. Test both the disabled/raw path
+  and the enabled path, including real restore after GPU eviction.
+- **Benchmark lifecycle:** the runner owns serving startup, upstream completion
+  interfaces and graceful shutdown. GPU prefix hits, external lookup hits and
+  actual restore/decode counters describe different events and must be checked
+  independently before attributing an E2E improvement to TLRC restoration.
 
-- Upstream LMCache pins its build-time gRPC packages to 1.78.0, while SGLang's
-  `smg-grpc-servicer>=0.9.0` needs `grpcio>=1.81.1`. The fork pins the generator
-  and build runtime to 1.81.1 in both build manifests and raises the runtime
-  floors to `grpcio>=1.81.1` and `protobuf>=6.33.5,<7`. Schemas are unchanged.
-- SGLang requires `flash-attn-4>=4.0.0b18` and `cuda-tile==1.6.0rc5`. Direct
-  requirements opt in to those prereleases without a global prerelease policy.
-  The audit selected FlashAttention 4.0.0b19.
-- cuda-tile's PyPI sdist is a wheel downloader, not its binary distribution.
-  NVIDIA's `https://pypi.nvidia.com` index is required for the prebuilt wheel.
-- FlashInfer cubins are distributed through `https://flashinfer.ai/whl`.
-  Both environments install them explicitly rather than downloading at first use.
-- Frameworks and LMCache requirements are resolved together before compiling
-  TLRC and LMCache. Separate environments preserve the distinct Numba and
-  Transformers requirements. All GPU indexes remain command-local; venv seeds
-  still use ordinary PyPI. The BuildKit uv cache survives failed build steps.
+## Validation boundary
 
-## Interface Migration
+An image build records installed dependencies and compiles native SDKs and test
+programs; manual project compilation builds the Python extensions against the
+selected environments. Neither operation runs pytest, CTest, imports for
+functional validation, an inference server or a benchmark automatically.
+Build tooling reads Torch metadata to select the correct CMake prefix and ABI;
+that is not a GPU test. CTest executes the image's source snapshot, not code
+subsequently edited under `/workspace`.
 
-- **vLLM:** use `vllm serve` and the explicit external module
-  `lmcache.integration.vllm.lmcache_mp_connector`. Its overridden connector
-  signatures were compared with the 0.29.0 base interface. No legacy vLLM shim
-  or framework source patch is installed. Model Runner V2 is the new upstream
-  default; its actual operation with this fork still requires server validation.
-- **SGLang:** `--enable-lmcache --lmcache-config-file` still reaches the MP
-  radix-cache adapter. YAML contains the daemon address; chunk size is queried
-  from the daemon. Old in-process CPU/serde settings were removed from the
-  generated MP configuration. The current integration boundary remains typed
-  floating-point KV tensors, not opaque quantized byte pools and scale metadata.
-- **Transfer:** use 0.5.5 `device_ops`, `lmcache_native.TransferDirection`,
-  per-kernel-group formats and the event IPC backend. Preserve null-block
-  filtering and upstream window handling. Raw objects retain the native
-  object-group transfer fast path. TLRC objects restore into the existing
-  staging views and skip raw H2D copies.
-- **Ownership:** only completed compressed containers are published to L1;
-  rollback frees unpublished allocations. Wrappers return allocator-owned
-  objects. Context teardown uses upstream's single stream drain before dropping
-  dedicated TLRC staging and imported mappings.
-- **Prefetch:** retain the new L1/L2-union/window/lock state machine. Exact
-  stored sizes are filtered before plan selection, reserved per key with the
-  correct object-group raw layout, and validated before publication. Invalid
-  loads are discarded without a write-finished notification. No new eviction
-  policy, global byte budget or forced serial prefetch was introduced.
-- **Observability:** compressed publication includes upstream object metadata.
-  Existing `/status` key counters and control high-watermarks remain available;
-  upstream token-level hit metrics are not substituted into key-count columns.
-- **E2E HTTP:** `/healthcheck` and `/status` remain; post-warmup L1 cleanup now
-  uses `/cache/clear`. The runner still waits for storage quiescence before
-  invoking this force-clear endpoint. Result roots and sweep semantics remain
-  unchanged under `BM_results`.
+Use the [Docker guide's optional commands](README.md#installed-c-packages-and-optional-tests)
+for dependency/import diagnostics and core functional tests. Server-side
+acceptance additionally needs baseline/TLRC store and retrieve, actual L2 hits,
+model-specific state handling and clean shutdown. No runtime or performance
+claim for these selected engine releases follows from source/configuration
+updates alone.
 
-## Validation Boundary
-
-Performed: source comparison against the pinned upstream tree, Python AST and
-undefined-name checks, shell syntax checks, Docker COPY/build-manifest checks,
-and Linux dependency resolution. Upstream files outside the documented fork
-extensions are retained from v0.5.5 rather than copied from v0.5.0.
-
-Not performed: Docker build, C++/CUDA compilation, pytest, serving startup,
-GPU correctness, performance, or E2E experiments. No claim of runtime or
-performance equivalence follows from static checks. The remaining server-side
-acceptance is baseline plus TLRC retain-off/retain-on store/retrieve, including
-an actual L2 hit after eviction and clean shutdown.
-
-This follows LMCache's distinction between dependency/ABI, connector loading
-and model/feature compatibility in its
-[official compatibility guide](https://github.com/LMCache/LMCache/blob/v0.5.5/docs/source/getting_started/compatibility.rst).
+LMCache's [official compatibility guide](https://github.com/LMCache/LMCache/blob/v0.5.5/docs/source/getting_started/compatibility.rst)
+distinguishes dependency/ABI compatibility, connector loading and model/feature
+compatibility.

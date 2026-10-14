@@ -53,8 +53,7 @@ tlrc/
 |   |   `-- integrations/       Optional framework-specific adapters
 |   `-- tests/                   Python and CUDA-facing tests
 |-- cmake/                       CMake package configuration
-|-- CMakeLists.txt               C++ build and install entry
-`-- Dockerfile                   Standalone core development image
+`-- CMakeLists.txt               C++ build and install entry
 ```
 
 The `top/` layer owns orchestration. Codec backends and split/merge primitives
@@ -903,12 +902,11 @@ environment you are working in:
   cmake is invoked** - there is no auto-install step on this path. See
   [Install nvCOMP (prerequisite)](#install-nvcomp-prerequisite) for the
   recommended way to get it onto the host.
-- **Standalone Docker install** - build a self-contained image for isolated
-  `tlrc` development and smoke testing. It bakes in the CUDA Toolkit,
-  nvCOMP, PyTorch, and a prebuilt copy of `tlrc`, but it is not the
-  deployment image for the integrated vLLM/SGLang/LMCache serving stack. For
-  those engine-specific images, use the workspace-level Docker files under
-  [`../../docker/`](../../docker/).
+- **Project Docker image** - use the unified
+  [`tlrc` image and container guide](../../docker/README.md). The image includes
+  separate vLLM/SGLang dependencies and prebuilt C++/ATen SDKs with CTest
+  programs. Build the Python package and project LMCache explicitly from the
+  mounted repository after starting the container.
 
 ### Local Install
 
@@ -917,8 +915,7 @@ nvCOMP as a prerequisite, build the C++ core, install it into a prefix, and
 finally install the PyTorch bindings into the active Python environment. An
 optional uninstall recipe is at the end.
 
-> Unlike the Docker path, the local install does **not** auto-install nvCOMP
-> for you. Make sure step 1 below succeeds before running cmake in step 2.
+> Install nvCOMP before configuring the local C++ build.
 
 #### Install nvCOMP (prerequisite)
 
@@ -1031,170 +1028,6 @@ To remove the Python bindings:
 pip uninstall tlrc
 ```
 
-### Standalone Docker Install
-
-The repository ships a [`Dockerfile`](Dockerfile) that builds the C++ core
-library, links against the official nvCOMP CUDA 13 tarball/archive, and installs
-the PyTorch bindings on top of NVIDIA's NGC PyTorch container. This image is a
-standalone `tlrc` environment for core-library development, smoke
-tests, and small reproductions.
-
-It is intentionally **not** the vLLM/SGLang/LMCache deployment image. The NGC
-PyTorch base used here currently provides a different Torch stack from the
-serving environments in this workspace. For integrated serving images, build
-from the workspace-level [`../../docker/README.md`](../../docker/README.md)
-instructions so `tlrc` links against the exact PyTorch used by vLLM or
-SGLang.
-
-#### Host prerequisites
-
-- NVIDIA GPU driver compatible with CUDA 13 (Linux: refer to the [CUDA 13 release notes](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/) for the minimum driver version)
-- Docker Engine 20.10+
-- [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) (`nvidia-container-toolkit`) so `docker run --gpus all` works
-
-You can verify the driver is GPU-passthrough ready with:
-
-```bash
-docker run --rm --gpus all nvcr.io/nvidia/cuda:13.0.2-base-ubuntu24.04 nvidia-smi
-```
-
-#### Container choice
-
-The default base image is [`nvcr.io/nvidia/pytorch:25.11-py3`](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/pytorch). It is intentionally chosen because it bundles a matched (CUDA Toolkit 13.0.2, PyTorch 2.10, Python 3.12, GCC 13, CMake, Ninja) toolchain on Ubuntu 24.04, which removes most version-pinning headaches when building both the C++ core and the Python bindings in the same step.
-
-Do not use this standalone image as the base for the current vLLM/SGLang
-integration: the serving stacks resolve their own CUDA-compatible PyTorch
-environments, so `tlrc` must be built inside the corresponding serving
-environment instead.
-
-If you only need the C++ library and want a slimmer image, you can swap the base for `nvcr.io/nvidia/cuda:13.0.2-devel-ubuntu24.04` and remove the Python build step from the Dockerfile.
-
-#### Building the image
-
-From the workspace root, build the standalone image with `src/tlrc/`
-as the Docker build context:
-
-```bash
-docker build \
-    -t tlrc:cu13 \
-    -f src/tlrc/Dockerfile \
-    src/tlrc
-```
-
-Useful build arguments:
-
-| Argument | Default | Purpose |
-| --- | --- | --- |
-| `NGC_PYTORCH_TAG` | `25.11-py3` | Pin a specific NGC PyTorch container tag. |
-| `NVIDIA_DOWNLOAD_BASE_URL` | `https://developer.download.nvidia.com` | Base URL for downloading the nvCOMP tarball. Use `https://developer.download.nvidia.cn` on networks where the China endpoint is faster. |
-| `TLRC_CUDA_ARCHS` | `all` | All nvcc-supported targets by default; use e.g. `"86;90"` to narrow only TLRC. |
-| `NVCOMP_VERSION` | `5.3.0.16` | Archive version for the nvCOMP 5.3.0 CUDA 13 release. |
-| `TARGETARCH` | auto from BuildKit | Selects `linux-x86_64` for amd64/x86_64 builds and `linux-sbsa` for arm64/aarch64 builds. |
-| `NVCOMP_SHA256_AMD64` | (matches `NVCOMP_VERSION`) | SHA-256 of the nvCOMP `linux-x86_64` tarball; the `RUN` step rejects the download if this does not match. |
-| `NVCOMP_SHA256_ARM64` | (matches `NVCOMP_VERSION`) | SHA-256 of the nvCOMP `linux-sbsa` tarball; the `RUN` step rejects the download if this does not match. |
-
-> Upgrading nvCOMP requires updating `NVCOMP_VERSION`,
-> `NVCOMP_SHA256_AMD64`, and `NVCOMP_SHA256_ARM64` together. The Dockerfile
-> pins nvCOMP 5.3.0 using the archive version and SHA-256 values from
-> [`redistrib_5.3.0.json`](https://developer.download.nvidia.com/compute/nvcomp/redist/redistrib_5.3.0.json).
-> Release label `5.3.0` and archive version `5.3.0.16` are distinct. A future
-> upgrade must also update the exact CMake dependency in the core and exported
-> package config. Only the CUDA 13 archive is wired into this image.
-
-For example, to narrow the standalone image to SM 86 and SM 90 only:
-
-```bash
-docker build \
-    --build-arg TLRC_CUDA_ARCHS="86;90" \
-    -t tlrc:cu13 \
-    -f src/tlrc/Dockerfile \
-    src/tlrc
-```
-
-The default `all` and explicit subsets both work without GPUs during image
-construction. Use `docker run --gpus all` when later running CUDA workloads.
-ATen and CTest programs are required build artifacts in the image; no functional
-tests execute during image construction.
-
-#### Running the container
-
-```bash
-docker run --rm -it --gpus all tlrc:cu13
-```
-
-For a development workflow, mount the repository in for in-place edits:
-
-```bash
-docker run --rm -it --gpus all \
-    -v "$PWD":/workspace \
-    -w /workspace \
-    tlrc:cu13 bash
-```
-
-If you also want to run the sibling `benchmarks/` against compressed model artifacts, mount your model and benchmark directories as well:
-
-```bash
-docker run --rm -it --gpus all \
-    -v "$PWD/src/tlrc":/opt/tlrc_src \
-    -v "$PWD/benchmarks":/workspace/benchmarks \
-    -v "$PWD/model":/workspace/model \
-    -w /workspace \
-    tlrc:cu13 bash
-```
-
-#### Smoke test
-
-Once inside the container, confirm the C++ core, the nvCOMP runtime, and the Python bindings all load:
-
-```bash
-nvidia-smi
-python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
-python -c "import tlrc as t; \
-    import torch; \
-    out = t.encode({'w': torch.arange(16, dtype=torch.float16, device='cuda')}); \
-    rec = t.decode(out.package).to_dict(strict_unique_names=True); \
-    print('roundtrip ok:', torch.equal(rec['w'], torch.arange(16, dtype=torch.float16, device='cuda')))"
-```
-
-For a fuller test, run the bundled pytest suite:
-
-```bash
-cd /opt/tlrc_src/python
-pytest -q
-```
-
-#### Moving the standalone image to multiple servers
-
-Because the image already contains a build of the C++ library and the Python
-bindings against CUDA 13, you do not need a separate compile step on hosts where
-you only want to run standalone `tlrc` checks. A typical workflow:
-
-1. Build once on a build host (or your laptop):
-
-   ```bash
-   docker build -t tlrc:cu13 -f src/tlrc/Dockerfile src/tlrc
-   ```
-
-2. Push to a registry your servers can reach (`docker push your-registry/tlrc:cu13`), or `docker save | docker load` if you only need offline transport.
-
-3. On each server, pull and run:
-
-   ```bash
-   docker pull your-registry/tlrc:cu13
-   docker run --rm -it --gpus all your-registry/tlrc:cu13
-   ```
-
-Both servers share the same Ampere SM_86 binary, so a single standalone image is
-sufficient for isolated `tlrc` checks on both targets.
-
-#### Notes and caveats
-
-- nvCOMP 5.3.0 is fetched as the official `5.3.0.16_cuda13-archive.tar.xz`, verified against the architecture-specific SHA-256, and extracted to `/opt/nvcomp`. `nvcomp_DIR`, `CMAKE_PREFIX_PATH`, `LD_LIBRARY_PATH`, and the linker cache all point to that installation. CMake requires `nvcomp 5.3.0.16 EXACT CONFIG`.
-- Future nvCOMP upgrades must update both Dockerfile digests and the CMake dependency declarations. The SHA-256 check rejects a mismatched archive; changing only the build argument is not a complete dependency upgrade.
-- Only nvCOMP for CUDA 13 is wired up. CUDA 12 builds are out of scope; if you need them you must edit the Dockerfile yourself (different base image and a `*_cuda12-archive.tar.xz` URL).
-- The NGC PyTorch container's preinstalled PyTorch is reused as-is; the Python bindings build with `--no-build-isolation --no-deps` so they always link against the container's torch, never an alternate copy from PyPI.
-- `pip install nvidia-nvcomp-cu13` (the official Python binding to nvCOMP) is intentionally NOT installed because this project ships its own PyTorch-aware bindings under [`python/`](python/). Adding it is harmless but unnecessary.
-
 ## Minimal C++ Consumer Example
 
 `CMakeLists.txt`
@@ -1294,9 +1127,9 @@ int main() {
 
 The Python/Torch package lives in [`python/`](python/). Installation is covered
 in [Local Install -> Install the Python bindings](#install-the-python-bindings)
-and the in-container variant of the same step is part of the
-[Standalone Docker Install](#standalone-docker-install) flow. See [`python/README.md`](python/README.md)
-for the detailed preinstall workflow and usage examples.
+and the [project Docker guide](../../docker/README.md). See
+[`python/README.md`](python/README.md) for the detailed preinstall workflow
+and usage examples.
 
 The top-level Python package intentionally exposes a small public surface:
 

@@ -1,2 +1,3 @@
-# Benchmark entrypoints are executed by Bash, including Windows bind mounts.
+# Bash entrypoints, including scripts used through Windows bind mounts.
 /benchmarks/**/*.sh text eol=lf
+/docker/*.sh text eol=lf

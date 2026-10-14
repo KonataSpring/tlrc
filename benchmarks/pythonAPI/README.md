@@ -3,7 +3,7 @@
 Prepare the selected manual or Docker environment using the
 [environment and launch guide](../README.md#environment-options). The complete
 serving environment also includes this repository's LMCache source and vLLM
-0.29.0 or SGLang 0.5.20 for the E2E category; these direct API workloads do not
+0.31.0 or SGLang 0.5.21 for the E2E category; these direct API workloads do not
 launch those services.
 Set `PYTHON_BIN` to the selected interpreter before running the commands below.
 

@@ -73,35 +73,33 @@ Pass `--model-name` explicitly for reproducible runs, even when a wrapper script
 
 ### Docker Path
 
-The serving image installs TLRC's Python package, the native C++/ATen SDK,
-our project-owned LMCache, and the selected vLLM/SGLang stacks. Build it from the
-repository root; building the image compiles but does not run functional tests:
-
-Use `tlrc_e2e:local` for the complete benchmark environment. The standalone
-`tlrc:cu13` core image supplies TLRC and its tests, not the LMCache/engine stacks.
+The `tlrc` image prepares CUDA 13.0.2, nvCOMP, isolated vLLM/SGLang stacks,
+project build/runtime dependencies, and prebuilt C++/ATen SDKs and CTest programs.
+The TLRC Python package and project-owned LMCache are compiled only when the
+user explicitly requests it in the running container. Build the image from the
+repository root:
 
 ```bash
-docker build -f docker/Dockerfile.tlrc_e2e -t tlrc_e2e:local .
+docker build -f docker/Dockerfile.tlrc -t tlrc:local .
 mkdir -p BM_results
-docker run --rm -it --gpus all --ipc=host \
-  -v "$PWD/benchmarks":/workspace/benchmarks \
-  -v "$PWD/model":/workspace/model \
-  -v "$PWD/dataset":/workspace/dataset \
-  -v "$PWD/BM_results":/workspace/BM_results \
-  tlrc_e2e:local
+docker run --name tlrc-dev -it --gpus all --ipc=host \
+  -v "$PWD":/workspace \
+  tlrc:local
 ```
 
-The default compiles all CUDA 13 nvcc targets for TLRC and our LMCache. To narrow
-them, add `--build-arg TLRC_CUDA_ARCHS="86;90"` and/or
-`--build-arg LMCACHE_TORCH_CUDA_ARCH_LIST="8.6;9.0"` to the build command. Models and datasets must already
-be prepared; the bind mounts retain benchmark artifacts after the container exits.
-Inside this container, select one installed environment:
+The repository mount supplies the source, benchmarks, models and datasets and
+retains result files. Reuse the named container with `docker start -ai tlrc-dev`
+so manually installed Python packages remain available. A new container already
+contains the SDK and CTest programs but needs its own explicit Python project build.
+
+Inside the container, compile the selected project environment and then use it:
 
 ```bash
 cd /workspace
 export VLLM_PYTHON=/opt/venvs/vllm/bin/python
 export SGLANG_PYTHON=/opt/venvs/sglang/bin/python
 export ENGINE=vllm                       # or sglang
+tlrc-build-projects "$ENGINE"             # use all to build both environments
 case "$ENGINE" in
   vllm) export PYTHON_BIN="$VLLM_PYTHON" ;;
   sglang) export PYTHON_BIN="$SGLANG_PYTHON" ;;
@@ -109,7 +107,7 @@ esac
 
 # Optional package/native-core validation; no benchmark or server is started.
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$PYTHON_BIN" -m pytest -q -ra --require-cuda \
-  -c /opt/tlrc/tlrc/python/pyproject.toml /opt/tlrc/tlrc/python/tests
+  -c src/tlrc/python/pyproject.toml src/tlrc/python/tests
 
 # Preview only: no model loads or serving processes.
 bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" --dry-run
@@ -117,28 +115,36 @@ bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" --dry-run
 bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --engine "$ENGINE" --run-id "paper_run_${ENGINE}_e2e"
 ```
 
+The project build defaults to all CUDA 13 compiler targets. For a subset, run
+`TLRC_CUDA_ARCHS="86;90" LMCACHE_TORCH_CUDA_ARCH_LIST="8.6;9.0" tlrc-build-projects "$ENGINE"`.
+These settings apply only to TLRC and LMCache compilation. Models and datasets
+must already be prepared; neither container startup nor compilation runs a benchmark.
+
 Use the same environment with the PythonAPI commands in [Manual Experiment Order](#manual-experiment-order).
-C++ test programs are mandatory image-build artifacts; executing them is optional
-for this benchmark workflow. CTest commands and SDK prefixes are in the
+C++/ATen test programs are compiled during image construction; executing them is
+optional for this benchmark workflow. They test the image's source snapshot at
+`/opt/tlrc/native-src`, not later edits under `/workspace`. Rebuild the image
+when native source changes to keep its SDK/tests consistent with new Python
+packages. CTest commands and SDK prefixes are in the
 [Docker guide](../docker/README.md#installed-c-packages-and-optional-tests).
 
 ### Manual Path
 
 For non-Docker runs, install the serving packages with the pinned versions used by this project:
 
-- `vllm==0.29.0`
-- `sglang[all]==0.5.20`
+- `vllm==0.31.0`
+- `sglang[all]==0.5.21`
 - local `LMCache-v0.5.5`
 - local TLRC
 
 Install **our source tree** `src/LMCache-v0.5.5` before running the benchmark suite;
 a generic PyPI/upstream LMCache installation does not supply this project's TLRC
-host integration. The supported inference engines are **vLLM 0.29.0** and
-**SGLang 0.5.20**. With other engine versions, we do not guarantee consistent
+host integration. The selected inference engines are **vLLM 0.31.0** and
+**SGLang 0.5.21**. With other engine versions, we do not guarantee consistent
 integration behavior or benchmark results.
 
 Use separate environments for vLLM and SGLang because their dependency stacks
-are not identical. Install CUDA 13 development tools and nvCOMP 5.3.0.16 first,
+are not identical. Install CUDA 13.0 development tools and nvCOMP 5.3.0.16 first,
 and expose the nvCOMP CMake package (for example `nvcomp_DIR=/opt/nvcomp/lib/cmake/nvcomp`).
 The TLRC Python build compiles its native core; a separately installed C++ SDK is
 not needed merely to run Python benchmarks.
@@ -159,7 +165,7 @@ uv venv --python 3.12.14 --seed .venvs/sglang
 export WORKSPACE="$PWD"
 export VLLM_PYTHON="$WORKSPACE/.venvs/vllm/bin/python"
 export SGLANG_PYTHON="$WORKSPACE/.venvs/sglang/bin/python"
-CUDA_PACKAGE_INDEXES="https://download.pytorch.org/whl/cu132 https://pypi.nvidia.com https://flashinfer.ai/whl"
+CUDA_PACKAGE_INDEXES="https://download.pytorch.org/whl/cu130 https://pypi.nvidia.com https://flashinfer.ai/whl https://flashinfer.ai/whl/cu130"
 LMCACHE_REQUIREMENTS="$WORKSPACE/src/LMCache-v0.5.5/requirements"
 ```
 
@@ -174,11 +180,14 @@ Install the vLLM stack:
 ```bash
 UV_INDEX="$CUDA_PACKAGE_INDEXES" UV_INDEX_STRATEGY=unsafe-best-match \
 uv pip install --python "$VLLM_PYTHON" \
+  --override "$WORKSPACE/docker/serving-overrides.txt" \
   -r "$LMCACHE_REQUIREMENTS/build.txt" \
   -r "$LMCACHE_REQUIREMENTS/common.txt" \
   -r "$LMCACHE_REQUIREMENTS/cuda13_core.txt" \
-  "vllm==0.29.0" \
-  "flashinfer-cubin==0.6.18" \
+  "vllm==0.31.0" \
+  "torch==2.13.0+cu130" "torchvision==0.28.0+cu130" "torchaudio==2.11.0+cu130" \
+  "flashinfer-cubin==0.7.0.post1" \
+  "flashinfer-jit-cache==0.7.0.post1+cu130" \
   "datasets==4.8.5" \
   "fsspec[http]==2026.2.0"
 ```
@@ -188,13 +197,16 @@ Install the SGLang stack:
 ```bash
 UV_INDEX="$CUDA_PACKAGE_INDEXES" UV_INDEX_STRATEGY=unsafe-best-match \
 uv pip install --python "$SGLANG_PYTHON" \
+  --override "$WORKSPACE/docker/serving-overrides.txt" \
   -r "$LMCACHE_REQUIREMENTS/build.txt" \
   -r "$LMCACHE_REQUIREMENTS/common.txt" \
   -r "$LMCACHE_REQUIREMENTS/cuda13_core.txt" \
-  "sglang[all]==0.5.20" \
+  "sglang[all]==0.5.21" \
+  "torch==2.13.0+cu130" "torchvision==0.28.0+cu130" "torchaudio==2.11.0+cu130" \
   "flash-attn-4>=4.0.0b18" \
   "cuda-tile==1.6.0rc5" \
   "flashinfer-cubin==0.6.18" \
+  "flashinfer-jit-cache==0.6.18+cu130" \
   "datasets==4.8.5" \
   "fsspec[http]==2026.2.0"
 ```
@@ -204,21 +216,22 @@ there is no global prerelease opt-in. Keep these requirements aligned with
 SGLang when upgrading it. Both specified engine releases require `torch==2.13.0`,
 so the default environments pin the same PyTorch version through those dependencies.
 Record the actual installed CUDA build suffix as well; the selected CUDA index is
-cu132. Other dependencies remain environment-specific, and changing an engine
+cu130. Other dependencies remain environment-specific, and changing an engine
 version can change its Torch requirement.
 
-Build TorchAudio 2.11.0 from the pinned upstream source against each installed
-Torch/CUDA environment. Both engines require this TorchAudio version; a GPU
-wheel from another CUDA minor release can satisfy package metadata yet fail
-during engine import. The shared build helper keeps its CUDA operators enabled,
-uses all nvcc-supported targets without GPU detection, and checks the source
-archive's SHA-256. CUDA toolkit major/minor must match `torch.version.cuda`.
+The shared `docker/serving-overrides.txt` follows both reference images by
+selecting NCCL 2.30.7 over Torch metadata's 2.29.7 requirement. This is a deliberate
+upstream runtime override; `uv pip check` can report that known metadata mismatch.
+FlashInfer cubins and CUDA-specific JIT cache wheels are prebuilt artifacts;
+installing them does not compile this project's or the serving engines' kernels.
 
-```bash
-for PYTHON in "$VLLM_PYTHON" "$SGLANG_PYTHON"; do
-  "$PYTHON" "$WORKSPACE/docker/build_torchaudio.py" --jobs 4
-done
-```
+Torch, TorchVision and TorchAudio use the official cu130 wheels. The installed
+TorchAudio must retain its CUDA operators; do not substitute a CPU wheel or a
+wheel from another CUDA minor release. The toolkit and Torch CUDA major/minor
+must match. The CUDA 13.0.2 toolkit and a wheel's CUDA 13.0 runtime dependencies
+can have different patch releases. Referencing the engine image versions does
+not imply that this environment is a byte-for-byte copy of either image or that
+the serving integration has passed runtime validation.
 
 Install TLRC inside each benchmark environment. The native core defaults to all
 CUDA 13 compiler-supported targets; no architecture flag is needed for that default:

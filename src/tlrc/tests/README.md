@@ -33,11 +33,16 @@ The `multi_gpu` label selects cases requiring two devices; those cases report a
 separate skip on a single-GPU host, including during otherwise required GPU runs.
 
 Enable `TLRC_BUILD_ATEN_ADAPTER=ON` and provide the chosen Torch CMake prefix to
-include `aten`-labeled tests. Project Docker builds always enable the adapter and
-must compile the full CTest suite including this group, but do not execute any
-tests. These Docker settings cannot be disabled by build arguments. See the
-[Docker SDK/test locations](../../../docker/README.md#installed-c-packages-and-optional-tests). The core and split/merge suites do not depend on
-Torch unless the optional adapter is enabled for the build.
+include `aten`-labeled tests. The unified project Docker image builds separate
+C++/ATen SDKs and the full CTest suite for each engine environment without
+executing tests. SDKs are installed at `/opt/tlrc/native/<engine>` and CTest
+build trees are retained at `/opt/tlrc/build/<engine>/native`. These programs
+validate the image's source snapshot at `/opt/tlrc/native-src`; they do not
+validate later changes to the mounted repository. Rebuild a native test tree
+from that repository to test those changes. See the
+[Docker SDK/test locations](../../../docker/README.md#installed-c-packages-and-optional-tests).
+The core and split/merge suites do not depend on Torch unless the optional adapter
+is enabled for the build.
 
 ## Coverage and ownership
 

@@ -44,6 +44,11 @@ build/
 dist/
 _skbuild/
 wheelhouse/
+**/build/
+**/build-*/
+**/dist/
+**/_skbuild/
+**/wheelhouse/
 **/CMakeFiles/
 **/CMakeCache.txt
 **/CTestTestfile.cmake

@@ -1,0 +1,4 @@
+# The vLLM v0.31.0 and SGLang v0.5.21-cu130 image recipes explicitly select
+# NCCL 2.30.7 over Torch 2.13.0's 2.29.7 requirement (SGLang DeepEP needs it).
+# This is an intentional upstream runtime override, not a Torch replacement.
+nvidia-nccl-cu13==2.30.7

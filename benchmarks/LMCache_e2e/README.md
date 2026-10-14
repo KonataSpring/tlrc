@@ -2,11 +2,11 @@
 
 Prepare the selected manual or Docker environment using the
 [environment and launch guide](../README.md#environment-options). Install this
-repository's LMCache source and use vLLM 0.29.0 or SGLang 0.5.20; behavior and
+repository's LMCache source and use vLLM 0.31.0 or SGLang 0.5.21; behavior and
 benchmark results are not guaranteed to match with other engine versions.
 Set `PYTHON_BIN` to the selected interpreter before running the commands below.
 
-The matrix uses LMCache 0.5.5, vLLM 0.29.0 (primary), and SGLang 0.5.20
+The matrix uses LMCache 0.5.5, vLLM 0.31.0 (primary), and SGLang 0.5.21
 (optional). Models, datasets, and results are resolved relative to the workspace.
 The configuration is [../configs/matrix_config.json](../configs/matrix_config.json); the shared
 standard-library scheduler is [../common/run_matrix.py](../common/run_matrix.py).

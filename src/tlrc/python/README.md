@@ -520,11 +520,13 @@ If you want to run tests, preinstall `pytest` yourself as well.
 ### Docker
 
 If you would rather not manage CUDA Toolkit / nvCOMP / PyTorch installs on the
-host, the TLRC core directory provides a
-[`Dockerfile`](../Dockerfile) that builds the C++ core and these Python bindings
-on top of NVIDIA's NGC PyTorch container. See the **Docker Install** section in
-the [core README](../README.md) for build arguments, the GPU-enabled run
-command, and a smoke test.
+host, use the unified [project Docker image](../../../docker/README.md).
+It provides separate vLLM/SGLang environments and prebuilt C++/ATen SDKs with
+CTest programs. Mount this repository at `/workspace`, then explicitly run
+`tlrc-build-projects vllm`, `tlrc-build-projects sglang`, or
+`tlrc-build-projects all` to install the Python package and project LMCache
+against each selected environment's Torch. Container startup does not build
+projects or run tests.
 
 ## Uninstall
 
@@ -551,8 +553,9 @@ required. The largest source fixture is approximately 256 KiB; the explicit
 allocator-churn buffer is 1 MiB. Native codec scratch/context memory is separate.
 Docker builds do not run pytest; runtime validation is user-invoked.
 
-In the project Docker image, use the uv-managed vLLM environment and stop on the
-first failure. Do not run this suite alongside serving/benchmark GPU jobs:
+In the project Docker image, first install the package with
+`tlrc-build-projects vllm`, then use the uv-managed vLLM environment and stop on
+the first failure. Do not run this suite alongside serving/benchmark GPU jobs:
 
 ```bash
 cd /workspace/src/tlrc/python
@@ -570,14 +573,17 @@ the cross-device lifetime test additionally requires two visible GPUs and is
 skipped on a single-card system. CPU assertion/default-option tests do not
 launch GPU work, but still import the installed extension and its runtime libraries.
 
-Docker images install pytest and both TLRC packages (Python and native C++ with
-ATen), and always compile the CTest programs. They do not execute tests during
-the build. Users can run pytest after installation as the default functional check
-of the Python API and its native core. The `cuda` marker identifies GPU cases;
+The project Docker image installs pytest, native C++/ATen SDKs and compiled
+CTest programs. The Python package is built manually from the mounted repository;
+tests are never executed automatically. Users can run pytest after installation
+as the default functional check of the Python API and its native core.
+The `cuda` marker identifies GPU cases;
 `--require-cuda` rejects a missing GPU or a selection with no GPU tests.
-See [optional runtime validation](../../../docker/README.md#recommended-optional-python-validation)
-for commands using either serving environment or the standalone image. C++/ATen
-CTest validation is separately available and is not required by the Python workflow.
+See [optional runtime validation](../../../docker/README.md#optional-python-and-dependency-validation)
+for commands using either serving environment. C++/ATen CTest validation is
+separately available and is not required by the Python workflow. The image's
+CTest programs validate its build-time source snapshot, not later edits to the
+mounted repository or a freshly rebuilt Python extension.
 
 Coverage includes:
 

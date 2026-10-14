@@ -42,7 +42,7 @@ deployment configuration:
 |   |-- LMCache_e2e/              # vLLM/SGLang + LMCache online benchmarks
 |   `-- helper/                   # dataset preparation helpers
 |-- docker/
-|   |-- Dockerfile.tlrc_e2e
+|   |-- Dockerfile.tlrc
 |   `-- README.md                 # image build and deployment guide
 |-- LICENSE
 `-- README.md
@@ -99,7 +99,7 @@ import tlrc
 The Python distribution name is `tlrc`; its import name is
 `tlrc`. The C++ package is `tlrc`, with targets `tlrc::core` and
 `tlrc::split_merge`. Version 0.3.0 requires NVIDIA nvCOMP 5.3.0 (archive
-`5.3.0.16`); both Dockerfiles install the verified CUDA 13 archives.
+`5.3.0.16`); the Docker image installs the verified CUDA 13 archive.
 
 For detailed core build and API notes, see
 `src/tlrc/README.md`.
@@ -122,21 +122,30 @@ capabilities. TLRC mode is optional; disabled mode uses LMCache's raw-object pat
 The project-owned deployment image is defined by:
 
 ```bash
-docker/Dockerfile.tlrc_e2e
+docker/Dockerfile.tlrc
 ```
 
-It builds two isolated uv-managed Python environments in one container:
+It prepares two isolated uv-managed Python environments on
+`nvidia/cuda:13.0.2-devel-ubuntu24.04`:
 
-- `/opt/venvs/vllm`: vLLM + LMCache + TLRC
-- `/opt/venvs/sglang`: SGLang + LMCache + TLRC
+- `/opt/venvs/vllm`: vLLM 0.31.0 and project build/runtime dependencies
+- `/opt/venvs/sglang`: SGLang 0.5.21 and project build/runtime dependencies
 
-Each environment also has its own installed C++ SDK with ATen and prebuilt
-GoogleTest/CTest programs. Builds install/compile only; pytest is the recommended
-optional runtime validation and C++ tests remain user-invoked.
-TLRC and the project-owned LMCache default to all targets supported by the CUDA 13
-compiler. Component-local subset overrides are documented in the Docker guide;
-the prebuilt engine/Torch wheels and nvCOMP CUDA 13 archive are unaffected.
-See `docker/README.md` for build arguments, SDK prefixes and test commands.
+The dependency choices reference `vllm/vllm-openai:v0.31.0` and
+`lmsysorg/sglang:v0.5.21-cu130`. The image builds and installs a native C++ SDK
+with ATen and GoogleTest/CTest programs separately against each environment's
+Torch. Its native source snapshot is retained at `/opt/tlrc/native-src`.
+Mount the repository at `/workspace`, start a `tlrc:local` container, and
+explicitly run `tlrc-build-projects all` (or select `vllm` or `sglang`) to build
+the TLRC Python package and project-owned LMCache from that checkout.
+Starting a container never triggers compilation or tests. The Python package
+embeds its own native core; changing native source requires rebuilding the image
+to update the separately installed SDK and CTest programs as well.
+
+Project compilation defaults to all targets supported by the CUDA 13 compiler.
+pytest and CTest remain optional user-invoked validation. See
+[`docker/README.md`](docker/README.md) for persistent-container setup, build
+options, SDK prefixes and test commands.
 
 ## Benchmarks
 

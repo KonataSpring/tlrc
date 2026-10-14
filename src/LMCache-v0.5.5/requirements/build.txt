@@ -4,7 +4,7 @@ ninja
 packaging>=24.2
 setuptools>=77.0.3,<81.0.0
 setuptools_scm>=8
-# Match SGLang 0.5.20's gRPC floor and the generated stub runtime requirements.
+# Match the serving gRPC floor and the generated stub runtime requirements.
 grpcio==1.81.1
 grpcio-tools==1.81.1
 # torch is not here because vllm installation will implicitly install it for the dockerfile

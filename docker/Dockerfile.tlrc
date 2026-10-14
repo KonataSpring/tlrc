@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1.7
 #
-# Single-container deployment image for:
-#   - vLLM + LMCache + TLRC
-#   - SGLang + LMCache + TLRC
+# TLRC image with two engine environments and prebuilt C++/ATen SDKs and CTest
+# programs. Mount the repository at /workspace and run tlrc-build-projects
+# after docker run to install the TLRC Python bindings and project LMCache.
 #
 # This Dockerfile intentionally does not inherit from the upstream vLLM/SGLang
 # Dockerfiles. The two serving stacks are installed into separate uv-managed
@@ -10,7 +10,7 @@
 # other.
 
 ARG UV_VERSION=0.12.18
-ARG BASE_IMAGE=nvidia/cuda:13.2.1-devel-ubuntu24.04
+ARG BASE_IMAGE=nvidia/cuda:13.0.2-devel-ubuntu24.04
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 FROM ${BASE_IMAGE}
 
@@ -25,10 +25,14 @@ ARG PYTORCH_CUDA_INDEX_BASE_URL=https://download.pytorch.org/whl
 # GPU dependency installs only: cuda-tile's release-candidate wheel is here.
 ARG NVIDIA_PYPI_INDEX_URL=https://pypi.nvidia.com
 ARG FLASHINFER_INDEX_URL=https://flashinfer.ai/whl
-ARG FLASHINFER_VERSION=0.6.18
-ARG CUDA_SHORT=132
-ARG VLLM_VERSION=0.29.0
-ARG SGLANG_VERSION=0.5.20
+ARG VLLM_FLASHINFER_VERSION=0.7.0.post1
+ARG SGLANG_FLASHINFER_VERSION=0.6.18
+ARG CUDA_SHORT=130
+ARG TORCH_VERSION=2.13.0
+ARG TORCHVISION_VERSION=0.28.0
+ARG TORCHAUDIO_VERSION=2.11.0
+ARG VLLM_VERSION=0.31.0
+ARG SGLANG_VERSION=0.5.21
 ARG DATASETS_VERSION=4.8.5
 ARG FSSPEC_VERSION=2026.2.0
 ARG PYTEST_VERSION=8.4.2
@@ -40,6 +44,9 @@ ARG NVCOMP_VERSION=5.3.0.16
 ARG NVCOMP_SHA256_AMD64=2c36f5af63c37e4afe13d14f912e84130e6a05f07b066547b3e028c4ca54c866
 ARG NVCOMP_SHA256_ARM64=d0b42d81db2eed6725058359e6eb287b5d4748dcccc95c93f337bce15fc8c3bf
 ARG LMCACHE_VERSION_OVERRIDE=0.5.5+tlrc.local
+# Match the checksum-pinned source used by src/tlrc/tests/CMakeLists.txt.
+ARG GOOGLETEST_VERSION=1.18.0
+ARG GOOGLETEST_SHA256=6e3191c1455468b3fc35a417fb565c1c5071aee1b7e7f85e30cf48a98d37d8b5
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda \
@@ -54,6 +61,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     SGLANG_VENV=/opt/venvs/sglang \
     VLLM_PYTHON=/opt/venvs/vllm/bin/python \
     SGLANG_PYTHON=/opt/venvs/sglang/bin/python \
+    TLRC_SOURCE_ROOT=/workspace \
+    TLRC_CUDA_ARCHS=${TLRC_CUDA_ARCHS} \
+    LMCACHE_TORCH_CUDA_ARCH_LIST=${LMCACHE_TORCH_CUDA_ARCH_LIST} \
+    TLRC_BUILD_JOBS=${TLRC_BUILD_JOBS} \
+    LMCACHE_VERSION_OVERRIDE=${LMCACHE_VERSION_OVERRIDE} \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
@@ -113,6 +125,7 @@ RUN --mount=type=cache,target=/var/cache/apt \
         protobuf-compiler \
         protobuf-compiler-grpc \
         unzip \
+        util-linux \
         wget \
         xz-utils \
     && rm -rf /var/lib/apt/lists/*
@@ -158,116 +171,103 @@ ENV nvcomp_DIR=/opt/nvcomp/lib/cmake/nvcomp \
     CMAKE_PREFIX_PATH=/opt/nvcomp \
     LD_LIBRARY_PATH=/opt/nvcomp/lib:${LD_LIBRARY_PATH}
 
-# Co-resolve each serving stack with LMCache before building either extension.
+# Resolve engine and project dependencies before native compilation.
+# Explicit local-version pins prevent another CUDA wheel from
+# winning index selection. FlashInfer's versions differ between the engines.
 COPY src/LMCache-v0.5.5/requirements /tmp/lmcache-requirements
+COPY docker/serving-overrides.txt /opt/tlrc/serving-overrides.txt
 RUN --mount=type=cache,target=/root/.cache/uv \
-    UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}} ${FLASHINFER_INDEX_URL}" \
+    UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}} ${FLASHINFER_INDEX_URL} ${FLASHINFER_INDEX_URL}/cu${CUDA_SHORT}" \
        UV_INDEX_STRATEGY=unsafe-best-match \
        uv pip install --python "${VLLM_PYTHON}" \
+        --override /opt/tlrc/serving-overrides.txt \
         -r /tmp/lmcache-requirements/build.txt \
         -r /tmp/lmcache-requirements/common.txt \
         -r /tmp/lmcache-requirements/cuda13_core.txt \
         "vllm==${VLLM_VERSION}" \
-        "flashinfer-cubin==${FLASHINFER_VERSION}" \
+        "torch==${TORCH_VERSION}+cu${CUDA_SHORT}" \
+        "torchvision==${TORCHVISION_VERSION}+cu${CUDA_SHORT}" \
+        "torchaudio==${TORCHAUDIO_VERSION}+cu${CUDA_SHORT}" \
+        "flashinfer-python==${VLLM_FLASHINFER_VERSION}" \
+        "flashinfer-cubin==${VLLM_FLASHINFER_VERSION}" \
+        "flashinfer-jit-cache==${VLLM_FLASHINFER_VERSION}+cu${CUDA_SHORT}" \
         "datasets==${DATASETS_VERSION}" \
         "fsspec[http]==${FSSPEC_VERSION}" \
-        --only-binary=vllm
+        --only-binary=vllm,torch,torchvision,torchaudio
 
 # Opt in only to SGLang's two prerelease dependencies, not all prereleases.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}} ${FLASHINFER_INDEX_URL}" \
+    UV_INDEX="${PYTORCH_CUDA_INDEX_BASE_URL}/cu${CUDA_SHORT}${NVIDIA_PYPI_INDEX_URL:+ ${NVIDIA_PYPI_INDEX_URL}} ${FLASHINFER_INDEX_URL} ${FLASHINFER_INDEX_URL}/cu${CUDA_SHORT}" \
        UV_INDEX_STRATEGY=unsafe-best-match \
        uv pip install --python "${SGLANG_PYTHON}" \
+        --override /opt/tlrc/serving-overrides.txt \
         -r /tmp/lmcache-requirements/build.txt \
         -r /tmp/lmcache-requirements/common.txt \
         -r /tmp/lmcache-requirements/cuda13_core.txt \
         html5lib six \
         "sglang[all]==${SGLANG_VERSION}" \
+        "torch==${TORCH_VERSION}+cu${CUDA_SHORT}" \
+        "torchvision==${TORCHVISION_VERSION}+cu${CUDA_SHORT}" \
+        "torchaudio==${TORCHAUDIO_VERSION}+cu${CUDA_SHORT}" \
         "flash-attn-4>=4.0.0b18" \
         "cuda-tile==1.6.0rc5" \
-        "flashinfer-cubin==${FLASHINFER_VERSION}" \
+        "flashinfer-python[cu13]==${SGLANG_FLASHINFER_VERSION}" \
+        "flashinfer-cubin==${SGLANG_FLASHINFER_VERSION}" \
+        "flashinfer-jit-cache==${SGLANG_FLASHINFER_VERSION}+cu${CUDA_SHORT}" \
         "datasets==${DATASETS_VERSION}" \
         "fsspec[http]==${FSSPEC_VERSION}" \
-        --only-binary=sglang
+        --only-binary=sglang,torch,torchvision,torchaudio
 
-COPY src/tlrc /opt/tlrc/tlrc
-# Wheel builds embed the core only; the required C++/ATen SDK and CTest build
-# below are independent artifacts, not wheel contents.
-WORKDIR /opt/tlrc/tlrc/python
+# Provision tools and GoogleTest sources for image-time SDK/test compilation
+# and the user-invoked Python/LMCache build.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --python "${VLLM_PYTHON}" \
-        "cmake>=3.24" \
-        ninja \
-        "pybind11>=2.12" \
-        "scikit-build-core>=0.10" \
-        "pytest==${PYTEST_VERSION}" \
-    && uv pip install --python "${VLLM_PYTHON}" --no-cache -v --no-build-isolation --no-deps \
-        --config-settings=cmake.define.TLRC_CUDA_ARCHITECTURES="${TLRC_CUDA_ARCHS}" \
-        --config-settings=cmake.define.TLRC_BUILD_ATEN_ADAPTER=OFF \
-        --config-settings=cmake.define.TLRC_BUILD_TESTS=OFF \
-        . \
-    && rm -rf build
+    set -eux; \
+    for python in "${VLLM_PYTHON}" "${SGLANG_PYTHON}"; do \
+        uv pip install --python "$python" \
+            "cmake>=3.24" ninja "pybind11>=2.12" \
+            "scikit-build-core>=0.10" "pytest==${PYTEST_VERSION}"; \
+    done
 
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --python "${SGLANG_PYTHON}" \
-        "cmake>=3.24" \
-        ninja \
-        "pybind11>=2.12" \
-        "scikit-build-core>=0.10" \
-        "pytest==${PYTEST_VERSION}" \
-    && uv pip install --python "${SGLANG_PYTHON}" --no-cache -v --no-build-isolation --no-deps \
-        --config-settings=cmake.define.TLRC_CUDA_ARCHITECTURES="${TLRC_CUDA_ARCHS}" \
-        --config-settings=cmake.define.TLRC_BUILD_ATEN_ADAPTER=OFF \
-        --config-settings=cmake.define.TLRC_BUILD_TESTS=OFF \
-        . \
-    && rm -rf build
+RUN set -eux; \
+    curl --retry 2 --retry-delay 2 --connect-timeout 30 -fsSL \
+        "https://github.com/google/googletest/archive/refs/tags/v${GOOGLETEST_VERSION}.tar.gz" \
+        -o /tmp/googletest.tar.gz; \
+    echo "${GOOGLETEST_SHA256}  /tmp/googletest.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt/googletest-src; \
+    tar -xzf /tmp/googletest.tar.gz -C /opt/googletest-src --strip-components=1; \
+    rm /tmp/googletest.tar.gz
 
-# Install the native SDK, including ATen, independently for each Torch ABI.
-# GoogleTest 1.18.0 is provisioned by tests/CMakeLists.txt using a verified archive.
-# CTest program compilation is mandatory; execution is user-invoked at runtime.
+# Retain the image's source snapshot: CTest build trees reference this source,
+# which must remain independent of the mutable /workspace bind mount.
+COPY src/tlrc /opt/tlrc/native-src
 RUN set -eux; \
     original_path="${PATH}"; \
     for engine in vllm sglang; do \
         export VIRTUAL_ENV="/opt/venvs/${engine}"; \
         export PATH="${VIRTUAL_ENV}/bin:${original_path}"; \
         torch_prefix="$(python -c 'import torch; print(torch.utils.cmake_prefix_path)')"; \
-        cmake -S /opt/tlrc/tlrc -B "/opt/tlrc/build/${engine}" -G Ninja \
+        cmake -S /opt/tlrc/native-src -B "/opt/tlrc/build/${engine}/native" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="${torch_prefix};/opt/nvcomp" \
             -DCMAKE_INSTALL_PREFIX="/opt/tlrc/native/${engine}" \
             -DCMAKE_DISABLE_FIND_PACKAGE_GTest=ON \
+            -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/opt/googletest-src \
             -DTLRC_CUDA_ARCHITECTURES="${TLRC_CUDA_ARCHS}" \
             -DTLRC_BUILD_ATEN_ADAPTER=ON -DTLRC_BUILD_TESTS=ON; \
-        cmake --build "/opt/tlrc/build/${engine}" --parallel "${TLRC_BUILD_JOBS}"; \
-        cmake --install "/opt/tlrc/build/${engine}"; \
+        cmake --build "/opt/tlrc/build/${engine}/native" --parallel "${TLRC_BUILD_JOBS}"; \
+        cmake --install "/opt/tlrc/build/${engine}/native"; \
     done
 
-COPY src/LMCache-v0.5.5 /opt/tlrc/LMCache-v0.5.5
-WORKDIR /opt/tlrc/LMCache-v0.5.5
-RUN --mount=type=cache,target=/root/.cache/uv \
-    SETUPTOOLS_SCM_PRETEND_VERSION="${LMCACHE_VERSION_OVERRIDE}" \
-    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${LMCACHE_VERSION_OVERRIDE}" \
-    TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
-    uv pip install --python "${VLLM_PYTHON}" --no-cache --no-build-isolation --no-deps . \
-    && rm -rf build \
-    && SETUPTOOLS_SCM_PRETEND_VERSION="${LMCACHE_VERSION_OVERRIDE}" \
-       SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${LMCACHE_VERSION_OVERRIDE}" \
-       TORCH_CUDA_ARCH_LIST="${LMCACHE_TORCH_CUDA_ARCH_LIST}" \
-       uv pip install --python "${SGLANG_PYTHON}" --no-cache --no-build-isolation --no-deps . \
-    && rm -rf build
+COPY --chmod=755 docker/build_projects.sh /usr/local/bin/tlrc-build-projects
 
-# Rebuild TorchAudio's CUDA extensions for each installed Torch environment.
-# The source helper owns the exact upstream version/hash and GPU-less nvcc flags.
-# This step only builds/installs; user-invoked checks remain outside image builds.
-COPY docker/build_torchaudio.py /opt/tlrc/build_torchaudio.py
-RUN --mount=type=cache,target=/root/.cache/uv \
-    set -eux; \
-    for python in "${VLLM_PYTHON}" "${SGLANG_PYTHON}"; do \
-        "$python" /opt/tlrc/build_torchaudio.py --jobs "${TLRC_BUILD_JOBS}"; \
-    done; \
-    rm /tmp/torchaudio-2.11.0.tar.gz
+# Record installed distributions without importing Torch, engines or project
+# modules. These receipts describe resolved dependencies, not functional tests.
+RUN set -eux; \
+    mkdir -p /opt/tlrc/environment; \
+    uv pip freeze --python "${VLLM_PYTHON}" > /opt/tlrc/environment/vllm.txt; \
+    uv pip freeze --python "${SGLANG_PYTHON}" > /opt/tlrc/environment/sglang.txt
 
-# Functional validation is user-invoked after installation; no tests run at build time.
+# Starting the container only opens a shell. Python/LMCache builds are user-invoked.
 WORKDIR /workspace
 
 RUN <<'EOF'
