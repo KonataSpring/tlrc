@@ -339,11 +339,16 @@ class LookupMixin:
         read, layouts, attn_desc = resolved
         layout_desc = layouts[read.attn_gid]
 
-        session = self._ctx.session_manager.get_or_create(key.request_id)
-        chunk_hashes = [
-            TokenHasher.hash_to_bytes(h)
-            for h in session.get_hashes(0, token_ids=key.token_ids)
-        ]
+        if self._ctx.storage_manager.policy_optimizations:
+            session = self._ctx.session_manager.get_or_create(key.request_id)
+            chunk_hashes = [
+                TokenHasher.hash_to_bytes(h)
+                for h in session.get_hashes(0, token_ids=key.token_ids)
+            ]
+        else:
+            chunk_hashes = self._ctx.token_hasher.compute_chunk_hashes(
+                list(key.token_ids)
+            )
         if not chunk_hashes:
             return None, world_size, (), (), 0, False
 
@@ -370,6 +375,9 @@ class LookupMixin:
         # the fold stays prefix-aligned with _poll_prefix_leg's divisor.
         obj_keys = _cb_chunk_major_object_keys(key, chunk_hashes, read.prefix_gids)
         prefix_desc = _narrow_attn_desc(attn_desc, read.prefix_gids)
+        if not self._ctx.storage_manager.policy_optimizations:
+            session = self._ctx.session_manager.get_or_create(rid)
+            session.set_tokens(list(key.token_ids))
         session.begin_lookup(key, tuple(attn_desc.num_chunks_in_sw))
         handle = self._ctx.storage_manager.submit_prefetch_task(
             PrefetchRequestSpec(
@@ -660,11 +668,16 @@ class LookupMixin:
         # so the connector tags them ``prefix`` (pure load, no recompute).
         segmented_tail: list[CBMatchResult] = []
         if segmented and job.retained_chunks:
-            session = self._ctx.session_manager.get_or_create(rid)
-            chunk_hashes = [
-                TokenHasher.hash_to_bytes(h)
-                for h in session.get_hashes(0, token_ids=key.token_ids)
-            ]
+            if self._ctx.storage_manager.policy_optimizations:
+                session = self._ctx.session_manager.get_or_create(rid)
+                chunk_hashes = [
+                    TokenHasher.hash_to_bytes(h)
+                    for h in session.get_hashes(0, token_ids=key.token_ids)
+                ]
+            else:
+                chunk_hashes = self._ctx.token_hasher.compute_chunk_hashes(
+                    list(key.token_ids)
+                )
             for i in job.retained_chunks:
                 if i < prefix_chunks or i >= len(chunk_hashes):
                     continue  # leading run (already prefix) / sub-chunk tail

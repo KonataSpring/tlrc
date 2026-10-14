@@ -39,32 +39,37 @@ def resolve_prefetched_obj_keys(
     ``key.worker_id=None`` resolves every KV rank for scheduler-owned cleanup.
     A worker-specific key resolves only that worker's shard (or one MLA reader
     share), which is required for per-instance RETRIEVE failure cleanup.
-    Release includes the chunk containing ``start`` but excludes an incomplete
-    chunk at ``end``, intersected with the actual lookup's lock domain.
+    Native mode computes independent hashes using the upstream range contract.
+    Optimized mode normalizes and intersects the range before reusing the
+    session's strictly chunk-aligned hash cache.
     """
-    session = ctx.session_manager.get(key.request_id)
-    if session is None:
-        return []
-    lookup_key = session.lookup_ipc_key
-    if lookup_key is None:
-        return []
-    if key.start < 0 or key.end < key.start:
-        raise ValueError("Release range must satisfy 0 <= start <= end")
-    if key.start == key.end:
-        return []
-    chunk_size = ctx.chunk_size
-    start = max(key.start - key.start % chunk_size, lookup_key.start)
-    end = min(key.end, lookup_key.end, len(key.token_ids))
-    # A GPU-covered prefix can end inside a cache chunk. That chunk is still
-    # needed by RETRIEVE; never round its end up or relax Session's hash checks.
-    end -= end % chunk_size
-    if start >= end:
-        return []
-    key = replace(key, start=start, end=end)
-    chunk_hashes = [
-        TokenHasher.hash_to_bytes(h)
-        for h in session.get_hashes(key.start, key.end, token_ids=key.token_ids)
-    ]
+    if ctx.storage_manager.policy_optimizations:
+        session = ctx.session_manager.get(key.request_id)
+        if session is None:
+            return []
+        lookup_key = session.lookup_ipc_key
+        if lookup_key is None:
+            return []
+        if key.start < 0 or key.end < key.start:
+            raise ValueError("Release range must satisfy 0 <= start <= end")
+        if key.start == key.end:
+            return []
+        chunk_size = ctx.chunk_size
+        start = max(key.start - key.start % chunk_size, lookup_key.start)
+        end = min(key.end, lookup_key.end, len(key.token_ids))
+        # Keep the partly GPU-covered chunk locked for the eventual RETRIEVE.
+        end -= end % chunk_size
+        if start >= end:
+            return []
+        key = replace(key, start=start, end=end)
+        chunk_hashes = [
+            TokenHasher.hash_to_bytes(h)
+            for h in session.get_hashes(key.start, key.end, token_ids=key.token_ids)
+        ]
+    else:
+        chunk_hashes = ctx.token_hasher.compute_chunk_hashes(
+            list(key.token_ids), start=key.start, end=key.end
+        )
     if not chunk_hashes:
         return []
 
@@ -185,9 +190,10 @@ class LookupModule:
         """
         model_name, world_size = key.model_name, key.world_size
         chunk_size = self._ctx.chunk_size
+        optimized = self._ctx.storage_manager.policy_optimizations
         if not (0 <= key.start <= key.end <= len(key.token_ids)):
             raise ValueError("Lookup range must lie within the full token sequence")
-        if key.start % chunk_size or key.end % chunk_size:
+        if optimized and (key.start % chunk_size or key.end % chunk_size):
             raise ValueError("Lookup range must be chunk aligned")
         self._ctx.event_bus.publish(
             Event(
@@ -230,21 +236,26 @@ class LookupModule:
             return
 
         num_kv_readers = key.require_num_kv_readers()
-        attn_desc = self._ctx.layout_desc_registry.find_attn_desc(
-            model_name, world_size
-        )
-        # A windowed group can need chunks immediately before the missing
-        # range to restore its boundary state. Keep that overlap, but never
-        # load anything when no complete remote chunk remains.
-        overlap = max(0, max(attn_desc.num_chunks_in_sw) - 1) * chunk_size
-        if key.start < key.end:
-            key = replace(key, start=max(0, key.start - overlap))
-        session = self._ctx.session_manager.get_or_create(key.request_id)
-        session.begin_lookup(key, tuple(attn_desc.num_chunks_in_sw))
-        chunk_hashes = [
-            TokenHasher.hash_to_bytes(h)
-            for h in session.get_hashes(key.start, key.end, token_ids=key.token_ids)
-        ]
+        if optimized:
+            attn_desc = self._ctx.layout_desc_registry.find_attn_desc(
+                model_name, world_size
+            )
+            # Windowed groups retain the overlap needed to restore the suffix.
+            overlap = max(0, max(attn_desc.num_chunks_in_sw) - 1) * chunk_size
+            if key.start < key.end:
+                key = replace(key, start=max(0, key.start - overlap))
+            session = self._ctx.session_manager.get_or_create(key.request_id)
+            session.begin_lookup(key, tuple(attn_desc.num_chunks_in_sw))
+            chunk_hashes = [
+                TokenHasher.hash_to_bytes(h)
+                for h in session.get_hashes(key.start, key.end, token_ids=key.token_ids)
+            ]
+            start_chunk = key.start // chunk_size
+        else:
+            chunk_hashes = self._ctx.token_hasher.compute_chunk_hashes(
+                list(key.token_ids)
+            )
+            start_chunk = 0
         if not chunk_hashes:
             self._register_prefetch_job(
                 _PrefetchJob(
@@ -262,9 +273,9 @@ class LookupModule:
                     model_name=model_name,
                     cache_salt=key.cache_salt,
                     early_exit_reason=(
-                        "gpu_prefix_covered" if key.start else "empty_chunk_hashes"
+                        "gpu_prefix_covered" if start_chunk else "empty_chunk_hashes"
                     ),
-                    start_chunk=key.start // chunk_size,
+                    start_chunk=start_chunk,
                 )
             )
             return
@@ -290,8 +301,10 @@ class LookupModule:
                         "model_name": model_name,
                         "chunk_size": self._ctx.chunk_size,
                         "seq_len": len(key.token_ids),
-                        "lookup_start_tokens": key.start,
-                        "lookup_end_tokens": key.end,
+                        "lookup_start_tokens": start_chunk * chunk_size,
+                        "lookup_end_tokens": (
+                            start_chunk + len(chunk_hashes)
+                        ) * chunk_size,
                         "dtypes": [str(d) for d in layout_desc.dtypes],
                         "shapes": [list(s) for s in layout_desc.shapes],
                     },
@@ -300,6 +313,13 @@ class LookupModule:
 
         # Lay keys out chunk-major across object groups (see
         # _chunk_major_object_keys); pass the windows to the prefetch policy.
+        if not optimized:
+            attn_desc = self._ctx.layout_desc_registry.find_attn_desc(
+                model_name, world_size
+            )
+            session = self._ctx.session_manager.get_or_create(key.request_id)
+            session.set_tokens(list(key.token_ids))
+            session.begin_lookup(key, tuple(attn_desc.num_chunks_in_sw))
         obj_keys = self._chunk_major_object_keys(key, chunk_hashes)
 
         group_layout_descs = self._ctx.layout_desc_registry.find_group_layout_descs(
@@ -351,7 +371,7 @@ class LookupModule:
                 attn_desc=attn_desc,
                 model_name=model_name,
                 cache_salt=key.cache_salt,
-                start_chunk=key.start // chunk_size,
+                start_chunk=start_chunk,
             )
         )
 
@@ -514,9 +534,9 @@ class LookupModule:
 
         Hashes are computed only for chunks in ``[start, end)`` to avoid
         unnecessary work on tokens outside that range.
-        The chunk containing ``start`` is included; an incomplete chunk at
-        ``end`` is retained for retrieve. Resolution intersects those boundaries
-        with the recorded lookup before using the strict session hash interface.
+        Native mode uses upstream independent hashing. Optimized mode includes
+        the chunk containing ``start`` and retains an incomplete ``end`` chunk
+        for retrieve, intersecting the range before strict session hash access.
 
         Only the keys the prefetch actually read-locked are released.
 
@@ -584,7 +604,12 @@ class LookupModule:
             )
             return
 
-        chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_cached_hashes()]
+        hashes = (
+            session.get_cached_hashes()
+            if self._ctx.storage_manager.policy_optimizations
+            else session.get_hashes(0)
+        )
+        chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in hashes]
         obj_keys = self._chunk_major_object_keys(session.lookup_ipc_key, chunk_hashes)
         # unified touch of all keys, which include retrieved and stored keys
         # TODO(chunxiaozheng): when l2 is enabled, the prefetched keys from l2 are temp

@@ -465,8 +465,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     - lmcache.mp.mq_timeout: timeout (seconds) for message queue requests.
     - lmcache.mp.heartbeat_interval: interval (seconds) between server
       heartbeat pings.
-    Lookups start after vLLM supplies the locally computed prefix, so L2
-    loads cover the missing range rather than speculating over GPU hits.
+    - lmcache.mp.eager_prefetch: submit the native full-prefix lookup when a
+      request enters vLLM's waiting queue. Disabled by default.
+    - lmcache.mp.policy_optimizations: wait for GPU coverage and query the
+      missing aligned suffix. Must match the server setting; default false.
     """
 
     def __init__(
@@ -1067,12 +1069,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 self.scheduler_adapter.lmcache_tokens_per_chunk,
             )
             gpu_prefix = num_computed_tokens // lookup_alignment * lookup_alignment
-        # Preserve engine-hit reporting even when no external chunk is needed.
-        tracker.num_vllm_hit_tokens = (
-            num_computed_tokens
-            // self._hit_alignment_tokens
-            * self._hit_alignment_tokens
-        )
+            # A fully GPU-covered suffix can produce no external lookup hit.
+            tracker.num_vllm_hit_tokens = (
+                num_computed_tokens
+                // self._hit_alignment_tokens
+                * self._hit_alignment_tokens
+            )
         self.scheduler_adapter.maybe_submit_lookup_request(
             request.request_id,
             token_ids=tracker.get_token_ids(),
@@ -1088,7 +1090,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if ret == 0:
             return 0, False
 
-        lookup_start = self.scheduler_adapter.lookup_start(request.request_id)
+        lookup_start = (
+            self.scheduler_adapter.lookup_start(request.request_id)
+            if self._policy_optimizations else 0
+        )
         if gpu_prefix < lookup_start:
             # The earlier GPU prefix is no longer usable. The lookup has
             # completed, so release its locks and let vLLM recompute; a suffix
@@ -1109,8 +1114,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if lookup_start == 0:
             tracker.increase_num_stored_tokens(ret)
 
-        # The local hit recorded above stays aligned for every engine group,
-        # including full-prompt APC hits reporting num_prompt_tokens - 1.
+        if not self._policy_optimizations:
+            # Native reporting occurs when an external lookup has a hit.
+            tracker.num_vllm_hit_tokens = (
+                num_computed_tokens
+                // self._hit_alignment_tokens
+                * self._hit_alignment_tokens
+            )
         tracker.num_lmcache_hit_tokens = ret
 
         need_to_load = max(0, ret - num_computed_tokens)

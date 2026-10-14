@@ -54,6 +54,8 @@ class IsolatedLRUEvictionPolicy(EvictionPolicy):
         self,
         default_destination: EvictionDestination = EvictionDestination.DISCARD,
         section_name: str = "lru_order",
+        *,
+        policy_optimizations: bool = False,
     ):
         """Args:
         default_destination: Where victims go when no destination is
@@ -63,6 +65,7 @@ class IsolatedLRUEvictionPolicy(EvictionPolicy):
             tier, and two sections cannot share a name.
         """
         self._section_name = section_name
+        self._policy_optimizations = policy_optimizations
         self._lock = threading.Lock()
         # cache_salt -> ordered {ObjectKey: None} (oldest first).
         self._per_salt_order: dict[str, OrderedDict[ObjectKey, None]] = {}
@@ -158,19 +161,23 @@ class IsolatedLRUEvictionPolicy(EvictionPolicy):
             )
         with self._lock:
             order = self._per_salt_order.get(cache_salt)
-            if not order:
+            pool = (
+                order if self._policy_optimizations
+                else list(order.keys()) if order else []
+            )
+            if not pool:
                 return []
 
             expected_ratio = max(0.0, min(1.0, expected_ratio))
-            target_count = int(len(order) * expected_ratio)
+            target_count = int(len(pool) * expected_ratio)
             if expected_ratio > 0 and target_count == 0:
                 target_count = 1
             if target_count == 0:
                 return []
 
             keys_to_evict: list[ObjectKey] = []
-            candidates = (order if max_candidates is None
-                          else islice(order, max_candidates))
+            candidates = (pool if max_candidates is None
+                          else islice(pool, max_candidates))
             for key in candidates:
                 if key_eligible_filter is not None and not key_eligible_filter(key):
                     continue

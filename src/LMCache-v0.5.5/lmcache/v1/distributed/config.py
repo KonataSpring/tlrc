@@ -320,7 +320,7 @@ class StorageManagerConfig:
     """Optional GPU codec parameters; no storage or scheduling policy."""
 
     policy_optimizations: bool = False
-    """Opt into project policy ablations; independent of the selected codec."""
+    """Enable optional shared, policy and codec-adapter implementation optimizations."""
 
     prefetch_policy: str = "default"
     """ The L2 prefetch policy name. """
@@ -581,8 +581,9 @@ def add_storage_manager_args(
     parser.add_argument(
         "--policy-optimizations", action=argparse.BooleanOptionalAction,
         default=False,
-        help="Enable project demand-recovery and store-capacity ablations; "
-        "default uses native admission. Independent of --tlrc-mode.",
+        help="Enable optional shared execution, cache-policy and TLRC adapter "
+        "optimizations; default uses v0.5.5 native flows with required codec "
+        "adaptation. Independent of --tlrc-mode.",
     )
     parser.add_argument("--tlrc-mode", type=_parse_tlrc_options, default=None,
                         help="GPU TLRC codec JSON; storage/transfer policies are unchanged")

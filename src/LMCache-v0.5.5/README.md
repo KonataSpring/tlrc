@@ -11,19 +11,22 @@ LMCache owns keys, requests, worker routing, batches, the ordinary GPU staging
 buffer, L1 allocation, CPU/GPU payload transfers, L2 storage, locks, eviction,
 prefetch and completion callbacks. TLRC is an optional GPU codec at that boundary.
 Disabling `tlrc_mode` selects the raw transfer path. Both variants use the same
-selected host policies. `policy_optimizations` defaults to false: lookup and
-allocation-failure decisions follow the native v0.5.5 path with the necessary
-layout/codec adaptations and correctness checks.
+selected host policies. `policy_optimizations` defaults to false: shared execution
+and cache decisions follow v0.5.5, with the necessary layout/codec adaptations and
+correctness checks. The same switch enables optional shared implementation,
+cache-policy and TLRC-specific implementation optimizations. It does not control
+the standalone TLRC core's kernels, planner or workspace defaults.
 
 Store follows the upstream one-object batch: gather into the normal staging
 views, encode on GPU, reserve an ordinary byte MemoryObj using the actual encoded
 length, and call LMCache's `lmcache_memcpy_async_d2h`. Its existing finish-write
 callback controls visibility. Objects larger than their original representation
 remain eligible under the ordinary allocator/quota rules.
-Existing L1 keys are skipped before gather/encode; the actual reservation still
-arbitrates concurrent writers. By default, a capacity failure rejects that object
-and subsequent objects may still be encoded and admitted. With
-`--policy-optimizations`, the first capacity failure stops further encoding in
+By default, encoding precedes the ordinary exact-size reservation, which rejects
+existing keys and capacity failures. Subsequent objects may still be encoded and
+admitted. With `--policy-optimizations`, existing L1 keys are skipped before
+gather/encode; the actual reservation still arbitrates concurrent writers.
+The first capacity failure stops further encoding in
 that store batch, across object groups, while already submitted objects complete
 normally. Key conflicts do not stop the batch, and later stores can retry. The
 first rejected object's encoding cost is unavoidable without predicting its size;
@@ -41,15 +44,17 @@ Each key holds one canonical `TLRPK001` container. The adapter uses public TLRC
 serialization/inspection APIs; it does not implement another format parser.
 The GPU codec input and output are device-resident. Building a device container
 includes a small host-generated metadata prefix and device payload assembly;
-KV payload D2H/H2D belongs to LMCache. The codec supplies a temporary receive
-view whose starting offset aligns the RAW section when present (otherwise the
-larger encoded section). LMCache owns that tensor and copies the unchanged
-container bytes into it using its normal H2D operation. The adapter borrows
-EXP/SM views from the received blob. The core copies only compressed inputs
-that fail the selected codec's alignment requirements into budgeted GPU staging;
-RAW fields and already-aligned inputs remain borrowed. No persisted padding or
-container offsets change. Alignment copies are included in the integration cost
-and reported as input D2D bytes/calls. The codec returns a ready device container.
+KV payload D2H/H2D belongs to LMCache. By default, LMCache receives the container
+in an ordinary GPU byte tensor and the adapter copies its EXP/SM sections into
+independent device payloads before decoding. With `policy_optimizations`, the
+codec supplies a receive view whose starting offset aligns the RAW section when
+present (otherwise the larger encoded section), and the adapter borrows EXP/SM
+views directly. In both modes LMCache owns the receive tensor and copies the
+unchanged container bytes using its normal H2D operation. The core always checks
+codec alignment and stages compressed inputs when required. No persisted padding
+or container offsets change. Adapter copies are included in integration wall
+time; core-side alignment copies appear in its input D2D counters. The codec
+returns a ready device container.
 The ordinary Torch allocator's stream tracking retains that output through async
 D2H. On restore, the host retains CPU objects through H2D and codec completion.
 The enclosing host store owns unpublished reservations before D2H and drains
@@ -62,22 +67,25 @@ No upstream TTL or lock semantics are replaced.
 CPU L1 objects use ordinary uint8 MemoryObj allocations, with their real byte
 length and allocator alignment. No MemoryObj ownership wrapper or unpublished
 allocation subsystem is used. FS lookup exposes actual stored lengths only for
-compressed lookups. L1 reserves variable-sized byte objects with one allocator
-address transaction, using physical alignment and first-fit free-block checks.
-The allocator plans against detached descriptors and commits only when the whole
-batch fits. Tensor-object construction failures return every reserved span before
-publication. The existing fixed and lazily grown CPU arenas both support this
+compressed lookups. By default, L1 reserves variable-sized byte objects through
+ordinary per-object allocation under the L1 lock, rolling back every reserved span
+if the batch cannot be completed. With `policy_optimizations`, it uses one
+allocator address transaction with physical alignment and first-fit free-block
+checks. That planner uses detached descriptors and commits only when the whole
+batch fits. Tensor-object construction failures roll back before publication in
+both modes. The existing fixed and lazily grown CPU arenas both support this
 path; there is no additional pool. Load plans, retention and completion remain
 host-owned. Loaded containers are validated before
 codec use. Unsupported L2 backends and per-adapter serde are rejected when TLRC is
 selected; their upstream raw capabilities remain available.
 
-Parsed container metadata belongs to the individual tensor-backed MemoryObj.
-Prefetch validation and subsequent restores reuse it while bytes are immutable
-under host locks. Write admission, logical-length changes and allocator release
-invalidate it; a new object at the same address cannot inherit it. This cache
-contains neither payload copies nor decode plans. Device/layout validation and
-nvCOMP preflight/completion checks still run for every decode.
+Container inspection runs for both prefetch validation and restoration. With
+`policy_optimizations`, parsed metadata is cached on the individual tensor-backed
+MemoryObj and reused while bytes are immutable under host locks. Write admission,
+logical-length changes and allocator release invalidate it; a new object at the
+same address cannot inherit it. Without the switch, each inspection parses the
+container again. This cache contains neither payload copies nor decode plans.
+Device/layout validation and nvCOMP preflight/completion checks always run.
 
 For unified recurrent state, the vLLM registration hook uses actual MambaSpec
 shapes/dtypes to expose separate BF16/FP32 (or engine-declared) views without
@@ -104,12 +112,15 @@ range actually queried. Native full-prefix and optimized suffix lookup therefore
 have different query populations; compare their counts as well as hit rates.
 SGLang retains its native connector lookup scheduling in either mode.
 
-Lookup, lock cleanup and transfer share session-owned incremental hashes.
+By default, lookup and lock cleanup use the upstream independent hash computation;
+transfers retain the upstream session hash cache and session-end behavior. With
+`policy_optimizations`, lookup, lock cleanup and transfer share session-owned
+incremental hashes.
 Token replacement and hash access are atomic, and only hashes whose full token
 prefix still matches can be reused. Empty lookup ranges return before hashing;
 session-end touching consumes only hashes already used by lookup or transfer.
 Hash caches end with their sessions rather than accumulating across requests.
-Lock release normalizes token ranges at the shared lookup boundary: it includes
+The optimized lock-release path normalizes token ranges at the lookup boundary: it includes
 the chunk containing the start, excludes an incomplete end chunk and intersects
 the result with the recorded lookup and per-group lock windows. This protects
 the partially GPU-covered chunk still needed by retrieve. Session hash queries
@@ -171,7 +182,7 @@ or timeout. Prefetch's
 L2 loads or decodes. Store admission, L2 deduplication, TTLs and partial-prefix
 loading remain owned by their existing controllers.
 
-The submitted range is frozen until completion. If the engine's usable GPU
+In optimized lookup mode, the submitted range is frozen until completion. If the engine's usable GPU
 prefix shrinks below it, the connector waits for completion, releases this
 lookup's locks and falls back to local computation. It never advertises a suffix
 as a complete remote prefix or frees in-flight I/O buffers. Lock cleanup is
@@ -199,15 +210,34 @@ defaults. No cache batching or host DMA controls are accepted in the codec JSON.
 INT8 is a genuine tensor type for DIRECT; EXP/SM/BOTH require floating-point types.
 Quantization scales and zero points remain caller-owned.
 
-The independent host switch is `--policy-optimizations` (off by default;
-`--no-policy-optimizations` explicitly selects the native decision path).
+The host switch is `--policy-optimizations` (off by default;
+`--no-policy-optimizations` explicitly selects native shared execution and cache
+decisions with the basic codec adaptation).
 Programmatic configuration uses `StorageManagerConfig.policy_optimizations`.
 vLLM connector configuration uses the same boolean under
 `lmcache.mp.policy_optimizations`; set it together with the server flag. The
 benchmark forwards its single switch to both endpoints and checks the server's
 reported setting. It does not belong in the codec-only `--tlrc-mode` JSON.
 The server status exposes `storage_manager.policy_optimizations` for raw and TLRC.
-For SGLang the switch enables server-side recovery/store ablations only.
+SGLang receives the shared server and codec behavior; its connector keeps its
+native lookup scheduling. The switch does not add the vLLM suffix-lookup policy
+to SGLang.
+
+| Scope | Disabled | Enabled |
+| --- | --- | --- |
+| Shared lookup/hash preparation | Upstream independent lookup/cleanup hashing and native session use | Session hash reuse with atomic input snapshots and invalidation |
+| vLLM lookup | Native full-prefix/eager-prefetch behavior | GPU-coverage-aware suffix lookup |
+| Prefetch reservation failure | Native L1-prefix/miss fallback | One bounded reclaim/retry with reused preparation |
+| Shared controller bookkeeping | Native periodic eviction and store queue behavior | Demand-recovery coordination and dispatch protection |
+| TLRC store preparation | Encode, then ordinary reservation | Skip existing keys before encoding; stop after capacity rejection |
+| TLRC metadata | Inspect on every use | Object-owned parsed metadata cache |
+| TLRC restore payloads | Independent EXP/SM device copies | Aligned receive view and borrowed sections |
+| TLRC variable-size L2 allocation | Ordinary allocations with full failure rollback | Atomic batch address planning |
+
+Typed recurrent views, exact blob lengths, quota accounting, container validation,
+stream/ownership safety and rollback apply in both modes. Raw and TLRC comparisons
+must use the same switch value. Raw therefore retains the same necessary typed
+layout adaptation; it is not an entirely unmodified upstream installation.
 
 Use upstream options for storage policy, retention, concurrency and TTL. The
 project benchmark sets read/write TTL to 1200 seconds for both variants, while

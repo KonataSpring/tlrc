@@ -47,6 +47,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", default="benchmarks/configs/matrix_config.json")
     parser.add_argument("--engine", choices=("vllm", "sglang"))
+    parser.add_argument("--policy-optimizations", action=argparse.BooleanOptionalAction,
+                        default=None, help="Select optional host/adapter optimizations for both variants")
     parser.add_argument("--lookup-metrics-timeout-s", type=lookup_metrics_timeout,
                         help="LMCache metrics stabilization budget; defaults to 60 seconds")
     parser.add_argument("--gpu", type=int, default=0)
@@ -71,6 +73,8 @@ def main() -> int:
             engine=args.engine, gpu=args.gpu)
         if args.lookup_metrics_timeout_s is not None:
             config["e2e"]["lookup_metrics_timeout_s"] = args.lookup_metrics_timeout_s
+        if args.policy_optimizations is not None:
+            config["e2e"]["policy_optimizations"] = args.policy_optimizations
         metrics_timeout = lookup_metrics_timeout(
             config["e2e"].get("lookup_metrics_timeout_s", DEFAULT_LOOKUP_METRICS_TIMEOUT_S))
         cases = expand(config, ["e2e"], None)
@@ -92,7 +96,7 @@ def main() -> int:
         "models": selected_models,
         "lookup_metrics_timeout_s": metrics_timeout,
         "engine": config["e2e"]["engine"],
-        "policy_optimizations": False,
+        "policy_optimizations": config["e2e"].get("policy_optimizations", False),
         "l1_size_gib": config["e2e"]["capacity_gib"][0],
         "workset_profiles": config["e2e"]["workset_profiles"],
         "chat_schedule": "round_robin", "independent_repeats": 1,

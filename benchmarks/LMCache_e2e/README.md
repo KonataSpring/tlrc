@@ -250,8 +250,9 @@ history_turns and source_round_index. QA rows record input_group_id, workset_rol
 and source_query_index so repeated hot visits can be distinguished from cold work.
 
 The default shell entrypoint selects e2e: 1,080 runs and 3,240 pass-level rows if
-all runs complete. Baseline and TLRC share native decisions and the `default`
-L2 prefetch policy throughout the matrix.
+all runs complete. Baseline and TLRC share the selected `policy_optimizations`
+setting and the `default` L2 prefetch policy throughout the matrix. The default
+setting is `false`.
 Repeated conditions are not additional independent input samples.
 Use --sources and --models to narrow a group. --run-repeats changes independent
 server restarts; --iters belongs to the direct runner and means measured passes,
@@ -275,13 +276,34 @@ are a different scope and include all supported checkpoint tensors.
 
 ## Model and Server Configuration
 
-The matrix, direct runners and diagnostic use native full-prefix lookup and
-native L1-allocation-failure fallback, with the required TLRC data adaptation and
-correctness fixes. Project policy optimizations are disabled, and L2 prefetch
-uses the upstream `default` policy. These choices apply equally to baseline and
-TLRC; existing-key checks, session hash reuse, locks, TTL and payload transport
-remain active. The runner verifies the server-reported policy before measurement
-and records the effective configuration.
+The matrix, direct runners and diagnostic default to `policy_optimizations=false`.
+This selects upstream LMCache 0.5.5 shared decisions, with the required TLRC data
+layout, codec, byte accounting, ownership and correctness adaptation. Setting
+`policy_optimizations=true` enables optional shared host optimizations and, for
+the compressed variant, TLRC-specific integration optimizations. Locks, lifetime
+safety, codec validation, request completion and measurement checks are required
+in both modes. L2 prefetch uses the upstream `default` policy in either mode.
+
+Select one boolean for an entire invocation using `e2e.policy_optimizations` in
+the matrix JSON, or `--policy-optimizations` / `--no-policy-optimizations` on the
+matrix, direct runner or diagnostic CLI. JSON values must be booleans, not
+strings or integers. CLI flags do not take a value. This is a single setting,
+not a policy sweep or an additional ablation group. For example:
+
+```bash
+bash benchmarks/LMCache_e2e/run_e2e_matrix.sh --policy-optimizations \
+  --run-id paper_e2e_optimized
+```
+
+Both baseline and TLRC receive the same value. The LMCache service and vLLM
+connector receive it explicitly; the current SGLang connector uses the selected
+server-side behavior without an independent connector policy flag. This does
+not establish SGLang 0.5.21 serving compatibility. The runner verifies the exact
+server-reported boolean before measurement and records requested and observed
+values. The setting participates in case identities, resume validation and
+paired-result grouping; results with different settings are never paired.
+Changing it requires a new run ID. Frozen input selection remains independent
+of this setting, so workload differences cannot create the apparent benefit.
 
 The helper diagnostic selects all four models at the largest configured CPU L1
 capacity, one repeat and round_robin chat (40 cases total). Deploy the matching

@@ -139,6 +139,7 @@ class StorageManager:
                         adapter_id=adapter_id,
                         adapter=adapter,
                         eviction_config=ac.eviction_config,
+                        policy_optimizations=config.policy_optimizations,
                     )
                 )
         self._l2_eviction_controller = L2EvictionController(
@@ -154,6 +155,7 @@ class StorageManager:
             l2_adapters=list(self._l2_adapters.values()),
             adapter_descriptors=list(self._adapter_descriptors.values()),
             policy=create_store_policy(config.store_policy),
+            policy_optimizations=config.policy_optimizations,
         )
         self._store_controller.start()
 
@@ -163,6 +165,7 @@ class StorageManager:
             l1_manager=self._l1_manager,
             eviction_config=config.eviction_config,
             pending_store_keys=self._store_controller.pending_store_keys,
+            policy_optimizations=config.policy_optimizations,
         )
         self._eviction_controller.start()
 
@@ -176,6 +179,7 @@ class StorageManager:
             adapter_descriptors=list(self._adapter_descriptors.values()),
             policy=create_prefetch_policy(config.prefetch_policy),
             max_in_flight=config.prefetch_max_in_flight,
+            policy_optimizations=config.policy_optimizations,
         )
         self._prefetch_controller.start()
 
@@ -1067,6 +1071,7 @@ class StorageManager:
                         adapter_id=adapter_id,
                         adapter=adapter,
                         eviction_config=config.eviction_config,
+                        policy_optimizations=self.policy_optimizations,
                     )
                 )
             logger.info("Added L2 adapter %d (%s)", adapter_id, descriptor.type_name)

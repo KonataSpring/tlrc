@@ -76,6 +76,12 @@ GPU encode/decode. Its factory is
 LMCache unwraps ordinary byte MemoryObjs, performs payload H2D/D2H using its native
 helpers, and owns batching, staging and storage. The codec does not import host
 objects, perform cache payload DMA, or maintain an independent key/geometry cache.
+The factory accepts the keyword-only host switch `policy_optimizations=False`,
+separate from codec options. The basic restore path copies container sections
+into independent device payloads. Enabling the switch aligns the receive view
+and borrows its sections instead; the core's alignment and completion checks
+remain active. The LMCache bridge uses the same switch for metadata caching and
+other optional host optimizations; it does not change standalone TLRC defaults.
 
 Adapter regressions live under `tests/integrations/`. CPU tests cover options,
 container metadata and ownership; CUDA tests exercise real group round-trips,

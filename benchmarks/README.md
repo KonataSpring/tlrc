@@ -56,9 +56,12 @@ worker runtime. Completed-case receipts protect output integrity during resume;
 changed code, runtime or input settings require a new run ID. E2E prepared-input
 references use schema 3 and include full request fingerprints. Paired E2E summaries
 report GPU-capacity and generated-work differences alongside observed timings;
-those differences do not themselves stop an experiment. E2E uses native decision
-policies and the upstream `default` L2 prefetch policy for both baseline and TLRC.
-The helper diagnostic uses native decisions for all four models at the largest configured CPU L1
+those differences do not themselves stop an experiment. E2E defaults to native
+decisions (`policy_optimizations=false`) and uses the upstream `default` L2
+prefetch policy for both baseline and TLRC. The single
+`--policy-optimizations` / `--no-policy-optimizations` option selects optional
+host/adapter optimizations for both variants; it does not add a sweep dimension.
+The helper diagnostic uses native decisions by default for all four models at the largest configured CPU L1
 capacity, totaling 40 baseline/TLRC cases. Its full-sized worksets exercise
 reuse distance without reducing GPU memory or disabling native prefix caching.
 The matrix root stays inside the workspace's `BM_results`. Direct PythonAPI
@@ -667,8 +670,14 @@ unavailable exact allocation bytes are not inferred from hybrid-model token coun
 
 Main produces 3,240 pass-level rows: synthetic QA 120 runs, synthetic chat 360,
 SCBench 120, LongBench-v2 120 and ShareGPT 360, each with three measured passes.
-Raw and TLRC are both included and share native cache decisions and the `default`
-L2 prefetch policy.
+Raw and TLRC are both included and share the selected `policy_optimizations`
+boolean and the `default` L2 prefetch policy. Set `e2e.policy_optimizations` in
+the matrix configuration or use `--policy-optimizations` to enable optional
+host/adapter optimizations for one invocation; the default remains `false`.
+Required data adaptation and measurement checks stay enabled in either mode.
+The flag changes case identities and resume matching, never the workload count
+or frozen input selection. Use a new run ID when changing it; summaries never
+pair raw and TLRC results from different settings.
 For only the two synthetic main workloads, use run_synthetic.sh (480 runs).
 Synthetic QA/chat target 100K full input tokens with a 98K minimum. SCBench uses
 balanced per-task quotas of shortest original bodies (prefix-cropped to 100K only on overflow),

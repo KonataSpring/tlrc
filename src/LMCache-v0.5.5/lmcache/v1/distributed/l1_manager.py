@@ -10,6 +10,9 @@ from typing import Literal
 import threading
 import time
 
+# Third Party
+import torch
+
 # First Party
 from lmcache.lmcache_native import TTLLock
 from lmcache.logging import init_logger
@@ -547,18 +550,21 @@ class L1Manager:
         keys: list[ObjectKey],
         is_temporary: list[bool],
         sizes: list[int],
+        *,
+        policy_optimizations: bool = False,
     ) -> dict[ObjectKey, L1OperationResult]:
         """Atomically reserve new byte objects with per-key lengths for a load.
 
-        Hold the L1 lock through allocation and rollback. The ordinary allocator
-        checks physical alignment and fragmentation in one address transaction;
-        no object or listener sees a partial reservation. Failure leaves the
-        allocator unchanged instead of allocating and rolling back each key.
+        Hold the L1 lock through allocation and rollback so no object or listener
+        sees a partial reservation. Native mode allocates each byte object through
+        the ordinary allocator. Optimized mode plans their addresses together.
         """
         if len(keys) != len(sizes) or len(keys) != len(is_temporary):
             raise ValueError("Reservation keys, byte sizes and retention must match")
         if len(set(keys)) != len(keys):
             raise ValueError("Reservation keys must be unique")
+        if any(type(size) is not int or size <= 0 for size in sizes):
+            raise ValueError("Allocation sizes must be positive integers")
         if not keys:
             return {}
         if any(key in self._objects for key in keys):
@@ -570,9 +576,22 @@ class L1Manager:
         states: dict[ObjectKey, L1ObjectState] = {}
         committed = False
         try:
-            err, objects = self._memory_manager.allocate_bytes(sizes)
-            if err != L1Error.SUCCESS:
-                return {key: (err, None) for key in keys}
+            if policy_optimizations:
+                err, objects = self._memory_manager.allocate_bytes(sizes)
+                if err != L1Error.SUCCESS:
+                    return {key: (err, None) for key in keys}
+            else:
+                for size in sizes:
+                    layout = MemoryLayoutDesc(
+                        shapes=[torch.Size([size])], dtypes=[torch.uint8]
+                    )
+                    err, allocated = self._memory_manager.allocate(layout, 1)
+                    # Own even a partial result before handling an error.
+                    objects.extend(allocated)
+                    if err != L1Error.SUCCESS:
+                        return {key: (err, None) for key in keys}
+                    if len(allocated) != 1:
+                        raise RuntimeError("L1 allocator returned an invalid object count")
             if len(objects) != len(keys):
                 raise RuntimeError("L1 allocator returned an invalid object count")
             for key, temporary, obj in zip(keys, is_temporary, objects, strict=True):

@@ -222,7 +222,10 @@ class MPCacheServerContext:
         self._token_hasher = TokenHasher(
             chunk_size=chunk_size, hash_algorithm=hash_algorithm
         )
-        self._session_manager = SessionManager(self._token_hasher)
+        self._session_manager = SessionManager(
+            self._token_hasher,
+            policy_optimizations=storage_manager_config.policy_optimizations,
+        )
         self._event_bus = get_event_bus()
         self._layout_desc_registry = LayoutDescRegistry()
 
@@ -296,11 +299,16 @@ class MPCacheServerContext:
             ValueError: If ``key.worker_id`` is ``None``.
         """
         session = self.session_manager.get_or_create(key.request_id)
+        if not self.storage_manager.policy_optimizations:
+            session.set_tokens(list(key.token_ids))
         if session.lookup_ipc_key is None:
             session.lookup_ipc_key = key.no_worker_id_version()
+        if self.storage_manager.policy_optimizations:
+            hashes = session.get_hashes(key.start, key.end, token_ids=key.token_ids)
+        else:
+            hashes = session.get_hashes(key.start, key.end)
         chunk_hashes = [
-            TokenHasher.hash_to_bytes(h)
-            for h in session.get_hashes(key.start, key.end, token_ids=key.token_ids)
+            TokenHasher.hash_to_bytes(h) for h in hashes
         ]
         if key.worker_id is None:
             raise ValueError("Must resolve keys with worker_id != None")

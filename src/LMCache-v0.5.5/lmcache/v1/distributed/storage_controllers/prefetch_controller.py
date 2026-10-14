@@ -290,7 +290,9 @@ class PrefetchController(StorageControllerInterface):
         max_in_flight: int = 8,
         object_codec: Any | None = None,
         eviction_controller: "L1EvictionController | None" = None,
+        policy_optimizations: bool = False,
     ) -> None:
+        self._policy_optimizations = policy_optimizations
         self._object_codec = object_codec
         self._eviction_controller = eviction_controller
         self._allocation_retries = 0
@@ -1103,7 +1105,7 @@ class PrefetchController(StorageControllerInterface):
         # Prepare groups once. A capacity retry reuses the same layout/retention
         # decisions and only requests keys that were not reserved initially.
         raw_groups: list[tuple[list[ObjectKey], MemoryLayoutDesc]] = []
-        if self._object_codec is None:
+        if self._object_codec is None and self._policy_optimizations:
             by_group = sorted(keys_to_reserve, key=attrgetter("object_group_id"))
             for gid, group_iter in groupby(
                 by_group, key=attrgetter("object_group_id")
@@ -1126,11 +1128,32 @@ class PrefetchController(StorageControllerInterface):
                     keys=keys,
                     is_temporary=[not retention_map[key] for key in keys],
                     sizes=[request.load_object_sizes[key] for key in keys],
+                    policy_optimizations=self._policy_optimizations,
                 )
                 remember(results)
                 return results
+            if not self._policy_optimizations:
+                # Native raw reservation: visit each object group once without
+                # preparing reusable retry layouts or capacity recovery.
+                results: dict[ObjectKey, tuple[L1Error, MemoryObj | None]] = {}
+                by_group = sorted(keys, key=attrgetter("object_group_id"))
+                for gid, group_iter in groupby(
+                    by_group, key=attrgetter("object_group_id")
+                ):
+                    group_keys = list(group_iter)
+                    group_result = self._l1_manager.reserve_write(
+                        keys=group_keys,
+                        is_temporary=[not retention_map[key] for key in group_keys],
+                        layout_desc=request.group_layout_descs[gid],
+                        mode="new",
+                    )
+                    # Partial group ownership must survive later exceptions in
+                    # both modes; rollback is not a performance option.
+                    remember(group_result)
+                    results.update(group_result)
+                return results
             selected = None if keys is keys_to_reserve else set(keys)
-            results: dict[ObjectKey, tuple[L1Error, MemoryObj | None]] = {}
+            results = {}
             for group_keys, layout in raw_groups:
                 batch = (group_keys if selected is None
                          else [key for key in group_keys if key in selected])
@@ -1144,7 +1167,10 @@ class PrefetchController(StorageControllerInterface):
             return results
 
         write_results = reserve(keys_to_reserve)
-        failed = [key for key, (err, _) in write_results.items() if err != L1Error.SUCCESS]
+        failed = (
+            [key for key, (err, _) in write_results.items() if err != L1Error.SUCCESS]
+            if self._policy_optimizations else []
+        )
         if (failed and self._eviction_controller is not None
                 and all(write_results[key][0] == L1Error.OUT_OF_MEMORY for key in failed)):
             if self._object_codec is not None:

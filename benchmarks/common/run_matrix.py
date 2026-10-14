@@ -46,7 +46,8 @@ def validate_config_fields(config: dict) -> None:
                 "scbench_tasks", "scbench_samples_per_config", "scbench_overflow_body_tokens",
                 "scbench_source_ids", "source_manifest_root", "queries_per_document",
                 "max_queries_per_document", "mrc_rounds", "output_tokens", "concurrency",
-                "capacity_gib", "schedules", "lookup_metrics_timeout_s", "cuda_visible_devices"},
+                "capacity_gib", "schedules", "lookup_metrics_timeout_s", "cuda_visible_devices",
+                "policy_optimizations"},
     }
     for name, value in (("matrix", config), ("weight", config.get("weight")), ("e2e", config.get("e2e"))):
         if not isinstance(value, dict):
@@ -56,6 +57,8 @@ def validate_config_fields(config: dict) -> None:
             raise ValueError(f"Unsupported {name} configuration fields: {sorted(unknown)}")
     if type(config.get("schema_version")) is not int or config["schema_version"] != 1:
         raise ValueError("Matrix configuration requires schema_version 1")
+    if type(config["e2e"].get("policy_optimizations", False)) is not bool:
+        raise ValueError("e2e.policy_optimizations must be a boolean")
     models = config.get("models")
     if not isinstance(models, list) or not models:
         raise ValueError("Matrix models must be a nonempty list")
@@ -211,7 +214,8 @@ def expand(config: dict, groups: list[str], models: list[str] | None,
                                 for variant in variants:
                                     add(group, {"kind": "e2e", "model": name, "engine": e2e["engine"],
                                         "source": source, "workload": workload, "scenario": variant,
-                                        "retain": False, "policy_optimizations": False,
+                                        "retain": False,
+                                        "policy_optimizations": e2e.get("policy_optimizations", False),
                                         "request_store_completion": "native_telemetry" if e2e["engine"] == "vllm" else "unverified",
                                         "context_tokens": context, "output_tokens": e2e["output_tokens"],
                                         "concurrency": concurrency, "l1_size_gib": budget, "repeat": repeat + 1,
@@ -265,6 +269,8 @@ def e2e_command(case: dict, directory: Path, python: str, *,
                 "--hot-source-count", str(case["hot_source_count"]),
                 "--cold-requests-per-hot", str(case["cold_requests_per_hot"])]
     command += ["--codec-chunk-size", "65536"]
+    command.append("--policy-optimizations" if case["policy_optimizations"]
+                   else "--no-policy-optimizations")
     command += ["--lookup-metrics-timeout-s", str(lookup_metrics_timeout_s)]
     reference = e2e_input_reference(directory.parent.parent, case)
     command += ["--input-tokenization-reference", str(reference)]
@@ -306,6 +312,8 @@ def main() -> int:
                         help="CPU L1 capacities for every selected E2E group; one value runs one capacity")
     parser.add_argument("--python", default=os.environ.get("PYTHON_BIN", sys.executable))
     parser.add_argument("--engine", choices=("vllm", "sglang"))
+    parser.add_argument("--policy-optimizations", action=argparse.BooleanOptionalAction,
+                        default=None, help="Select optional host/adapter optimizations for both variants")
     parser.add_argument("--lookup-metrics-timeout-s", type=lookup_metrics_timeout,
                         help="LMCache metrics stabilization budget; defaults to 60 seconds")
     parser.allow_abbrev = False
@@ -327,6 +335,8 @@ def main() -> int:
         parser.error(str(error))
     if args.lookup_metrics_timeout_s is not None:
         config["e2e"]["lookup_metrics_timeout_s"] = args.lookup_metrics_timeout_s
+    if args.policy_optimizations is not None:
+        config["e2e"]["policy_optimizations"] = args.policy_optimizations
     try:
         metrics_timeout = lookup_metrics_timeout(
             config["e2e"].get("lookup_metrics_timeout_s", DEFAULT_LOOKUP_METRICS_TIMEOUT_S))

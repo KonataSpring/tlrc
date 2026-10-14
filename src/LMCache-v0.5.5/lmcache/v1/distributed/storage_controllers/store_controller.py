@@ -77,7 +77,8 @@ class StoreListener(L1ManagerListener):
     and signals an eventfd to wake up the controller's select.poll().
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, policy_optimizations: bool = False) -> None:
+        self._policy_optimizations = policy_optimizations
         self._pending_keys: list[ObjectKey] = []
         self._dispatching_keys: set[ObjectKey] = set()
         self._lock = threading.Lock()
@@ -110,23 +111,30 @@ class StoreListener(L1ManagerListener):
         with self._lock:
             keys = self._pending_keys
             self._pending_keys = []
-            self._dispatching_keys = set(keys)
+            if self._policy_optimizations:
+                self._dispatching_keys = set(keys)
         return keys
 
     def finish_dispatch(self) -> None:
         """End the handoff after the store loop acquired its normal read locks."""
+        if not self._policy_optimizations:
+            return
         with self._lock:
             self._dispatching_keys.clear()
 
     def protected_keys(self) -> set[ObjectKey]:
         """Snapshot queued/dispatching stores without calling back into L1."""
+        if not self._policy_optimizations:
+            return set()
         with self._lock:
             return self._dispatching_keys.union(self._pending_keys)
 
     def pending_count(self) -> int:
         """Return the number of pending keys waiting to be processed."""
         with self._lock:
-            return len(self._pending_keys) + len(self._dispatching_keys)
+            return len(self._pending_keys) + (
+                len(self._dispatching_keys) if self._policy_optimizations else 0
+            )
 
     # L1ManagerListener implementation
 
@@ -241,7 +249,10 @@ class StoreController(StorageControllerInterface):
         l2_adapters: list[L2AdapterInterface],
         adapter_descriptors: list[AdapterDescriptor],
         policy: StorePolicy,
+        *,
+        policy_optimizations: bool = False,
     ) -> None:
+        self._policy_optimizations = policy_optimizations
         self._l1_manager = l1_manager
         self._l2_adapters: dict[int, L2AdapterInterface] = {
             desc.index: adapter
@@ -262,7 +273,7 @@ class StoreController(StorageControllerInterface):
         self._pending_adapter_ops: list[AddAdapterOp | RemoveAdapterOp] = []
         self._adapter_ctrl_efd = create_event_notifier()
 
-        self._listener = StoreListener()
+        self._listener = StoreListener(policy_optimizations=policy_optimizations)
         self._l1_manager.register_listener(self._listener)
         self._event_bus = get_event_bus()
 
@@ -484,10 +495,13 @@ class StoreController(StorageControllerInterface):
                     if fd == listener_efd:
                         keys = self._listener.pop_pending_keys()
                         if keys:
-                            try:
+                            if not self._policy_optimizations:
                                 self._process_new_keys(keys)
-                            finally:
-                                self._listener.finish_dispatch()
+                            else:
+                                try:
+                                    self._process_new_keys(keys)
+                                finally:
+                                    self._listener.finish_dispatch()
                     else:
                         adapter_idx = self._efd_to_adapter_index.get(fd)
                         if adapter_idx is not None:

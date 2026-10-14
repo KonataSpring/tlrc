@@ -104,10 +104,15 @@ class L1EvictionController(EvictionController):
         l1_manager: L1Manager,
         eviction_config: EvictionConfig,
         pending_store_keys: Callable[[], set[ObjectKey]] | None = None,
+        *,
+        policy_optimizations: bool = False,
     ):
         super().__init__()
         self._eviction_config = eviction_config
-        self._eviction_policy = CreateEvictionPolicy(eviction_config)
+        self._policy_optimizations = policy_optimizations
+        self._eviction_policy = CreateEvictionPolicy(
+            eviction_config, policy_optimizations=policy_optimizations
+        )
         self._l1_manager = l1_manager
         self._listener = L1EvictionPolicy(self._eviction_policy)
         self._l1_manager.register_listener(self._listener)
@@ -149,7 +154,7 @@ class L1EvictionController(EvictionController):
         intact. A successful result already owns its write reservations;
         the caller must not issue another allocation.
         """
-        if self._stop_flag.is_set() or not sizes:
+        if not self._policy_optimizations or self._stop_flag.is_set() or not sizes:
             return None
         if not self._reclaim_lock.acquire(blocking=False):
             with self._stats_lock:
@@ -245,15 +250,24 @@ class L1EvictionController(EvictionController):
         watermark = self._eviction_config.trigger_watermark
         eviction_ratio = self._eviction_config.eviction_ratio
 
-        while not self._stop_flag.wait(1):
-            if not self._reclaim_lock.acquire(blocking=False):
-                continue
+        while not self._stop_flag.is_set():
+            if self._policy_optimizations:
+                if self._stop_flag.wait(1):
+                    break
+                if not self._reclaim_lock.acquire(blocking=False):
+                    continue
+            else:
+                time.sleep(1)
             try:
                 used_bytes, total_bytes = self._l1_manager.get_memory_usage()
                 if self._eviction_config.extra_logging_enabled:
                     self._maybe_log_memory_usage(used_bytes, total_bytes)
                 usage = 0 if total_bytes == 0 else used_bytes / total_bytes
                 if usage < watermark:
+                    logger.debug(
+                        "L1 memory usage %.2f below watermark %.2f; skipping eviction.",
+                        usage, watermark,
+                    )
                     self._publish_skipped(usage, watermark)
                     continue
                 logger.info(
@@ -268,7 +282,8 @@ class L1EvictionController(EvictionController):
                     self.execute_eviction_action(action)
                 self._publish_triggered(usage, watermark)
             finally:
-                self._reclaim_lock.release()
+                if self._policy_optimizations:
+                    self._reclaim_lock.release()
 
     def execute_eviction_action(self, action: EvictionAction):
         if action.destination == EvictionDestination.DISCARD:
@@ -287,11 +302,15 @@ class L2AdapterEvictionState:
         adapter_id: int,
         adapter: L2AdapterInterface,
         eviction_config: EvictionConfig,
+        *,
+        policy_optimizations: bool = False,
     ):
         self.adapter_id = adapter_id
         self.adapter = adapter
         self.eviction_config = eviction_config
-        self.eviction_policy = CreateEvictionPolicy(eviction_config)
+        self.eviction_policy = CreateEvictionPolicy(
+            eviction_config, policy_optimizations=policy_optimizations
+        )
         self.listener = L2EvictionPolicy(self.eviction_policy)
         adapter.register_listener(self.listener)
 

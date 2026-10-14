@@ -843,7 +843,8 @@ class LMCacheMPSchedulerAdapter:
             futures=futures, submitted_at=time.monotonic()
         )
         self._pending_lookups.add(request_id)
-        self._lookup_starts[request_id] = start
+        if start:
+            self._lookup_starts[request_id] = start
         self._lookup_params[request_id] = (token_ids, cache_salt, request_configs)
 
     def _free_inconsistent_lookup_locks(

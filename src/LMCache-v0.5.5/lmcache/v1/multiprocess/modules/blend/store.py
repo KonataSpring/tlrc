@@ -88,9 +88,15 @@ class StoreMixin:
             session = self._ctx.session_manager.get_or_create(key.request_id)
             # Request-end cleanup may have replaced the session; re-set tokens
             # (idempotent if it survived, corrective if not).
+            if self._ctx.storage_manager.policy_optimizations:
+                hashes = session.get_hashes(
+                    key.start, key.end, token_ids=key.token_ids
+                )
+            else:
+                session.set_tokens(list(key.token_ids))
+                hashes = session.get_hashes(key.start, key.end)
             chunk_hashes = [
-                TokenHasher.hash_to_bytes(h)
-                for h in session.get_hashes(key.start, key.end, token_ids=key.token_ids)
+                TokenHasher.hash_to_bytes(h) for h in hashes
             ]
             if not chunk_hashes:
                 return result

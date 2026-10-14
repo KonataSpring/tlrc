@@ -116,6 +116,11 @@ owns the lossless tensor representation and canonical container.
 The [LMCache integration guide](src/LMCache-v0.5.5/README.md) maps the adapter
 and host code locations to their configuration, transfer, storage and lifecycle
 capabilities. TLRC mode is optional; disabled mode uses LMCache's raw-object path.
+The separate `policy_optimizations` switch defaults to false: LMCache v0.5.5
+shared execution and cache decisions are retained with the necessary codec/layout
+adaptation. Enabling it selects optional shared and TLRC-specific optimizations.
+Use the same value for raw and TLRC benchmark pairs. It does not change the
+standalone core's optimization defaults.
 
 ## Docker Deployment
 

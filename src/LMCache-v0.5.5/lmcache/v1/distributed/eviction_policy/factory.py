@@ -10,7 +10,9 @@ from lmcache.v1.distributed.eviction_policy.lru import LRUEvictionPolicy
 from lmcache.v1.distributed.eviction_policy.noop import NoOpEvictionPolicy
 
 
-def CreateEvictionPolicy(eviction_config: EvictionConfig) -> EvictionPolicy:
+def CreateEvictionPolicy(
+    eviction_config: EvictionConfig, *, policy_optimizations: bool = False
+) -> EvictionPolicy:
     """
     Factory method to create an eviction policy based on the provided configuration.
 
@@ -23,7 +25,7 @@ def CreateEvictionPolicy(eviction_config: EvictionConfig) -> EvictionPolicy:
     if eviction_config.eviction_policy == "LRU":
         return LRUEvictionPolicy()
     elif eviction_config.eviction_policy == "IsolatedLRU":
-        return IsolatedLRUEvictionPolicy()
+        return IsolatedLRUEvictionPolicy(policy_optimizations=policy_optimizations)
     elif eviction_config.eviction_policy == "noop":
         return NoOpEvictionPolicy()
     else:

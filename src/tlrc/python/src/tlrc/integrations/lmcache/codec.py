@@ -10,8 +10,12 @@ from .package import allocate_decode_buffer, assemble_device_blob, device_packag
 
 
 class TlrcBlobCodec:
-    def __init__(self, options: dict[str, object]) -> None:
+    def __init__(self, options: dict[str, object], *,
+                 policy_optimizations: bool = False) -> None:
+        if type(policy_optimizations) is not bool:
+            raise ValueError("policy_optimizations must be a boolean")
         self._config = parse_options(options)
+        self._policy_optimizations = policy_optimizations
 
     @staticmethod
     def _scheduler(external_stream: int) -> Any:
@@ -26,9 +30,9 @@ class TlrcBlobCodec:
     def inspect(blob: torch.Tensor) -> Any:
         return inspect_host_blob(blob)
 
-    @staticmethod
-    def allocate_decode_buffer(info: Any, device: torch.device) -> torch.Tensor:
-        return allocate_decode_buffer(info, device)
+    def allocate_decode_buffer(self, info: Any, device: torch.device) -> torch.Tensor:
+        return allocate_decode_buffer(
+            info, device, align_payload=self._policy_optimizations)
 
     def encode(self, tensors: Sequence[torch.Tensor], *,
                external_stream: int) -> torch.Tensor:
@@ -64,10 +68,15 @@ class TlrcBlobCodec:
         stream = torch.cuda.ExternalStream(external_stream, device=blob.device)
         with torch.cuda.device(blob.device), torch.cuda.stream(stream):
             tlrc.decode(
-                device_package(blob, info),
+                device_package(
+                    blob, info, borrow_payloads=self._policy_optimizations),
                 outputs={f"tensor{i}": tensor for i, tensor in enumerate(outputs)},
                 scheduler=scheduler)
 
 
-def create_tlrc_blob_codec(options: dict[str, object] | None = None) -> TlrcBlobCodec:
-    return TlrcBlobCodec(dict(options or {}))
+def create_tlrc_blob_codec(
+    options: dict[str, object] | None = None, *,
+    policy_optimizations: bool = False,
+) -> TlrcBlobCodec:
+    return TlrcBlobCodec(
+        dict(options or {}), policy_optimizations=policy_optimizations)

@@ -15,14 +15,22 @@ def test_codec_configuration_domain(options):
         create_tlrc_blob_codec(options)
 
 
+@pytest.mark.parametrize("value", [None, 0, 1, "false", "true"])
+def test_codec_policy_switch_requires_boolean(value):
+    with pytest.raises(ValueError, match="boolean"):
+        create_tlrc_blob_codec(policy_optimizations=value)
+
+
 @pytest.mark.cuda
 @pytest.mark.parametrize("mode", ["exp", "sm", "both", "direct"])
-def test_device_codec_container_roundtrip(mode):
+@pytest.mark.parametrize("policy_optimizations", [False, True])
+def test_device_codec_container_roundtrip(mode, policy_optimizations):
     tensors = [
         torch.randn((2, 33), device="cuda", dtype=torch.bfloat16),
         torch.randn((3, 17), device="cuda", dtype=torch.float32),
     ]
-    codec = create_tlrc_blob_codec({"compression_mode": mode})
+    codec = create_tlrc_blob_codec(
+        {"compression_mode": mode}, policy_optimizations=policy_optimizations)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     blob = codec.encode(tensors, external_stream=stream.cuda_stream)
@@ -41,7 +49,8 @@ def test_device_codec_container_roundtrip(mode):
 
 
 @pytest.mark.cuda
-def test_device_package_views_retain_container():
+@pytest.mark.parametrize("borrow_payloads", [False, True])
+def test_device_package_payload_ownership(borrow_payloads):
     import gc
     from tlrc.integrations.lmcache.package import device_package
 
@@ -51,11 +60,20 @@ def test_device_package_views_retain_container():
     stream.wait_stream(torch.cuda.current_stream())
     blob = codec.encode([source], external_stream=stream.cuda_stream)
     info = codec.inspect(blob.cpu())
-    package = device_package(blob, info)
-    assert package.exp_payload.data_ptr() == blob.data_ptr() + info.exp_offset
-    assert package.sm_payload.data_ptr() == blob.data_ptr() + info.sm_offset
+    package = device_package(blob, info, borrow_payloads=borrow_payloads)
+    assert (
+        package.exp_payload.data_ptr() == blob.data_ptr() + info.exp_offset
+    ) is borrow_payloads
+    assert (
+        package.sm_payload.data_ptr() == blob.data_ptr() + info.sm_offset
+    ) is borrow_payloads
+    if not borrow_payloads:
+        # Independent payloads must survive mutation of the receive buffer.
+        blob.zero_()
     del blob
     gc.collect()
+    # The direct native call below may use a different stream from the copies.
+    torch.cuda.current_stream().synchronize()
     result = tlrc.decode(package)
     assert torch.equal(result.entries[0].tensor.view(torch.uint8), source.view(torch.uint8))
 
@@ -68,7 +86,8 @@ def test_shifted_receive_buffer_preserves_container(mode: str) -> None:
                torch.randn(3073, device="cuda", dtype=torch.float32)]
     outputs = [torch.empty_like(t) for t in tensors]
     stream.wait_stream(torch.cuda.current_stream())
-    codec = create_tlrc_blob_codec({"compression_mode": mode})
+    codec = create_tlrc_blob_codec(
+        {"compression_mode": mode}, policy_optimizations=True)
     encoded = codec.encode(tensors, external_stream=stream.cuda_stream)
     host = encoded.cpu()
     info = codec.inspect(host)

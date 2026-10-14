@@ -31,12 +31,14 @@ class Session:
     """Tracks accumulated token IDs and computed chunk hashes for a request.
 
     Thread-safe: all public methods are protected by an internal lock
-    to allow concurrent access from multiple TP worker threads.
+    to allow concurrent access from multiple TP worker threads. Native mode
+    retains upstream token assignment and incremental transfer hashes. Policy
+    optimization enables atomic snapshots shared with lookup and lock cleanup.
     """
 
     request_id: str
     hasher: TokenHasher
-    token_ids: tuple[int, ...] = field(default_factory=tuple)
+    token_ids: Sequence[int] = field(default_factory=list)
     chunk_hashes: list = field(default_factory=list)
     last_prefix_hash: Any = None
     num_chunks_processed: int = 0
@@ -46,6 +48,7 @@ class Session:
     prefetch_locked_gids: tuple = ()
     prefetch_group_windows: tuple[int, ...] = ()
     extras: dict[str, Any] = field(default_factory=dict)
+    policy_optimizations: bool = False
     _lookup_generation: int = field(default=0, repr=False)
     _failed_retrieve_releases: set[tuple[int, int, int, int, int]] = field(
         default_factory=set, repr=False
@@ -59,7 +62,11 @@ class Session:
             full_token_ids: Complete token sequence.
         """
         with self._lock:
-            self._set_tokens(full_token_ids)
+            if self.policy_optimizations:
+                self._set_tokens(full_token_ids)
+            else:
+                # Native sessions hash the engine's append-only request tokens.
+                self.token_ids = full_token_ids
 
     def _set_tokens(self, full_token_ids: Sequence[int]) -> None:
         """Replace tokens under the session lock, retaining only valid hashes."""
@@ -94,9 +101,8 @@ class Session:
             end: End token index (must be aligned to chunk_size).
                 When omitted (``None``), automatically set to the last
                 full-chunk boundary of the current token sequence.
-            token_ids: Optional immutable input snapshot, validated and installed
-                under the same lock as hashing so concurrent operations cannot
-                hash a different request range between set_tokens and get_hashes.
+            token_ids: Optional immutable input snapshot for policy-optimized
+                callers, validated and installed under the same lock as hashing.
 
         Returns:
             List of hash values for chunks in [start_chunk, end_chunk).
@@ -113,6 +119,10 @@ class Session:
 
         with self._lock:
             if token_ids is not None:
+                if not self.policy_optimizations:
+                    raise ValueError(
+                        "Atomic token snapshots require policy_optimizations"
+                    )
                 self._set_tokens(token_ids)
             if end is not None and end > len(self.token_ids):
                 raise ValueError(
@@ -130,7 +140,7 @@ class Session:
             )
             if start < 0 or end < start:
                 raise ValueError("Hash range must satisfy 0 <= start <= end")
-            if start == end:
+            if self.policy_optimizations and start == end:
                 return []
             end_chunk = end // chunk_size
             self._compute_hash(end_chunk)
@@ -154,7 +164,9 @@ class Session:
         while self.num_chunks_processed < end_chunk:
             cs = self.num_chunks_processed * chunk_size
             ce = cs + chunk_size
-            chunk = list(self.token_ids[cs:ce])
+            chunk = self.token_ids[cs:ce]
+            if self.policy_optimizations:
+                chunk = list(chunk)
 
             prefix = (
                 self.last_prefix_hash
@@ -284,9 +296,12 @@ class SessionManager:
         hasher: TokenHasher,
         ttl: float = DEFAULT_SESSION_TTL,
         cleanup_interval: float | None = DEFAULT_CLEANUP_INTERVAL,
+        *,
+        policy_optimizations: bool = False,
     ) -> None:
         self._hasher = hasher
         self._ttl = ttl
+        self._policy_optimizations = policy_optimizations
         self._sessions: dict[str, Session] = {}
         self._lock = threading.Lock()
         #: Callbacks invoked for every destroyed session, so owners of
@@ -311,7 +326,9 @@ class SessionManager:
         with self._lock:
             if request_id not in self._sessions:
                 self._sessions[request_id] = Session(
-                    request_id=request_id, hasher=self._hasher
+                    request_id=request_id,
+                    hasher=self._hasher,
+                    policy_optimizations=self._policy_optimizations,
                 )
                 logger.debug("Created session for request_id=%s", request_id)
             return self._sessions[request_id]

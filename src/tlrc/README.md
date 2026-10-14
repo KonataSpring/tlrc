@@ -19,9 +19,10 @@ The Python package also provides an optional
 blob codec for LMCache compressed-at-rest objects without changing the core
 in-memory `TlrPackage` representation. LMCache MP mode uses contiguous
 GPU staging slots whenever TLRC mode is enabled, avoiding raw CPU KV
-staging while preserving framework-native paged KV layout. Compact blob payloads
-use allocator-owned zero-copy views. LMCache gathers chunks into a reusable GPU
-staging buffer, invokes the synchronous TLRC core in batches, and
+staging while preserving framework-native paged KV layout. Restore uses
+independent device payload copies by default; the host's optional
+`policy_optimizations` switch enables borrowed container views. LMCache gathers
+chunks into a reusable GPU staging buffer, invokes the synchronous TLRC core, and
 publishes each compressed object only after its package data is ready.
 <!-- ------------------for lmcache+tlrc------------------ -->
 

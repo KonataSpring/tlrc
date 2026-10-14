@@ -43,7 +43,8 @@ class TlrcBridge:
             raise ValueError("policy_optimizations must be a boolean")
         self._policy_optimizations = policy_optimizations
         module = import_module("tlrc.integrations.lmcache.codec")
-        self._codec = module.create_tlrc_blob_codec(options)
+        self._codec = module.create_tlrc_blob_codec(
+            options, policy_optimizations=policy_optimizations)
         self._lock = threading.Lock()
         self._metrics = Counter({name: 0 for name in (
             "encode_attempts", "encode_successes", "encode_errors",
@@ -69,7 +70,9 @@ class TlrcBridge:
 
     def should_encode(self, key: Any, manager: Any, batch: StoreBatchState) -> bool:
         """Check before gather/encode; actual reservation still arbitrates races."""
-        if self._policy_optimizations and batch.capacity_exhausted:
+        if not self._policy_optimizations:
+            return True
+        if batch.capacity_exhausted:
             batch.skipped_capacity += 1
             return False
         if not manager.is_new_write_candidate(key):
@@ -161,4 +164,8 @@ class TlrcBridge:
     def _inspect_stored(self, obj: Any) -> Any:
         if not isinstance(obj, TensorMemoryObj):
             raise ValueError("TLRC requires a tensor-backed CPU MemoryObj")
-        return obj.inspect_cached(self._codec, self._codec.inspect)
+        if self._policy_optimizations:
+            return obj.inspect_cached(self._codec, self._codec.inspect)
+        if not obj.is_valid():
+            raise ValueError("Cannot inspect an invalidated MemoryObj")
+        return self._codec.inspect(obj.raw_data.view(torch.uint8)[:obj.get_size()])

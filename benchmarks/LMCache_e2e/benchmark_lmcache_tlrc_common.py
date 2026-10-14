@@ -2476,7 +2476,7 @@ def run_one_request(
             tpot_ms=completion.tpot_ms,
             visible_ttft_ms=completion.visible_ttft_ms,
             engine_prompt_tokens=completion.prompt_tokens,
-            policy_optimizations=False,
+            policy_optimizations=args.policy_optimizations,
             completion_tokens_source="engine_usage" if output_tokens is not None else "unavailable",
             finish_reason=completion.finish_reason,
             engine_request_id=completion.request_id,
@@ -2511,7 +2511,7 @@ def run_one_request(
             engine_prompt_tokens=None if completion is None else completion.prompt_tokens,
             engine_request_id=None if completion is None else completion.request_id,
             input_validation_error=isinstance(exc, PromptTokenMismatch),
-            policy_optimizations=False,
+            policy_optimizations=args.policy_optimizations,
             **request_input_metadata(prompt, args.lmcache_chunk_size),
         ), ""
 
@@ -3045,7 +3045,7 @@ def aggregate_iteration(
         engine=engine,
         workload=args.workload,
         data_source=args.data_source,
-        policy_optimizations=False,
+        policy_optimizations=args.policy_optimizations,
         tlrc_enabled=1 if tlrc_enabled else 0,
         token_pair_label=args.token_pair_label,
         max_input_tokens=args.max_input_tokens,
@@ -3324,7 +3324,8 @@ def build_lmcache_mp_command(
         "--l2-adapter",
         json.dumps(l2_adapter, separators=(",", ":")),
     ]
-    cmd.append("--no-policy-optimizations")
+    cmd.append("--policy-optimizations" if args.policy_optimizations
+               else "--no-policy-optimizations")
     if tlrc_enabled:
         cmd.extend(["--tlrc-mode", tlrc_mode_json(args)])
     if args.disable_lmcache_prometheus_observability:
@@ -3345,7 +3346,7 @@ def build_vllm_command(args: argparse.Namespace, model_dir: Path) -> list[str]:
             "lmcache.mp.host": f"tcp://{args.lmcache_connect_host}",
             "lmcache.mp.port": args.lmcache_mp_port,
             "lmcache.mp.mq_timeout": args.lmcache_mq_timeout_s,
-            "lmcache.mp.policy_optimizations": False,
+            "lmcache.mp.policy_optimizations": args.policy_optimizations,
         },
     }
     cmd = [
@@ -3511,7 +3512,7 @@ def start_engine_services(
     cache_controls = compiler_cache_environment(os.environ, tmp_dir / "compiler_cache", engine)
     startup: dict[str, Any] = {
         "cache_policy": "native_cooperation",
-        "policy_optimizations": False,
+        "policy_optimizations": args.policy_optimizations,
         "compiler_cache_policy": "isolated_empty_per_scenario",
         "compiler_cache_environment": cache_controls,
         "model_profile": model_profile(model_dir),
@@ -3921,8 +3922,12 @@ def run_engine_scenario(
             status=warmup_cleanup.status,
         )
         observed_policy = warmup_cleanup.status.get("storage_manager", {}).get("policy_optimizations")
-        if observed_policy is not False:
-            raise BenchmarkValidityError("E2E requires native LMCache policy decisions")
+        startup["observed_policy_optimizations"] = observed_policy
+        write_json(scenario_dir / "startup.json", startup)
+        if observed_policy is not args.policy_optimizations:
+            raise BenchmarkValidityError(
+                "LMCache policy_optimizations does not match the requested boolean: "
+                f"requested={args.policy_optimizations!r}, observed={observed_policy!r}")
         validate_cold_storage_baseline(warmup_cleanup.status)
         previous_lmcache_status = warmup_cleanup.status
         lookup_metrics_path = scenario_dir / "lookup_metrics.jsonl"
@@ -4179,7 +4184,7 @@ def run_engine_scenario(
         scenario_manifest = {
             "startup": startup,
             "engine_cache_policy": "native_cooperation",
-            "policy_optimizations": False,
+            "policy_optimizations": args.policy_optimizations,
             "input_tokenization": path_for_record(scenario_dir / "input_tokenization.json"),
             "workset": path_for_record(scenario_dir / "workset.json"),
             "recovery_coverage": path_for_record(scenario_dir / "recovery_coverage.json"),
@@ -4308,6 +4313,8 @@ def add_common_args(
 ) -> argparse.ArgumentParser:
     parser.allow_abbrev = False
     parser.set_defaults(engine=engine)
+    parser.add_argument("--policy-optimizations", action=argparse.BooleanOptionalAction,
+                        default=False, help="Enable optional host/adapter optimizations for both variants")
     context_flag = "--max-model-len" if engine == "vllm" else "--context-length"
     tp_flag = "--tensor-parallel-size" if engine == "vllm" else "--tp-size"
     hidden = {"help": argparse.SUPPRESS}
@@ -4524,6 +4531,8 @@ def add_common_args(
 
 
 def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
+    if type(args.policy_optimizations) is not bool:
+        raise ValueError("policy_optimizations must be a boolean")
     if args.request_concurrency is None:
         args.request_concurrency = workload_request_concurrency(args.workload)
     args.lmcache_host = args.lmcache_endpoint_args["host"]

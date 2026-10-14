@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU checks for native defaults and explicit project-policy ablation."""
+"""Contracts for native flows and optional project integration optimizations."""
 
 # Standard
 from contextlib import ExitStack
@@ -19,6 +19,7 @@ from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.distributed.tlrc import StoreBatchState, TlrcBridge
+from lmcache.v1.memory_management import TensorMemoryObj
 
 
 HOST_ARGS = ["--l1-size-gb", "1", "--eviction-policy", "LRU"]
@@ -67,6 +68,7 @@ def test_storage_manager_only_wires_demand_recovery_when_enabled(enabled):
 def test_oom_fallback_only_tries_recovery_in_ablation(enabled, compressed):
     key = ObjectKey(b"x" * 32, "model", 0)
     controller = PrefetchController.__new__(PrefetchController)
+    controller._policy_optimizations = enabled
     controller._object_codec = object() if compressed else None
     recovery = Mock()
     recovery.recover_write_reservation.return_value = None
@@ -106,6 +108,43 @@ def test_codec_capacity_stop_is_an_ablation_not_default(enabled):
     batch = StoreBatchState(reservations={})
     assert bridge.store([], key, manager, SimpleNamespace(cuda_stream=0), batch) is None
     assert bridge.should_encode(key, manager, batch) is (not enabled)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_codec_existing_key_precheck_is_optional(enabled):
+    factory = Mock()
+    with patch("lmcache.v1.distributed.tlrc.import_module", return_value=factory):
+        bridge = TlrcBridge({}, policy_optimizations=enabled)
+    factory.create_tlrc_blob_codec.assert_called_once_with(
+        {}, policy_optimizations=enabled)
+    key = ObjectKey(b"x" * 32, "model", 0)
+    manager = Mock()
+    manager.is_new_write_candidate.return_value = False
+    batch = StoreBatchState(reservations={})
+    assert bridge.should_encode(key, manager, batch) is (not enabled)
+    assert manager.is_new_write_candidate.call_count == int(enabled)
+    assert batch.skipped_existing == int(enabled)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_codec_inspection_is_required_but_metadata_cache_is_optional(enabled):
+    factory = Mock()
+    codec = factory.create_tlrc_blob_codec.return_value
+    with patch("lmcache.v1.distributed.tlrc.import_module", return_value=factory):
+        bridge = TlrcBridge({}, policy_optimizations=enabled)
+    obj = Mock(spec=TensorMemoryObj)
+    obj.raw_data = torch.zeros(32, dtype=torch.uint8)
+    obj.get_size.return_value = 16
+    obj.is_valid.return_value = True
+    for _ in range(2):
+        bridge.validate_stored(obj)
+    if enabled:
+        assert obj.inspect_cached.call_count == 2
+        codec.inspect.assert_not_called()
+    else:
+        obj.inspect_cached.assert_not_called()
+        assert codec.inspect.call_count == 2
+        assert codec.inspect.call_args.args[0].numel() == 16
 
 
 @pytest.mark.parametrize("enabled", [False, True])

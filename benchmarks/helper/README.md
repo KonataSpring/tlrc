@@ -35,7 +35,8 @@ Use a new run ID for existing results without supported server-tokenized referen
 preparation remains an initial selection step; serving preflight checks the
 actual renderer and context window without replacing selected real-data IDs.
 
-The diagnostic uses **native decisions** for both baseline and TLRC. The helper selects
+The diagnostic defaults to **native decisions** (`policy_optimizations=false`)
+for both baseline and TLRC. The helper selects
 all configured models and the largest configured CPU L1 capacity (**80 GiB** by
 default), independent repeat 1 and `round_robin` chat. Each case retains the
 configured three measured passes and the full workset used by the formal sweep.
@@ -103,6 +104,14 @@ the worker interpreter as in the main runner.
 
 Use `--config` for model worksets and engine settings, and `--gpu` to select the
 first logical GPU. The default keeps the engine's GPU memory settings unchanged.
+`--policy-optimizations` enables the optional shared host and TLRC integration
+optimizations for the whole invocation; `--no-policy-optimizations` disables
+them. Both variants always receive the same boolean, inherited from
+`e2e.policy_optimizations` unless overridden. The setting does not add cases or
+sweep another dimension: the default selection remains 40 cases. It is recorded
+in case identities and summaries, and the server-reported value is checked
+before measurement. Use a new run ID when changing it. Required correctness,
+completion, input, runtime-error and cleanup checks remain enabled in both modes.
 Each configured model needs a workset profile. The helper does not reduce prompt
 length or concurrency after a failure. `--continue-on-error` continues ordinary
 case failures; fatal GPU errors still stop through the main runner's checks.

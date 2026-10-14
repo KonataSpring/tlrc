@@ -349,6 +349,9 @@ def validate_matrix_manifest(manifest: dict) -> None:
             or any(not isinstance(case, dict) or case.get("kind") not in ("weight", "e2e")
                    for case in cases)):
         raise ValueError("Matrix manifest requires weight or e2e cases")
+    if any(case["kind"] == "e2e" and type(case.get("policy_optimizations")) is not bool
+           for case in cases):
+        raise ValueError("Each E2E case requires a boolean policy_optimizations")
     identity = manifest.get("execution_identity")
     if (not isinstance(identity, dict) or set(identity) != {"source", "workers"}
             or not isinstance(identity["source"], dict)
@@ -380,13 +383,17 @@ def _completion_output_names(directory: Path, case: dict) -> list[str]:
     _require_readable_outputs(directory, names)
     if case["kind"] == "weight":
         return names
+    policy_optimizations = case.get("policy_optimizations")
+    if type(policy_optimizations) is not bool:
+        raise ValueError("E2E completion requires a boolean policy_optimizations")
     labels: set[str] = set()
     with (directory / "requests.jsonl").open(encoding="utf-8") as handle:
         for line in handle:
             row = json.loads(line)
             if (not isinstance(row, dict) or row.get("ok") != 1
                     or row.get("scenario") != case["scenario"]
-                    or row.get("engine") != case["engine"]):
+                    or row.get("engine") != case["engine"]
+                    or row.get("policy_optimizations") is not policy_optimizations):
                 raise ValueError(f"Invalid completed request in {directory}")
             label = row.get("token_pair_label")
             if not isinstance(label, str) or re.fullmatch(r"in[0-9]+_out[0-9]+", label) is None:
@@ -394,6 +401,10 @@ def _completion_output_names(directory: Path, case: dict) -> list[str]:
             labels.add(label)
     if not labels:
         raise ValueError(f"Completed E2E case has no request records: {directory}")
+    with (directory / "runs.csv").open(newline="", encoding="utf-8") as handle:
+        if any(row.get("policy_optimizations") != str(policy_optimizations)
+               for row in csv.DictReader(handle)):
+            raise ValueError(f"Iteration policy_optimizations differs from its E2E case: {directory}")
     scenario = case["scenario"]
     if (not isinstance(scenario, str) or Path(scenario).name != scenario
             or scenario in (".", "..") or any(char in scenario for char in "\\/:")):

@@ -26,9 +26,12 @@ def make_context(
     end_chunk: int | None = None, windows: tuple[int, ...] = (-1,),
     locked_gids: tuple[int, ...] | None = None, world_size: int = 1,
     readers: int = 1, tlrc_enabled: bool = False,
+    policy_optimizations: bool = True,
 ) -> tuple[SimpleNamespace, IPCCacheServerKey, Session]:
     hasher = TokenHasher(chunk_size=chunk_size, hash_algorithm="blake3")
-    sessions = SessionManager(hasher, cleanup_interval=None)
+    sessions = SessionManager(
+        hasher, cleanup_interval=None, policy_optimizations=policy_optimizations
+    )
     end_chunk = chunks if end_chunk is None else end_chunk
     key = IPCCacheServerKey.from_token_ids(
         model_name="test-model", world_size=world_size, worker_id=None,
@@ -44,10 +47,12 @@ def make_context(
         end_chunk, tuple(range(len(windows))) if locked_gids is None else locked_gids
     )
     storage = SimpleNamespace(
-        tlrc=object() if tlrc_enabled else None, finish_read_prefetched=Mock()
+        tlrc=object() if tlrc_enabled else None, finish_read_prefetched=Mock(),
+        policy_optimizations=policy_optimizations,
     )
     ctx = SimpleNamespace(
         chunk_size=chunk_size, session_manager=sessions, storage_manager=storage,
+        token_hasher=hasher,
         layout_desc_registry=SimpleNamespace(
             find_attn_desc=lambda *_: SimpleNamespace(num_chunks_in_sw=windows)
         ),
@@ -63,12 +68,18 @@ def expected_keys(
 
 
 @pytest.mark.parametrize("tlrc_enabled", [False, True])
+@pytest.mark.parametrize("policy_optimizations", [False, True])
 @pytest.mark.parametrize(
     "end,last_complete",
     [(96448, 376), (96480, 376), (78528, 306), (75072, 293), (102336, 399)],
 )
-def test_reported_gemma_boundaries_reuse_hashes(tlrc_enabled, end, last_complete):
-    ctx, key, session = make_context(chunks=400, tlrc_enabled=tlrc_enabled)
+def test_reported_gemma_boundaries_respect_hash_policy(
+    tlrc_enabled, policy_optimizations, end, last_complete,
+):
+    ctx, key, session = make_context(
+        chunks=400, tlrc_enabled=tlrc_enabled,
+        policy_optimizations=policy_optimizations,
+    )
     module = LookupModule.__new__(LookupModule)
     module._ctx = ctx
     with patch.object(
@@ -78,7 +89,10 @@ def test_reported_gemma_boundaries_reuse_hashes(tlrc_enabled, end, last_complete
     ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
         expected_keys(key, session, range(last_complete)), read_locks=1
     )
-    hashed.assert_not_called()
+    if policy_optimizations:
+        hashed.assert_not_called()
+    else:
+        assert hashed.call_count == last_complete
 
 
 @pytest.mark.parametrize("chunk_size", [256, 528])
@@ -180,8 +194,13 @@ def test_worker_failure_release_is_rank_scoped_and_idempotent():
 
 
 @pytest.mark.parametrize("chunk_size", [256, 528])
-def test_aligned_start_matches_original_complete_chunk_hashes(chunk_size):
-    ctx, key, session = make_context(chunk_size=chunk_size)
+@pytest.mark.parametrize("policy_optimizations", [False, True])
+def test_aligned_start_matches_original_complete_chunk_hashes(
+    chunk_size, policy_optimizations,
+):
+    ctx, key, session = make_context(
+        chunk_size=chunk_size, policy_optimizations=policy_optimizations
+    )
     requested = replace(key, start=chunk_size, end=5 * chunk_size + 13)
     original_hashes = session.hasher.compute_chunk_hashes(
         list(key.token_ids), start=requested.start, end=requested.end
@@ -196,3 +215,92 @@ def test_release_end_is_bounded_by_tokens_and_actual_lookup():
     assert resolve_prefetched_obj_keys(
         ctx, replace(key, start=0, end=5000), 4, (0,)
     ) == expected_keys(key, session, [1, 2, 3])
+
+
+def test_native_release_hashes_do_not_depend_on_a_session_cache():
+    ctx, key, session = make_context(policy_optimizations=False)
+    expected = expected_keys(key, session, [0, 1])
+    ctx.session_manager.remove(key.request_id)
+    assert resolve_prefetched_obj_keys(
+        ctx, replace(key, end=700), 8, (0,)
+    ) == expected
+
+
+@pytest.mark.parametrize("policy_optimizations", [False, True])
+def test_session_manager_propagates_policy_without_losing_native_hash_reuse(
+    policy_optimizations,
+):
+    ctx, key, session = make_context(policy_optimizations=policy_optimizations)
+    assert session.policy_optimizations is policy_optimizations
+    with patch.object(
+        session.hasher, "hash_tokens", wraps=session.hasher.hash_tokens
+    ) as hashed:
+        if policy_optimizations:
+            result = session.get_hashes(0, key.end, token_ids=key.token_ids)
+        else:
+            session.set_tokens(list(key.token_ids))
+            result = session.get_hashes(0, key.end)
+    assert result == session.chunk_hashes
+    hashed.assert_not_called()
+
+
+def test_optimized_atomic_snapshot_invalidates_replaced_prefix():
+    _, key, session = make_context(policy_optimizations=True)
+    previous = session.chunk_hashes.copy()
+    tokens = list(key.token_ids)
+    tokens[0] += 1
+    hashes = session.get_hashes(0, key.end, token_ids=tokens)
+    expected = session.hasher.compute_chunk_hashes(tokens)
+    assert [TokenHasher.hash_to_bytes(h) for h in hashes] == expected
+    assert hashes != previous
+
+
+@pytest.mark.parametrize("policy_optimizations", [False, True])
+@pytest.mark.parametrize("start,end", [(-256, 256), (512, 256)])
+def test_hash_range_validation_is_independent_of_optimizations(
+    policy_optimizations, start, end,
+):
+    _, _, session = make_context(policy_optimizations=policy_optimizations)
+    with pytest.raises(ValueError, match="0 <= start <= end"):
+        session.get_hashes(start, end)
+
+
+@pytest.mark.parametrize("policy_optimizations", [False, True])
+@pytest.mark.parametrize("start,end", [(-1, 256), (512, 256), (0, 4096)])
+def test_lookup_rejects_invalid_ranges_before_either_hash_path(
+    policy_optimizations, start, end,
+):
+    ctx, key, _ = make_context(policy_optimizations=policy_optimizations)
+    module = LookupModule.__new__(LookupModule)
+    module._ctx = ctx
+    with pytest.raises(ValueError, match="full token sequence"):
+        module.lookup(replace(key, start=start, end=end), tp_size=1)
+
+
+@pytest.mark.parametrize("policy_optimizations", [False, True])
+def test_session_end_uses_native_full_hashes_or_optimized_cached_hashes(
+    policy_optimizations,
+):
+    ctx, key, _ = make_context(policy_optimizations=policy_optimizations)
+    ctx.session_manager.remove(key.request_id)
+    session = ctx.session_manager.get_or_create(key.request_id)
+    session.set_tokens(list(key.token_ids))
+    session.begin_lookup(key, (-1,))
+    session.get_hashes(0, ctx.chunk_size)
+    ctx.event_bus = Mock()
+    ctx.storage_manager.touch_l1_keys = Mock()
+    ctx.layout_desc_registry.find_attn_desc = lambda *_: SimpleNamespace(
+        num_chunks_in_sw=(-1,), num_object_groups=1
+    )
+    module = LookupModule.__new__(LookupModule)
+    module._ctx = ctx
+    with patch.object(
+        session.hasher, "hash_tokens", wraps=session.hasher.hash_tokens
+    ) as hashed:
+        module.end_session(key.request_id)
+    count = 1 if policy_optimizations else len(key.token_ids) // ctx.chunk_size
+    assert hashed.call_count == (0 if policy_optimizations else count - 1)
+    ctx.storage_manager.touch_l1_keys.assert_called_once_with(
+        expected_keys(key, session, range(count))
+    )
+    assert ctx.session_manager.get(key.request_id) is None
